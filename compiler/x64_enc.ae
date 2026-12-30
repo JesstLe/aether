@@ -150,6 +150,23 @@ pub fn x_mov_mr8_sib(base: i64, idx: i64, src: i64) {
     rex(0, src, idx, base); e8(136); x_sib_base_idx(src, base, idx, 0)
 }
 
+// `mov byte ptr [base + idx], imm8` (C6 /0 [SIB] imm8) — 1-instruction `flags[m] = 1`!
+pub fn x_mov_mr8_sib_imm8(base: i64, idx: i64, imm8: i64) {
+    if idx >= 8 || base >= 8 { rex(0, 0, idx, base) }
+    e8(198); x_sib_base_idx(0, base, idx, 0); e8(imm8 & 255)
+}
+
+// `cmp byte ptr [base + idx], imm8` (80 /7 [SIB] imm8) — 1-instruction `flags[k] == 0`!
+pub fn x_cmp_m8_sib_imm8(base: i64, idx: i64, imm8: i64) {
+    if idx >= 8 || base >= 8 { rex(0, 0, idx, base) }
+    e8(128); x_sib_base_idx(7, base, idx, 0); e8(imm8 & 255)
+}
+
+// Align hot loop header to 16-byte DSB/uop-cache boundary using multi-byte NOPs!
+pub fn x_align16() {
+    while (cpos() & 15) != 0 { x_nop() }
+}
+
 pub fn x_lea_rm(dst: i64, base: i64, disp: i64) {
     rex(1, dst, 0, base); e8(141); modrm_disp(dst, base, disp)
 }
@@ -169,6 +186,7 @@ pub fn x_or_rr(d: i64, s: i64)   { rex(1, s, 0, d); e8(9);   modrm_reg(s, d) }
 pub fn x_xor_rr(d: i64, s: i64)  { rex(1, s, 0, d); e8(49);  modrm_reg(s, d) }
 pub fn x_cmp_rr(a: i64, b: i64)  { rex(1, b, 0, a); e8(57);  modrm_reg(b, a) }
 pub fn x_test_rr(a: i64, b: i64) { rex(1, b, 0, a); e8(133); modrm_reg(b, a) }
+pub fn x_test_ri32(r: i64, imm: i64) { rex(1, 0, 0, r); e8(247); modrm_reg(0, r); e32(imm) }
 pub fn x_imul_rr(d: i64, s: i64) { rex(1, d, 0, s); e8(15);  e8(175); modrm_reg(d, s) }
 pub fn x_imul_ri32(d: i64, s: i64, imm: i64) { rex(1, d, 0, s); e8(105); modrm_reg(d, s); e32(imm) }
 pub fn x_idiv_r(r: i64)          { rex(1, 0, 0, r); e8(247); modrm_reg(7, r) }
@@ -263,6 +281,11 @@ pub fn x_addsd_xx(d: i64, s: i64) { e8(242); x_sse_rex(d, s); e8(15); e8(88); mo
 pub fn x_subsd_xx(d: i64, s: i64) { e8(242); x_sse_rex(d, s); e8(15); e8(92); modrm_reg(d, s) }
 pub fn x_mulsd_xx(d: i64, s: i64) { e8(242); x_sse_rex(d, s); e8(15); e8(89); modrm_reg(d, s) }
 pub fn x_divsd_xx(d: i64, s: i64) { e8(242); x_sse_rex(d, s); e8(15); e8(94); modrm_reg(d, s) }
+// Fused memory-operand SSE2 arithmetic: `op xmm, [base + disp]` (1 uop instead of movsd+op!)
+pub fn x_addsd_xm(d: i64, base: i64, disp: i64) { e8(242); x_sse_rex(d, base); e8(15); e8(88); modrm_disp(d, base, disp) }
+pub fn x_subsd_xm(d: i64, base: i64, disp: i64) { e8(242); x_sse_rex(d, base); e8(15); e8(92); modrm_disp(d, base, disp) }
+pub fn x_mulsd_xm(d: i64, base: i64, disp: i64) { e8(242); x_sse_rex(d, base); e8(15); e8(89); modrm_disp(d, base, disp) }
+pub fn x_divsd_xm(d: i64, base: i64, disp: i64) { e8(242); x_sse_rex(d, base); e8(15); e8(94); modrm_disp(d, base, disp) }
 pub fn x_sqrtsd_xx(d: i64, s: i64) { e8(242); x_sse_rex(d, s); e8(15); e8(81); modrm_reg(d, s) }
 pub fn x_ucomisd_xx(a: i64, b: i64) { e8(102); x_sse_rex(a, b); e8(15); e8(46); modrm_reg(a, b) }
 pub fn x_xorpd_xx(d: i64, s: i64) { e8(102); x_sse_rex(d, s); e8(15); e8(87); modrm_reg(d, s) }

@@ -611,6 +611,26 @@ pub fn ver_expr_oct_var(node: i64) -> i64 {
     -1
 }
 
+pub fn isqrt_floor(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    if n < 4 { return 1 }
+    var x: i64 = 1
+    var tmp = n
+    while tmp > 0 { x = x << 1; tmp = tmp >> 2 }
+    var prev = x
+    var it: i64 = 0
+    while it < 32 {
+        let nx = (x + n / x) >> 1
+        if nx >= x { break }
+        prev = x
+        x = nx
+        it += 1
+    }
+    while (x + 1) * (x + 1) <= n { x += 1 }
+    while x * x > n { x -= 1 }
+    x
+}
+
 pub fn ver_assume_cond(cond: i64, truth: i64) {
     if g_oct_bot != 0 || cond <= 0 { return }
     let k = g_nk[cond]
@@ -672,6 +692,18 @@ pub fn ver_assume_cond(cond: i64, truth: i64) {
                         let modv = if g_na[lhs] == TK_PCT { mv } else { mv + 1 }
                         g_oct_cmod[vx] = modv
                         g_oct_crem[vx] = norm_rem(modv, c)
+                        return
+                    }
+                }
+            }
+            // Sound square-bound deduction: `i * i <= C` (with `i >= 0`) => `i <= floor(sqrt(C))`!
+            if (eff_op == TK_LE || eff_op == TK_LT) && g_nk[lhs] == NK_BIN && g_na[lhs] == TK_STAR {
+                let la = g_nb[lhs]; let lb = g_nc[lhs]
+                if g_nk[la] == NK_IDENT && g_nk[lb] == NK_IDENT && slice_eq(g_na[la], g_nb[la], g_na[lb], g_nb[lb]) != 0 {
+                    let lim = if eff_op == TK_LE { c } else { c - 1 }
+                    let iv = oct_find_var(g_na[la], g_nb[la])
+                    if iv >= 0 && oct_proves_ge(iv, 0) != 0 && lim >= 0 && lim <= 1000000000000 {
+                        oct_add_le(iv, isqrt_floor(lim))
                         return
                     }
                 }
@@ -1272,9 +1304,123 @@ pub fn ver_expr(node: i64) {
     }
 }
 
+// Sound fast-skip predicate: returns 1 iff `node` can possibly trigger any verification obligation
+// (V0001-V0004), proof flag (PF_DIV0_ELIDED / PF_EXACT_DIV / PF_BOUNDS_ELIDED), or tailcall count.
+pub fn ver_ast_needs_oct(node: i64) -> i64 {
+    if node <= 0 { return 0 }
+    let k = g_nk[node]
+    if k == NK_BECOME { return 1 }
+    if k == NK_BIN {
+        if g_na[node] == TK_SLASH || g_na[node] == TK_PCT { return 1 }
+        if ver_ast_needs_oct(g_nb[node]) != 0 { return 1 }
+        return ver_ast_needs_oct(g_nc[node])
+    }
+    if k == NK_LET {
+        if g_ne[node] >= 0 { return 1 }
+        return ver_ast_needs_oct(g_nd[node])
+    }
+    if k == NK_WHILE {
+        if g_nc[node] > 0 { return 1 }
+        if ver_ast_needs_oct(g_na[node]) != 0 { return 1 }
+        return ver_ast_needs_oct(g_nb[node])
+    }
+    if k == NK_FOR {
+        if g_ch_len[node] > 1 { return 1 }
+        if ver_ast_needs_oct(g_nc[node]) != 0 || ver_ast_needs_oct(g_nd[node]) != 0 { return 1 }
+        if g_ch_len[node] > 0 { return ver_ast_needs_oct(g_ch[g_ch_off[node]]) }
+        return 0
+    }
+    if k == NK_CALL {
+        let callee = g_na[node]
+        if g_nk[callee] == NK_IDENT {
+            let cfi = find_fn(g_na[callee], g_nb[callee])
+            if cfi >= 0 {
+                if g_fn_req_count[cfi] > 0 { return 1 }
+                let ps = g_fn_pstart[cfi]; let pc = g_fn_pcount[cfi]
+                var pi: i64 = 0
+                while pi < pc {
+                    if g_fnp_refid[ps + pi] >= 0 { return 1 }
+                    pi += 1
+                }
+            }
+        }
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if ver_ast_needs_oct(g_ch[co + i]) != 0 { return 1 }; i += 1 }
+        return 0
+    }
+    if k == NK_MCALL {
+        let recv = g_na[node]
+        if g_nk[recv] == NK_IDENT && slice_eq_str(g_na[recv], g_nb[recv], "Bytes") != 0 && slice_eq_str(g_nb[node], g_nc[node], "zeroed") != 0 {
+            return 1
+        }
+        if ver_ast_needs_oct(recv) != 0 { return 1 }
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if ver_ast_needs_oct(g_ch[co + i]) != 0 { return 1 }; i += 1 }
+        return 0
+    }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if ver_ast_needs_oct(g_ch[co + i]) != 0 { return 1 }; i += 1 }
+        return ver_ast_needs_oct(g_na[node])
+    }
+    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_LOOP || k == NK_TAKE || k == NK_TRY || k == NK_RESUME {
+        return ver_ast_needs_oct(g_na[node])
+    }
+    if k == NK_UNARY { return ver_ast_needs_oct(g_nb[node]) }
+    if k == NK_ASSIGN {
+        if ver_ast_needs_oct(g_nb[node]) != 0 { return 1 }
+        return ver_ast_needs_oct(g_nc[node])
+    }
+    if k == NK_IF {
+        if ver_ast_needs_oct(g_na[node]) != 0 || ver_ast_needs_oct(g_nb[node]) != 0 { return 1 }
+        return ver_ast_needs_oct(g_nc[node])
+    }
+    if k == NK_INDEX || k == NK_ASSERT {
+        if ver_ast_needs_oct(g_na[node]) != 0 { return 1 }
+        return ver_ast_needs_oct(g_nb[node])
+    }
+    if k == NK_FIELD || k == NK_CAST || k == NK_TUP_IDX { return ver_ast_needs_oct(g_na[node]) }
+    if k == NK_MATCH {
+        if ver_ast_needs_oct(g_na[node]) != 0 { return 1 }
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            if ver_ast_needs_oct(g_nb[arm]) != 0 || ver_ast_needs_oct(g_nc[arm]) != 0 { return 1 }
+            i += 1
+        }
+        return 0
+    }
+    if k == NK_HANDLE {
+        if ver_ast_needs_oct(g_na[node]) != 0 { return 1 }
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if ver_ast_needs_oct(g_ne[g_ch[co + i]]) != 0 { return 1 }; i += 1 }
+        return 0
+    }
+    0
+}
+
+pub fn ver_fn_needs_oct(fi: i64) -> i64 {
+    // Always verify every function when LSP hover facts are requested (`g_silent_diags != 0`)!
+    if g_silent_diags != 0 { return 1 }
+    if g_fn_req_count[fi] > 0 || g_fn_ens_count[fi] > 0 { return 1 }
+    let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+    var p: i64 = 0
+    while p < pc {
+        if g_fnp_refid[ps + p] >= 0 { return 1 }
+        p += 1
+    }
+    ver_ast_needs_oct(g_fn_body[fi])
+}
+
 pub fn verify_all_functions() {
     var fi: i64 = 0
     while fi < g_fn_nodes.len() {
+        if ver_fn_needs_oct(fi) == 0 { fi += 1; continue }
         g_ver_cur_fn = fi
         oct_init()
         let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]

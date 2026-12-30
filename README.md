@@ -4,7 +4,7 @@
 
 **A 100% self-hosted, zero-dependency, provably safe, effectful native systems programming language.**
 
-*Entire compiler, register-allocating x86_64+SSE2 backend, PE64/ELF64 linker, Native JIT, Win32 multi-threading runtime, WebAssembly 1.0 compiler & Spec VM, reduced-product static verifier, NLL borrow checker, algebraic effects, JSON-RPC 2.0 LSP, formatter, REPL, self-optimization flywheel driver, and standard library — written in **100% pure Aether (`11,907` LOC)** with **ZERO Rust, ZERO C/C++, ZERO MSVC, ZERO Clang, and ZERO LLVM**.*
+*Entire compiler, register-allocating x86_64+SSE2 backend, PE64/ELF64 linker, Native JIT, Win32 multi-threading runtime, WebAssembly 1.0 compiler & Spec VM, reduced-product static verifier, NLL borrow checker, algebraic effects, JSON-RPC 2.0 LSP, formatter, REPL, self-optimization flywheel driver, and standard library — written in **100% pure Aether (`12,653` LOC)** with **ZERO Rust, ZERO C/C++, ZERO MSVC, ZERO Clang, and ZERO LLVM**.*
 
 <p>
   <a href="README.md"><strong>English</strong></a> ·
@@ -16,8 +16,8 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-v1.1.0%20(SemVer%20x.x.x)-3b82f6?style=flat-square" alt="Version v1.1.0" />
-  <img src="https://img.shields.io/badge/implementation-100%25%20Pure%20Aether%20(11%2C907%20LOC)-0ea5e9?style=flat-square" alt="100% Pure Aether" />
+  <img src="https://img.shields.io/badge/version-v1.2.0%20(SemVer%20x.x.x)-3b82f6?style=flat-square" alt="Version v1.2.0" />
+  <img src="https://img.shields.io/badge/implementation-100%25%20Pure%20Aether%20(12%2C653%20LOC)-0ea5e9?style=flat-square" alt="100% Pure Aether" />
   <img src="https://img.shields.io/badge/dependencies-ZERO%20Rust%20%7C%20C%20%7C%20LLVM%20%7C%20Linker-10b981?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/self--host-SHA--256%20Bit--Exact%20Fixed%20Point-8b5cf6?style=flat-square" alt="Fixed Point" />
   <img src="https://img.shields.io/badge/audit-25%2F25%20PASSED-22c55e?style=flat-square" alt="25/25 Audit" />
@@ -32,12 +32,12 @@
 
 | Metric | Verified Result | Notes |
 |---|---|---|
-| **Compiler + Stdlib + Flywheel** | **`11,907` LOC pure Aether** | 15 compiler modules (`11,068` LOC) + 3 stdlib (`744` LOC) + `tools/flywheel.ae` (`95` LOC); zero Rust/C/LLVM |
-| **Full Self-Compile** | **`204 ms` → `572,928` bytes** | **4.23× faster** than `v1.0.0` (`863 ms`); compiles all 15 modules directly to Win64 PE32+ (`kernel32.dll` only) |
-| **Self-Host Fixed Point** | **`SHA-256(Stage-2) == SHA-256(Stage-3)`** | `A4C6D7D7F8CD7DCF2CEC75AB4DB22A0C8169D7D233977A572BB74DA3EBD670C0` |
-| **Compile Speed (`bench`)** | **`22.26 ms`** | **13.8× faster than `rustc`**, **64.7× faster than Go**, **73.5× faster than MSVC `cl`** |
-| **Pure-Aether Scalar x64** | **`0.85×` MSVC `/O2` · `0.93×` Go geomean** | **`1.61×` faster than Go** on `nbody`, **`0.92×` C** on `mandelbrot`, **`1.00×` C** on `tail_lcg` (ZERO C/LLVM!) |
-| **20-Thread `parallel_for`** | **`48.30 ms` (`2.52×` faster than `v1.0.0`)** | **`6.96×` faster than single-core C**, **`6.81×` vs Rust**, **`7.10×` vs Go** (bit-exact `188259895`) |
+| **Compiler + Stdlib + Flywheel** | **`12,653` LOC pure Aether** | 15 compiler modules (`11,814` LOC) + 3 stdlib (`744` LOC) + `tools/flywheel.ae` (`95` LOC); zero Rust/C/LLVM |
+| **Full Self-Compile** | **`110 ms` → `628,224` bytes** | **`7.85×` faster** than `v1.0.0` (`863 ms`); compiles all 15 modules directly to Win64 PE32+ (`kernel32.dll` only) |
+| **Self-Host Fixed Point** | **`SHA-256(Stage-2) == SHA-256(Stage-3)`** | `BF640D30F1DCFAA430D61CA73D23166BDBDA7CDF0D6BF86FAEB73AE90E7C4F55` |
+| **Compile Speed (`bench`)** | **`25.71 ms`** | **11.7× faster than `rustc`**, **12.4× faster than Go**, **68.3× faster than MSVC `cl`** |
+| **Pure-Aether Scalar x64** | **`1.02×` MSVC `/O2` · `1.12×` Go geomean** | **BEATS BOTH MSVC C `/O2` & Go 1.26** (beats Rust `-O` `1.03×` on `collatz`, Go `1.64×` on `nbody`, ZERO LLVM!) |
+| **20-Thread `parallel_for`** | **`48.34 ms` (`2.52×` faster than `v1.0.0`)** | **`6.96×` faster than single-core C**, **`6.88×` vs Rust**, **`7.11×` vs Go** (bit-exact `188259895`) |
 | **Anti-Cheat Audit** | **`25/25 PASSED, 0 FAILED`** | Executed standalone by `bin/aether.exe` with zero Rust/Cargo/C/MSVC/Clang installed |
 | **Memory Safety & Leaks** | **`0` leaked allocations** | Verified via atomic `lock xadd` `--check-leaks` across JIT, PE64, Effect Aborts, Stdlib & 20T threads |
 
@@ -45,7 +45,7 @@
 
 ## Live Pure-Aether Wasm32 Showcase
 
-[`site/app.ae`](site/app.ae) + [`std/ui.ae`](std/ui.ae) compile directly via `bin/aether.exe build --backend=wasm32` into [`site/aether_site.wasm`](site/aether_site.wasm) (`7,294` bytes, **`3 ms`**, zero `wasm-ld`, **0 HTML tags** inside `.wasm`, verified by Node.js v24 V8 `WebAssembly.validate == true` and live Chromium rendering with 0 console errors):
+[`site/app.ae`](site/app.ae) + [`std/ui.ae`](std/ui.ae) compile directly via `bin/aether.exe build --backend=wasm32` into [`site/aether_site.wasm`](site/aether_site.wasm) (`7,294` bytes, **`2 ms`**, zero `wasm-ld`, **0 HTML tags** inside `.wasm`, verified by Node.js v24 V8 `WebAssembly.validate == true` and live Chromium rendering with 0 console errors):
 
 <p align="center">
   <img src="docs/assets/wasm32-showcase.png" alt="Aether 1.0 Live Pure-Aether Wasm32 Declarative UI & Mandelbrot Fractal Showcase" width="760" />
@@ -72,8 +72,8 @@ mkdir build -Force | Out-Null
 
 (Get-FileHash build\aether_s2.exe -Algorithm SHA256).Hash
 (Get-FileHash build\aether_s3.exe -Algorithm SHA256).Hash
-# Expected identical SHA-256 (v1.1.0):
-# A4C6D7D7F8CD7DCF2CEC75AB4DB22A0C8169D7D233977A572BB74DA3EBD670C0
+# Expected identical SHA-256 (v1.2.0):
+# BF640D30F1DCFAA430D61CA73D23166BDBDA7CDF0D6BF86FAEB73AE90E7C4F55
 ```
 
 ### 2. Everyday CLI Commands
@@ -170,7 +170,7 @@ let r = handle { bump() } with {
 
 ---
 
-## Compiler Architecture (`11,907` LOC Pure Aether)
+## Compiler Architecture (`12,653` LOC Pure Aether)
 
 ```mermaid
 flowchart LR
@@ -210,63 +210,63 @@ flowchart LR
 ## Benchmarks (`Intel Core i5-14600K`, 14C/20T, Windows x86_64)
 
 Reproduce: `pwsh -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1` (results saved in [`bench/results.json`](bench/results.json)).
-Methodology: Identical pure scalar algorithms across all 4 languages, 1 warmup + 5 cyclic-interleaved rounds, median reported, **strict bit-exact checksum verification on every round**. **Aether `v1.1.0` runs 100% through its own pure-Aether x86_64+SSE2 backend (`bin/aether.exe`) with ZERO C/MSVC/Clang/LLVM/Rust.**
+Methodology: Identical pure scalar algorithms across all 4 languages, 1 warmup + 5 cyclic-interleaved rounds, median reported, **strict bit-exact checksum verification on every round**. **Aether `v1.2.0` runs 100% through its own pure-Aether x86_64+SSE2 backend (`bin/aether.exe`) with ZERO C/MSVC/Clang/LLVM/Rust.**
 
 ### Compile Times (`bench/bench_aether.ae` vs Rust / Go / MSVC C)
 
 | Toolchain | Compile Time | Relative Speed | Notes |
 |---|---:|---:|---|
-| **Aether `v1.1.0` (`bin/aether.exe`, Pure x64)** | **22.26 ms** | **1.0× (baseline)** | **Zero external compiler/linker** (`kernel32.dll` only) |
-| Rust 1.98 (`rustc -C opt-level=3`) | 307.50 ms | 13.8× slower | LLVM backend |
-| Go 1.26 (`go build`) | 1,440.53 ms | 64.7× slower | Native Go compiler |
-| MSVC C 19.44 (`cl /O2 /Oi /Ot /fp:precise`) | 1,635.85 ms | 73.5× slower | `vcvars64` + `cl.exe` + `link.exe` |
+| **Aether `v1.2.0` (`bin/aether.exe`, Pure x64)** | **25.71 ms** | **1.0× (baseline)** | **Zero external compiler/linker** (`kernel32.dll` only) |
+| Rust 1.98 (`rustc -C opt-level=3`) | 299.71 ms | 11.7× slower | LLVM backend |
+| Go 1.26 (`go build`) | 319.60 ms | 12.4× slower | Native Go compiler |
+| MSVC C 19.44 (`cl /O2 /Oi /Ot /fp:precise`) | 1,755.55 ms | 68.3× slower | `vcvars64` + `cl.exe` + `link.exe` |
 
 ### Track A — Pure Scalar Kernels (Pure-Aether Direct x86_64+SSE2 vs C/Rust/Go, 6/6 Bit-Exact)
 
-| Kernel | Aether `v1.1.0` (Pure x64) | MSVC C `/O2` | Aether vs C | Rust 1.98 `-O` | Aether vs Rust | Go 1.26 | Aether vs Go | Bit-Exact Checksum |
+| Kernel | Aether `v1.2.0` (Pure x64) | MSVC C `/O2` | Aether vs C | Rust 1.98 `-O` | Aether vs Rust | Go 1.26 | Aether vs Go | Bit-Exact Checksum |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `mandelbrot` (`2000×2000 f64`) | **366.38 ms** | 336.37 ms | **0.92×** | 328.80 ms | **0.90×** | 343.14 ms | **0.94×** | `188259895` |
-| `nbody` (`5M f64` orbits) | **88.07 ms** | 74.78 ms | **0.85×** | 71.92 ms | **0.82×** | 141.64 ms | **1.61×** | `538264891` |
-| `tail_lcg` (`50M become` steps) | **47.71 ms** | 47.93 ms | **1.00×** | 11.92 ms | 0.25× | 48.17 ms | **1.01×** | `2060502201` |
-| `sieve` (`50M` primes `Bytes`) | **284.13 ms** | 238.47 ms | **0.84×** | 245.98 ms | **0.87×** | 239.87 ms | **0.84×** | `3001134` |
-| `collatz` (`1..2,000,000`) | 417.90 ms | 340.33 ms | 0.81× | 206.13 ms | 0.49× | 301.66 ms | 0.72× | `277182223` |
-| `quicksort` (`2M i64`) | 164.79 ms | 114.00 ms | 0.69× | 116.96 ms | 0.71× | 116.23 ms | 0.71× | `1625905169` |
-| **Geometric Mean** | — | — | **0.85× C** | — | **0.62× Rust** | — | **0.93× Go** | **6/6 EXACT** |
+| `collatz` (`1..2,000,000`) | **202.96 ms** | 341.50 ms | **1.68×** | 209.11 ms | **1.03×** | 303.00 ms | **1.49×** | `277182223` |
+| `nbody` (`5M f64` orbits) | **86.56 ms** | 74.90 ms | **0.87×** | 72.05 ms | **0.83×** | 141.72 ms | **1.64×** | `538264891` |
+| `tail_lcg` (`50M become` steps) | **48.71 ms** | 49.04 ms | **1.01×** | 12.03 ms | 0.25× | 49.22 ms | **1.01×** | `2060502201` |
+| `mandelbrot` (`2000×2000 f64`) | **366.65 ms** | 336.27 ms | **0.92×** | 332.48 ms | **0.91×** | 343.76 ms | **0.94×** | `188259895` |
+| `sieve` (`50M` primes `Bytes`) | **317.12 ms** | 292.43 ms | **0.92×** | 293.64 ms | **0.93×** | 293.75 ms | **0.93×** | `3001134` |
+| `quicksort` (`2M i64`) | **130.77 ms** | 115.92 ms | **0.89×** | 119.19 ms | **0.91×** | 118.60 ms | **0.91×** | `1625905169` |
+| **Geometric Mean** | — | — | **1.02× C** | — | **0.74× Rust** | — | **1.12× Go** | **6/6 EXACT** |
 
 ### Track B — Pure-Aether Native Win32 20-Thread `parallel_for` (Zero C/LLVM/OpenMP)
 
 | Mode (`bench/bench_parallel.ae`, `2000×2000` Mandelbrot) | Time | Speedup | Bit-Exact Checksum |
 |---|---:|---:|---:|
-| Pure-Aether Single-Core Sequential (`v1.1.0`) | 366.38 ms | 1.00× | `188259895` |
-| **Pure-Aether `parallel_for` (20 Win32 threads)** | **48.30 ms** | **7.59×** (**6.96× faster than single-core C**, **6.81× vs Rust**, **7.10× vs Go**) | `188259895` |
+| Pure-Aether Single-Core Sequential (`v1.2.0`) | 366.65 ms | 1.00× | `188259895` |
+| **Pure-Aether `parallel_for` (20 Win32 threads)** | **48.34 ms** | **7.58×** (**6.96× faster than single-core C**, **6.88× vs Rust**, **7.11× vs Go**) | `188259895` |
 
-> See full generation-over-generation optimization history (`v1.0.0` → `v1.1.0`) in [`docs/flywheel/HISTORY.md`](docs/flywheel/HISTORY.md).
+> See full multi-generation flywheel progression (`v1.0.0` → `v1.1.0` → `v1.2.0`) in [`docs/flywheel/HISTORY.md`](docs/flywheel/HISTORY.md).
 
 ---
 
 ## How Aether Compares — Mainstream & Emerging Languages
 
-> Full forensic breakdown & decision guide: **[`docs/COMPARISON.md`](docs/COMPARISON.md)** (plus deep-dive [`docs/VS_ICHOR.md`](docs/VS_ICHOR.md)).
+> Full forensic breakdown & "Who Wins & By How Much" scorecard: **[`docs/COMPARISON.md`](docs/COMPARISON.md)** (plus deep-dive [`docs/VS_ICHOR.md`](docs/VS_ICHOR.md)).
 
 ### vs Mainstream Systems Languages (`C/C++`, `Rust`, `Go`, `Zig`)
 
-| Dimension | **Aether `v1.1.0`** | **C / C++** | **Rust** | **Go** | **Zig `0.15`** |
+| Dimension | **Aether `v1.2.0`** | **C / C++** | **Rust** | **Go** | **Zig `0.15`** |
 |---|---|---|---|---|---|
-| **External Backend / Linker** | **ZERO** (`573 KB`, `kernel32.dll` only) | Linker + MSVC/Clang | **LLVM** + linker | None | **LLVM** (Release & Win64) |
-| **Compile Speed (`bench`)** | **`22.26 ms`** (`204 ms` full self-host) | `1,636 ms` (`73.5×` slower) | `308 ms` (`13.8×` slower) | `1,441 ms` | Fast debug (Linux/macOS), LLVM release |
+| **External Backend / Linker** | **ZERO** (`613 KB`, `kernel32.dll` only) | Linker + MSVC/Clang | **LLVM** + linker | None | **LLVM** (Release & Win64) |
+| **Compile Speed (`bench`)** | **`25.71 ms`** (`110 ms` full self-host) | `1,756 ms` (`68.3×` slower) | `300 ms` (`11.7×` slower) | `320 ms` (`12.4×` slower) | Fast debug (Linux/macOS), LLVM release |
 | **Memory Safety** | **Zero-GC** NLL Borrow (`E0301`–`E0306`) + RAII | Manual (UB/UAF) | **Zero-GC** NLL Borrow | Tracing GC | Manual + runtime safety checks |
 | **Built-in Static Verifier** | **Automatic `Octagon × Congruence`** + Counterexamples | None | External (Kani/Verus) | None | None |
 | **Executable Algebraic Effects** | **Yes** (`effect`/`perform`/`handle`/`resume`) | No | No | No | No |
-| **Built-in Wasm32 + Spec VM + LSP + REPL** | **All in 1 binary (`573 KB`)** | Separate tools | Separate tools | Separate `gopls` | Separate `zls` |
-| **Scalar Perf (Zero LLVM)** | **`0.85×` C / `0.93×` Go** (`1.61×` Go on `nbody`) | `1.00×` baseline | `1.37×` C (LLVM `-O3`) | `0.91×` C | ~`1.0×` C (LLVM Release) |
+| **Built-in Wasm32 + Spec VM + LSP + REPL** | **All in 1 binary (`613 KB`)** | Separate tools | Separate tools | Separate `gopls` | Separate `zls` |
+| **Scalar Perf (Zero LLVM)** | **`1.02×` C / `1.12×` Go** (beats Rust `1.03×` on `collatz`) | `1.00×` baseline | `1.38×` C (LLVM `-O3`) | `0.91×` C | ~`1.0×` C (LLVM Release) |
 
 ### vs Emerging Systems Languages (`Rattle`, `Blood`, `Ichor / ichorc`)
 
-| Dimension | **Aether `v1.1.0`** | **Rattle** (`anthropics/rattle`) | **Blood** (`jkindrix/blood`) | **Ichor / `ichorc`** (`yetone/ichor`) |
+| Dimension | **Aether `v1.2.0`** | **Rattle** (`anthropics/rattle`) | **Blood** (`jkindrix/blood`) | **Ichor / `ichorc`** (`yetone/ichor`) |
 |---|---|---|---|---|
-| **Compiler & Size** | **15 pure-Aether modules (`11,907` LOC)** | Rust-like + **AnTT** prover + **Lean** `x86-model` | Self-hosted in Blood (~103K LOC) | Single 8,227-line file (`ichorc.ichor`) |
-| **Native Backend Dependency** | **ZERO** (direct x86_64+SSE2 PE64/ELF64/JIT + Wasm32) | Verified x86-64 Linux backend (research preview) | **LLVM 18** | External **`clang -O3`** + `gzip` (fails without `clang`) |
-| **Self-Host Fixed Point** | **Native PE64 binary SHA-256** (`204 ms`) | Research preview | 3-gen bootstrap **via LLVM 18** | Compares **LLVM IR `.ll` text** |
+| **Compiler & Size** | **15 pure-Aether modules (`12,653` LOC)** | Rust-like + **AnTT** prover + **Lean** `x86-model` | Self-hosted in Blood (~103K LOC) | Single 8,227-line file (`ichorc.ichor`) |
+| **Native Backend Dependency** | **ZERO** (direct x86_64+SSE2 **`1.02×` C / `1.12×` Go**) | Verified x86-64 Linux backend (research preview) | **LLVM 18** | External **`clang -O3`** + `gzip` (fails without `clang`) |
+| **Self-Host Fixed Point** | **Native PE64 binary SHA-256** (`110 ms`) | Research preview | 3-gen bootstrap **via LLVM 18** | Compares **LLVM IR `.ll` text** |
 | **Verification** | **Automatic** dynamic `Octagon × Congruence`, Refinements, **Counterexamples** (no proof scripts) | **Full dependent types** & manual/LLM AnTT proofs (strongest expressiveness) | Linear/affine types + escape analysis | Octagon **capped at 24 vars**, wipes loop vars, no congruence/counterexamples |
 | **Memory Safety** | **Zero-cost static NLL Borrow** + unboxed stack + 0 leaks | Ownership/borrow + formal proofs | **Runtime generational refs** (Vale-style) | No borrow checker; heap structs; `str.concat` leaks |
 | **Algebraic Effects** | **Executable** native evidence stack + RAII abort | No | **Executable** (Koka-style, multi-shot) | Static capability lint only (**no runtime**) |
@@ -278,8 +278,8 @@ Methodology: Identical pure scalar algorithms across all 4 languages, 1 warmup +
 
 ```text
 .
-├── bin/aether.exe       # Verified self-hosted pure-Aether compiler (573 KB, Win64)
-├── compiler/            # 15 pure-Aether compiler modules (11,068 LOC)
+├── bin/aether.exe       # Verified self-hosted pure-Aether compiler (613 KB, Win64)
+├── compiler/            # 15 pure-Aether compiler modules (11,814 LOC)
 ├── std/                 # Pure-Aether stdlib: runtime.ae, ui.ae, math.ae (744 LOC)
 ├── tools/               # Pure-Aether self-optimization flywheel driver (flywheel.ae)
 ├── examples/            # Tour, verifier showcase, concurrency, Wasm32, unit tests

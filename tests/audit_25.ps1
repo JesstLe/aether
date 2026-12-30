@@ -29,7 +29,7 @@ function Expect-CompileFail($code, $expectedToken) {
     }
 }
 
-Write-Host "=== AETHER 1.1.0 (100% PURE-AETHER) — 25/25 ANTI-CHEAT SOUNDNESS & SAFETY AUDIT ===" -ForegroundColor Cyan
+Write-Host "=== AETHER 1.2.0 (100% PURE-AETHER) — 25/25 ANTI-CHEAT SOUNDNESS & SAFETY AUDIT ===" -ForegroundColor Cyan
 
 # 1. Anti-cheat mutation: modulus change
 Check 1 "Anti-cheat mutation (modulus % 997 -> % 991)" {

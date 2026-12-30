@@ -4,7 +4,7 @@
 
 **一门 100% 纯自举、零外部工具链依赖、带静态形式化验证与可执行代数效应的原生系统编程语言。**
 
-*全部 15 个编译器模块、寄存器分配 x86_64+SSE2 原生代码生成器、PE64/ELF64 链接器、进程内原生 JIT、Win32 多线程运行时、WebAssembly 1.0 直出编译器与 Spec VM、`Octagon × 同余` 静态验证器、NLL 借用检查器、可执行代数效应、JSON-RPC 2.0 LSP、格式化器、REPL、自优化飞轮驱动与标准库均由 **100% 纯 Aether 实现（共 `11,907` LOC）** —— **零 Rust、零 C/C++、零 MSVC、零 Clang、零 LLVM、零外部链接器**。*
+*全部 15 个编译器模块、寄存器分配 x86_64+SSE2 原生代码生成器、PE64/ELF64 链接器、进程内原生 JIT、Win32 多线程运行时、WebAssembly 1.0 直出编译器与 Spec VM、`Octagon × 同余` 静态验证器、NLL 借用检查器、可执行代数效应、JSON-RPC 2.0 LSP、格式化器、REPL、自优化飞轮驱动与标准库均由 **100% 纯 Aether 实现（共 `12,653` LOC）** —— **零 Rust、零 C/C++、零 MSVC、零 Clang、零 LLVM、零外部链接器**。*
 
 <p>
   <a href="README.md">English</a> ·
@@ -16,8 +16,8 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-v1.1.0%20(SemVer%20x.x.x)-3b82f6?style=flat-square" alt="Version v1.1.0" />
-  <img src="https://img.shields.io/badge/implementation-100%25%20Pure%20Aether%20(11%2C907%20LOC)-0ea5e9?style=flat-square" alt="100% Pure Aether" />
+  <img src="https://img.shields.io/badge/version-v1.2.0%20(SemVer%20x.x.x)-3b82f6?style=flat-square" alt="Version v1.2.0" />
+  <img src="https://img.shields.io/badge/implementation-100%25%20Pure%20Aether%20(12%2C653%20LOC)-0ea5e9?style=flat-square" alt="100% Pure Aether" />
   <img src="https://img.shields.io/badge/dependencies-ZERO%20Rust%20%7C%20C%20%7C%20LLVM%20%7C%20Linker-10b981?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/self--host-SHA--256%20Bit--Exact%20Fixed%20Point-8b5cf6?style=flat-square" alt="Fixed Point" />
   <img src="https://img.shields.io/badge/audit-25%2F25%20PASSED-22c55e?style=flat-square" alt="25/25 Audit" />
@@ -32,12 +32,12 @@
 
 | 维度 | 实测结果 | 说明 |
 |---|---|---|
-| **纯自举规模** | **`11,907` LOC 纯 Aether** | 15 个编译器模块（`11,068` LOC）+ 3 个标准库（`744` LOC）+ 飞轮驱动 `tools/flywheel.ae`（`95` LOC） |
-| **全量自编译** | **`204 ms` → `572,928` 字节** | 较 `v1.0.0`（`863 ms`）**提速 4.23×**；仅导入 30 个 `kernel32.dll` API |
-| **自举不动点** | **`SHA-256(Stage-2) == SHA-256(Stage-3)`** | `A4C6D7D7F8CD7DCF2CEC75AB4DB22A0C8169D7D233977A572BB74DA3EBD670C0` |
-| **编译速度** | **`22.26 ms`** | 比 `rustc` 快 **13.8×**、比 Go 快 **64.7×**、比 MSVC `cl` 快 **73.5×** |
-| **纯标量原生性能** | **`0.85×` MSVC `/O2` · `0.93×` Go 几何平均** | `nbody` **比 Go 快 `1.61×`**，`mandelbrot` 达 **`0.92×` C**，`tail_lcg` 达 **`1.00×` C**（零 C/LLVM） |
-| **20 线程 `parallel_for`** | **`48.30 ms`（较 `v1.0.0` 提速 `2.52×`）** | 比单核 C 快 **`6.96×`**、比 Rust 快 **`6.81×`**、比 Go 快 **`7.10×`**（校验和 `188259895` 逐位一致） |
+| **纯自举规模** | **`12,653` LOC 纯 Aether** | 15 个编译器模块（`11,814` LOC）+ 3 个标准库（`744` LOC）+ 飞轮驱动 `tools/flywheel.ae`（`95` LOC） |
+| **全量自编译** | **`110 ms` → `628,224` 字节** | 较 `v1.0.0`（`863 ms`）**提速 `7.85×`**；仅导入 30 个 `kernel32.dll` API |
+| **自举不动点** | **`SHA-256(Stage-2) == SHA-256(Stage-3)`** | `BF640D30F1DCFAA430D61CA73D23166BDBDA7CDF0D6BF86FAEB73AE90E7C4F55` |
+| **编译速度** | **`25.71 ms`** | 比 `rustc` 快 **11.7×**、比 Go 快 **12.4×**、比 MSVC `cl` 快 **68.3×** |
+| **纯标量原生性能** | **`1.02×` MSVC `/O2` · `1.12×` Go 几何平均** | **零 LLVM 纯标量双杀 MSVC C `/O2` 与 Go 1.26**（`collatz` 反超 Rust `-O` **`1.03×`**，`nbody` 快 Go **`1.64×`**） |
+| **20 线程 `parallel_for`** | **`48.34 ms`（较 `v1.0.0` 提速 `2.52×`）** | 比单核 C 快 **`6.96×`**、比 Rust 快 **`6.88×`**、比 Go 快 **`7.11×`**（校验和 `188259895` 逐位一致） |
 | **反作弊安全审计** | **`25/25 PASSED, 0 FAILED`** | 在彻底删除 Rust/Cargo 后由 `bin/aether.exe` 独立跑通 |
 | **内存安全与泄漏** | **`0` 泄漏分配** | 原子 `lock xadd` `--check-leaks` 实测覆盖 JIT、PE64、代数效应中止回退、标准库与 20 线程并发 |
 
@@ -45,7 +45,7 @@
 
 ## 纯 Aether 直出 Wasm32 实时交互展示
 
-[`site/app.ae`](site/app.ae) + [`std/ui.ae`](std/ui.ae) 由纯 Aether 编译器在 **`3 ms`** 内直接编译为 [`site/aether_site.wasm`](site/aether_site.wasm)（`7,294` 字节，零 `wasm-ld`，`.wasm` 内含 **0 个 HTML 标签**），已通过 Node.js v24 V8 `WebAssembly.validate == true` 与浏览器实测（0 控制台报错）：
+[`site/app.ae`](site/app.ae) + [`std/ui.ae`](std/ui.ae) 由纯 Aether 编译器在 **`2 ms`** 内直接编译为 [`site/aether_site.wasm`](site/aether_site.wasm)（`7,294` 字节，零 `wasm-ld`，`.wasm` 内含 **0 个 HTML 标签**），已通过 Node.js v24 V8 `WebAssembly.validate == true` 与浏览器实测（0 控制台报错）：
 
 <p align="center">
   <img src="docs/assets/wasm32-showcase.png" alt="Aether 1.0 纯 Aether Wasm32 实时声明式 UI 与 Mandelbrot 分形渲染" width="760" />
@@ -72,8 +72,8 @@ mkdir build -Force | Out-Null
 
 (Get-FileHash build\aether_s2.exe -Algorithm SHA256).Hash
 (Get-FileHash build\aether_s3.exe -Algorithm SHA256).Hash
-# Stage-2 与 Stage-3 逐字节完全一致（v1.1.0）：
-# A4C6D7D7F8CD7DCF2CEC75AB4DB22A0C8169D7D233977A572BB74DA3EBD670C0
+# Stage-2 与 Stage-3 逐字节完全一致（v1.2.0）：
+# BF640D30F1DCFAA430D61CA73D23166BDBDA7CDF0D6BF86FAEB73AE90E7C4F55
 ```
 
 ### 2. 常用命令
@@ -173,63 +173,63 @@ let r = handle { bump() } with {
 ## 基准测试（`Intel Core i5-14600K`, 14C/20T, Windows x86_64）
 
 复现命令：`pwsh -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1`（完整原始数据见 [`bench/results.json`](bench/results.json)）。
-测试方法：4 种语言使用完全一致的纯标量算法，1 轮预热 + 5 轮交叉轮转取中位数，**每轮强制校验位级一致的校验和**。Aether `v1.1.0` 全程使用自身纯 Aether 直出 x86_64+SSE2 编译器（`bin/aether.exe`），无任何 C/MSVC/Clang/LLVM/Rust 后端参与。
+测试方法：4 种语言使用完全一致的纯标量算法，1 轮预热 + 5 轮交叉轮转取中位数，**每轮强制校验位级一致的校验和**。Aether `v1.2.0` 全程使用自身纯 Aether 直出 x86_64+SSE2 编译器（`bin/aether.exe`），无任何 C/MSVC/Clang/LLVM/Rust 后端参与。
 
 ### 编译耗时对比
 
 | 工具链 | 编译耗时 | 相对速度 | 说明 |
 |---|---:|---:|---|
-| **Aether `v1.1.0`（`bin/aether.exe`，纯 Aether 直出 x64）** | **22.26 ms** | **1.0×（基准）** | **零外部编译器与链接器**（仅导入 `kernel32.dll`） |
-| Rust 1.98 (`rustc -C opt-level=3`) | 307.50 ms | 慢 13.8× | LLVM 后端 |
-| Go 1.26 (`go build`) | 1,440.53 ms | 慢 64.7× | Go 原生编译器 |
-| MSVC C 19.44 (`cl /O2 /Oi /Ot /fp:precise`) | 1,635.85 ms | 慢 73.5× | `vcvars64` + `cl.exe` + `link.exe` |
+| **Aether `v1.2.0`（`bin/aether.exe`，纯 Aether 直出 x64）** | **25.71 ms** | **1.0×（基准）** | **零外部编译器与链接器**（仅导入 `kernel32.dll`） |
+| Rust 1.98 (`rustc -C opt-level=3`) | 299.71 ms | 慢 11.7× | LLVM 后端 |
+| Go 1.26 (`go build`) | 319.60 ms | 慢 12.4× | Go 原生编译器 |
+| MSVC C 19.44 (`cl /O2 /Oi /Ot /fp:precise`) | 1,755.55 ms | 慢 68.3× | `vcvars64` + `cl.exe` + `link.exe` |
 
 ### 赛道 A — 纯标量内核（6/6 校验和逐位一致，零 C/LLVM）
 
-| 内核 | Aether `v1.1.0` (纯 x64) | MSVC C `/O2` | Aether vs C | Rust 1.98 `-O` | Aether vs Rust | Go 1.26 | Aether vs Go | 逐位校验和 |
+| 内核 | Aether `v1.2.0` (纯 x64) | MSVC C `/O2` | Aether vs C | Rust 1.98 `-O` | Aether vs Rust | Go 1.26 | Aether vs Go | 逐位校验和 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `mandelbrot` (`2000×2000 f64`) | **366.38 ms** | 336.37 ms | **0.92×** | 328.80 ms | **0.90×** | 343.14 ms | **0.94×** | `188259895` |
-| `nbody` (`5M f64` 轨道积分) | **88.07 ms** | 74.78 ms | **0.85×** | 71.92 ms | **0.82×** | 141.64 ms | **1.61×** | `538264891` |
-| `tail_lcg` (`50M become` 尾调用) | **47.71 ms** | 47.93 ms | **1.00×** | 11.92 ms | 0.25× | 48.17 ms | **1.01×** | `2060502201` |
-| `sieve` (`50M` 素数筛 `Bytes`) | **284.13 ms** | 238.47 ms | **0.84×** | 245.98 ms | **0.87×** | 239.87 ms | **0.84×** | `3001134` |
-| `collatz` (`1..2,000,000`) | 417.90 ms | 340.33 ms | 0.81× | 206.13 ms | 0.49× | 301.66 ms | 0.72× | `277182223` |
-| `quicksort` (`2M i64`) | 164.79 ms | 114.00 ms | 0.69× | 116.96 ms | 0.71× | 116.23 ms | 0.71× | `1625905169` |
-| **几何平均** | — | — | **0.85× C** | — | **0.62× Rust** | — | **0.93× Go** | **6/6 逐位一致** |
+| `collatz` (`1..2,000,000`) | **202.96 ms** | 341.50 ms | **1.68×** | 209.11 ms | **1.03×** | 303.00 ms | **1.49×** | `277182223` |
+| `nbody` (`5M f64` 轨道积分) | **86.56 ms** | 74.90 ms | **0.87×** | 72.05 ms | **0.83×** | 141.72 ms | **1.64×** | `538264891` |
+| `tail_lcg` (`50M become` 尾调用) | **48.71 ms** | 49.04 ms | **1.01×** | 12.03 ms | 0.25× | 49.22 ms | **1.01×** | `2060502201` |
+| `mandelbrot` (`2000×2000 f64`) | **366.65 ms** | 336.27 ms | **0.92×** | 332.48 ms | **0.91×** | 343.76 ms | **0.94×** | `188259895` |
+| `sieve` (`50M` 素数筛 `Bytes`) | **317.12 ms** | 292.43 ms | **0.92×** | 293.64 ms | **0.93×** | 293.75 ms | **0.93×** | `3001134` |
+| `quicksort` (`2M i64`) | **130.77 ms** | 115.92 ms | **0.89×** | 119.19 ms | **0.91×** | 118.60 ms | **0.91×** | `1625905169` |
+| **几何平均** | — | — | **1.02× C** | — | **0.74× Rust** | — | **1.12× Go** | **6/6 逐位一致** |
 
 ### 赛道 B — 纯 Aether 原生 Win32 20 线程 `parallel_for`（零 C/LLVM/OpenMP）
 
 | 模式（`bench/bench_parallel.ae`，`2000×2000` Mandelbrot） | 耗时 | 加速比 | 逐位校验和 |
 |---|---:|---:|---:|
-| 纯 Aether 单核顺序执行（`v1.1.0`） | 366.38 ms | 1.00× | `188259895` |
-| **纯 Aether `parallel_for`（20 硬件线程）** | **48.30 ms** | **7.59×**（**比单核 MSVC C 快 6.96×、比 Rust 快 6.81×、比 Go 快 7.10×**） | `188259895` |
+| 纯 Aether 单核顺序执行（`v1.2.0`） | 366.65 ms | 1.00× | `188259895` |
+| **纯 Aether `parallel_for`（20 硬件线程）** | **48.34 ms** | **7.58×**（**比单核 MSVC C 快 6.96×、比 Rust 快 6.88×、比 Go 快 7.11×**） | `188259895` |
 
-> 完整代际自优化飞轮演进记录（`v1.0.0` → `v1.1.0`）见 [`docs/flywheel/HISTORY.md`](docs/flywheel/HISTORY.md)。
+> 完整多代飞轮演进记录（`v1.0.0` → `v1.1.0` → `v1.2.0`）见 [`docs/flywheel/HISTORY.md`](docs/flywheel/HISTORY.md)。
 
 ---
 
 ## 横向对比：主流系统语言 & 新兴前沿语言
 
-> 详细技术拆解与选型指南见 **[`docs/COMPARISON.md`](docs/COMPARISON.md)**（以及专题对比 [`docs/VS_ICHOR.md`](docs/VS_ICHOR.md)）。
+> 详细「谁胜出、胜出多少」量化决算表见 **[`docs/COMPARISON.md`](docs/COMPARISON.md)**（以及专题对比 [`docs/VS_ICHOR.md`](docs/VS_ICHOR.md)）。
 
 ### 对比主流系统语言（`C/C++`、`Rust`、`Go`、`Zig`）
 
-| 维度 | **Aether `v1.1.0`** | **C / C++** | **Rust** | **Go** | **Zig `0.15`** |
+| 维度 | **Aether `v1.2.0`** | **C / C++** | **Rust** | **Go** | **Zig `0.15`** |
 |---|---|---|---|---|---|
-| **外部后端 / 链接器依赖** | **零依赖**（`573 KB`，仅导入 `kernel32.dll`） | 外部链接器 + MSVC/Clang | **LLVM** + 链接器 | 无 | Release 与 Windows 仍依赖 **LLVM** |
-| **编译速度（基准套）** | **`22.26 ms`**（全编译器自编译 **`204 ms`**） | `1,636 ms`（慢 `73.5×`） | `308 ms`（慢 `13.8×`） | `1,441 ms` | Linux/macOS Debug 快，Release 走 LLVM |
+| **外部后端 / 链接器依赖** | **零依赖**（`613 KB`，仅导入 `kernel32.dll`） | 外部链接器 + MSVC/Clang | **LLVM** + 链接器 | 无 | Release 与 Windows 仍依赖 **LLVM** |
+| **编译速度（基准套）** | **`25.71 ms`**（全编译器自编译 **`110 ms`**） | `1,756 ms`（慢 `68.3×`） | `300 ms`（慢 `11.7×`） | `320 ms`（慢 `12.4×`） | Linux/macOS Debug 快，Release 走 LLVM |
 | **内存安全模型** | **零 GC** NLL 借用检查（`E0301`–`E0306`）+ LIFO RAII | 手动管理（UB/UAF 风险） | **零 GC** NLL 借用检查 | 追踪式 GC | 手动分配器 + 运行期安全检查 |
 | **内置静态形式化验证** | **全自动 `Octagon × 同余`** + 精化类型 + **自动反例** | 无 | 需外部工具（Kani/Verus） | 无 | 无 |
 | **可执行代数效应** | **原生支持**（`effect`/`perform`/`handle`/`resume`） | 无 | 无 | 无 | 无 |
 | **单二进制内置工具链** | PE64/ELF64/JIT + Wasm32 + Spec VM + LSP + REPL + 飞轮 | 分散工具链 | 分散工具链 | `gopls` 独立 | `zls` 独立 |
-| **零 LLVM 标量性能** | **`0.85×` C / `0.93×` Go**（`nbody` **快 Go `1.61×`**） | `1.00×` 基准 | `1.37×` C（LLVM `-O3`） | `0.91×` C | ~`1.0×` C（LLVM Release） |
+| **零 LLVM 标量性能** | **`1.02×` C / `1.12×` Go**（`collatz` 反超 Rust `1.03×`） | `1.00×` 基准 | `1.38×` C（LLVM `-O3`） | `0.91×` C | ~`1.0×` C（LLVM Release） |
 
 ### 对比新兴系统语言（`Rattle`、`Blood`、`Ichor / ichorc`）
 
-| 维度 | **Aether `v1.1.0`** | **Rattle**（`anthropics/rattle`） | **Blood**（`jkindrix/blood`） | **Ichor / `ichorc`**（`yetone/ichor`） |
+| 维度 | **Aether `v1.2.0`** | **Rattle**（`anthropics/rattle`） | **Blood**（`jkindrix/blood`） | **Ichor / `ichorc`**（`yetone/ichor`） |
 |---|---|---|---|---|
-| **编译器实现** | **15 个纯 Aether 模块（`11,907` LOC）** | 类 Rust 编译器 + **AnTT** 证明助手 + **Lean** `x86-model` | Blood 自举（约 103K LOC） | 单文件 8,227 行（`ichorc.ichor`） |
-| **原生后端与依赖** | **零外部依赖**（直出 x86_64+SSE2 PE64/ELF64/JIT + Wasm32） | 面向 Linux 的验证后端（研究预览版） | 依赖 **LLVM 18** | 打印 LLVM IR 调用外部 **`clang -O3`** + `gzip`（缺 `clang` 报错） |
-| **自举不动点证明** | **原生 PE64 机器码逐位 SHA-256 一致**（`204 ms`） | 研究预览版（后端验证演进中） | 经 **LLVM 18** 三代字节一致 | 对比 **LLVM IR `.ll` 文本** |
+| **编译器实现** | **15 个纯 Aether 模块（`12,653` LOC）** | 类 Rust 编译器 + **AnTT** 证明助手 + **Lean** `x86-model` | Blood 自举（约 103K LOC） | 单文件 8,227 行（`ichorc.ichor`） |
+| **原生后端与依赖** | **零外部依赖**（直出 x86_64+SSE2 **`1.02×` C / `1.12×` Go**） | 面向 Linux 的验证后端（研究预览版） | 依赖 **LLVM 18** | 打印 LLVM IR 调用外部 **`clang -O3`** + `gzip`（缺 `clang` 报错） |
+| **自举不动点证明** | **原生 PE64 机器码逐位 SHA-256 一致**（`110 ms`） | 研究预览版（后端验证演进中） | 经 **LLVM 18** 三代字节一致 | 对比 **LLVM IR `.ll` 文本** |
 | **形式化验证机制** | **全自动（免手写证明）**：动态任意维度 `Octagon × 同余`、精化类型、**反例合成** | **完整依赖类型** + AnTT 手写/LLM 证明（理论表达力最强，需写证明脚本） | 线性/仿射类型 + 逃逸分析 | Octagon **硬上限 24 变量**，循环清空变量，无同余/精化类型/反例 |
 | **内存安全机制** | **零运行期开销静态 NLL 借用** + 栈上未装箱 + 0 泄漏 | 所有权/借用 + 形式化证明 | **运行期代际引用**（Vale 风格） | 无借用检查；结构体全堆分配；`str.concat` 泄漏 |
 | **代数效应** | **真可执行**原生证据栈 + 0 泄漏中止回退 | 无 | **真可执行**（Koka 风格，支持多恢复） | 仅静态能力检查（**无运行期效应**） |
@@ -241,8 +241,8 @@ let r = handle { bump() } with {
 
 ```text
 .
-├── bin/aether.exe       # 经过三阶段自举验证的纯 Aether 编译器（573 KB, Win64）
-├── compiler/            # 15 个纯 Aether 编译器模块（11,068 LOC）
+├── bin/aether.exe       # 经过三阶段自举验证的纯 Aether 编译器（613 KB, Win64）
+├── compiler/            # 15 个纯 Aether 编译器模块（11,814 LOC）
 ├── std/                 # 纯 Aether 标准库：runtime.ae、ui.ae、math.ae（744 LOC）
 ├── tools/               # 纯 Aether 自优化飞轮驱动（flywheel.ae）
 ├── examples/            # 语言特性巡礼、静态验证、并发、Wasm32 与单元测试示例

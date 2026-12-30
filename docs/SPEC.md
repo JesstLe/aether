@@ -1,6 +1,6 @@
-# Aether 1.0 Language Specification (`v1.0.0`)
+# Aether 1.0 Language Specification (`v1.1.0`)
 
-Every capability listed below is implemented in **100% pure Aether** ([`compiler/*.ae`](../compiler/) + [`std/*.ae`](../std/), `11,098` LOC, zero Rust/C/MSVC/Clang/LLVM) and verified end-to-end by [`tests/audit_25.ps1`](../tests/audit_25.ps1) (**25/25 PASS**), [`examples/tour.ae`](../examples/tour.ae), [`examples/verify_showcase.ae`](../examples/verify_showcase.ae), [`examples/concurrency.ae`](../examples/concurrency.ae), [`tests/stdlib_diff.ae`](../tests/stdlib_diff.ae), and [`site/app.ae`](../site/app.ae).
+Every capability listed below is implemented in **100% pure Aether** ([`compiler/*.ae`](../compiler/) + [`std/*.ae`](../std/) + [`tools/flywheel.ae`](../tools/flywheel.ae), `11,907` LOC, zero Rust/C/MSVC/Clang/LLVM) and verified end-to-end by [`tests/audit_25.ps1`](../tests/audit_25.ps1) (**25/25 PASS**), [`examples/tour.ae`](../examples/tour.ae), [`examples/verify_showcase.ae`](../examples/verify_showcase.ae), [`examples/concurrency.ae`](../examples/concurrency.ae), [`tests/stdlib_diff.ae`](../tests/stdlib_diff.ae), and [`site/app.ae`](../site/app.ae).
 
 ## 1. Architecture & Eight Core Guarantees
 
@@ -22,7 +22,7 @@ Every capability listed below is implemented in **100% pure Aether** ([`compiler
    - Non-lexical lifetime (NLL) borrow checker enforcing use-after-move (`E0301`), immutability (`E0302`), XOR mutability (`E0303`), no mutation while borrowed (`E0304`), no dangling local references (`E0305`), and data-race-free concurrency (`E0306`);
    - Deterministic LIFO RAII drops verified to **0 leaked allocations** via atomic `lock xadd` tracking (`--check-leaks`).
 7. **Native Win32 Multi-Core Concurrency (`compiler/x64_rt.ae`).** First-class OS threads (`spawn { ... }` / `handle.join()`), thread-safe `Chan[T]` (`CRITICAL_SECTION` + `CONDITION_VARIABLE`), and `GetSystemInfo`-scaled `parallel_for i in lo..hi { ... }` (`6.47×` speedup on 20 threads, zero C/OpenMP).
-8. **True Full-Compiler Self-Hosting Fixed Point (`Stage-2 == Stage-3`).** All 15 modules of [`compiler/main.ae`](../compiler/main.ae) compile themselves into a `608,256`-byte native PE64 executable in `863 ms` with bit-for-bit identical SHA-256 checksums (`0E15A2AA14DD67EE9EC21F61E4050B0673893B7EC12A114B7033201F1849DB75`).
+8. **True Full-Compiler Self-Hosting Fixed Point (`Stage-2 == Stage-3`).** All 15 modules of [`compiler/main.ae`](../compiler/main.ae) compile themselves into a `572,928`-byte native PE64 executable in **`204 ms`** (`4.23×` faster than `v1.0.0`) with bit-for-bit identical SHA-256 checksums (`A4C6D7D7F8CD7DCF2CEC75AB4DB22A0C8169D7D233977A572BB74DA3EBD670C0`).
 
 ## 2. Language Surface Quick Reference
 

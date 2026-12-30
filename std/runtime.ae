@@ -269,14 +269,10 @@ pub fn __sha_k(i: i64) -> i64 {
     3329325298
 }
 
-pub fn __std_sha256(s: str) -> str {
-    var msg = Bytes.new()
+pub fn __std_sha256_bytes(raw: Bytes) -> str {
+    var msg = Bytes.with_capacity(raw.len() + 72)
     var i: i64 = 0
-    while true {
-        let b = str.byte_at(s, i)
-        if b == 0 { break }
-        msg.push(b); i += 1
-    }
+    while i < raw.len() { msg.push(raw[i]); i += 1 }
     let bit_len = msg.len() * 8
     msg.push(128)
     while (msg.len() & 63) != 56 { msg.push(0) }
@@ -336,6 +332,17 @@ pub fn __std_sha256(s: str) -> str {
         hi += 1
     }
     sb.build()
+}
+
+pub fn __std_sha256(s: str) -> str {
+    var msg = Bytes.new()
+    var i: i64 = 0
+    while true {
+        let b = str.byte_at(s, i)
+        if b == 0 { break }
+        msg.push(b); i += 1
+    }
+    __std_sha256_bytes(msg)
 }
 
 // ===========================================================================

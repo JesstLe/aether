@@ -19,6 +19,13 @@ pub fn emit_elf64_bytes() -> Bytes {
         rdata.push(0)
         li += 1
     }
+    while (rdata.len() & 7) != 0 { rdata.push(0) }
+    var fi: i64 = 0
+    while fi < g_f64_bits.len() {
+        g_f64_rva[fi] = rdata_vaddr + rdata.len()
+        bytes_push_u64(rdata, g_f64_bits[fi])
+        fi += 1
+    }
 
     // Data section (globals + runtime slots)
     let data_off = align_up(rdata_off + rdata.len(), 16)
@@ -57,6 +64,8 @@ pub fn emit_elf64_bytes() -> Bytes {
             tgt_va = g_glob_rva[idx]
         } else if rk == RK_DATA {
             tgt_va = data_vaddrs[idx]
+        } else if rk == RK_F64 {
+            tgt_va = g_f64_rva[idx]
         }
         patch32(at, tgt_va - next_va)
         ri += 1

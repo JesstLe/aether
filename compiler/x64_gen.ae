@@ -11,25 +11,31 @@
 //   - Executable algebraic effects (tail-resumptive + abortive unwind) & Win32 multi-threading!
 
 const CG_FRAME_SIZE: i64 = 3976  // 3976 % 16 == 8 AND < 4096 (single Win64 guard page, zero __chkstk!)
-const CG_XMM_SAVE: i64   = 64    // [rbp-64 .. rbp-136]: XMM6..XMM15 save area (10 Win64 callee-saved XMMs)
-const CG_LOCAL_BASE: i64 = 144   // [rbp-144 .. rbp-3192]: 3048B (381 stack locals & unboxed aggregates)
+const CG_ENV_SLOT: i64   = 64    // [rbp-64]: lifted closure/handler/spawn/parfor env_ptr (after 7 GPR pushes)
+const CG_XMM_SAVE: i64   = 72    // [rbp-72 .. rbp-144]: XMM6..XMM15 save area (only saved when fn uses f64!)
+const CG_LOCAL_BASE: i64 = 152   // [rbp-152 .. rbp-3192]: 3040B stack locals & unboxed aggregates
 const CG_TEMP_BASE: i64  = 3200  // [rbp-3200 .. rbp-3968]: 96 nested expression temporaries
 
 // Per-function codegen state
 static mut g_cg_loff: Vec[i64] = 0
 static mut g_cg_llen: Vec[i64] = 0
 static mut g_cg_lty: Vec[i64] = 0
-static mut g_cg_lreg: Vec[i64] = 0    // -1=stack, 0..15=GPR, 106..113=XMM(reg-100)
+static mut g_cg_lreg: Vec[i64] = 0    // -1=stack/const, 0..15=GPR, 106..115=XMM(reg-100)
 static mut g_cg_lslot: Vec[i64] = 0   // positive offset from RBP (access at [rbp - slot])
 static mut g_cg_lsize: Vec[i64] = 0   // byte size (8 for scalar, >8 for unboxed struct/enum/tuple/array)
 static mut g_cg_ldrop: Vec[i64] = 0   // RAII drop kind (0=none)
 static mut g_cg_lmoved: Vec[i64] = 0  // 1 if moved/returned
 static mut g_cg_lcap: Vec[i64] = 0    // >=0 byte offset in __env if captured inside lifted fn
+static mut g_cg_lckind: Vec[i64] = 0  // 0=runtime local, 1=compile-time i64 const, 2=compile-time f64 const
+static mut g_cg_lcval: Vec[i64] = 0   // compile-time constant value / IEEE-754 bits
 
-static mut g_cg_next_slot: i64 = 144
+static mut g_cg_next_slot: i64 = 152
 static mut g_cg_tmp_d: i64 = 0
+static mut g_cg_xtmp_d: i64 = 0       // caller-saved XMM2..XMM5 zero-spill expression temp depth
 static mut g_cg_gpr_used: i64 = 0
 static mut g_cg_xmm_used: i64 = 0
+static mut g_cg_uses_f64: i64 = 0     // 0=integer-only fn (skip all 20 XMM save/restore instructions!)
+static mut g_cg_cval: i64 = 0         // scratch return for cg_try_i64_const / cg_try_f64_const
 static mut g_cg_cur_fn: i64 = 0
 static mut g_cg_tail_pos: i64 = 0
 static mut g_cg_is_handler: i64 = 0
@@ -68,12 +74,139 @@ static mut g_pin_forbid_off: Vec[i64] = 0
 static mut g_pin_forbid_len: Vec[i64] = 0
 
 pub fn cg_gpr_by_slot(idx: i64) -> i64 {
+    // All 7 Win64 callee-saved non-volatile GPRs (verified untouched by x64_rt.ae & kernel32!)
     if idx == 0 { return RBX }
     if idx == 1 { return R12 }
     if idx == 2 { return R13 }
     if idx == 3 { return R14 }
     if idx == 4 { return R15 }
+    if idx == 5 { return RSI }
+    if idx == 6 { return RDI }
     -1
+}
+
+// Conservative pre-scan: returns 1 if function body touches any f64 value/local.
+// When 0, prologue/epilogue skip all 20 XMM save/restore ops & cg_add_local never touches XMM6..XMM15!
+pub fn cg_scan_uses_f64(node: i64) -> i64 {
+    if node <= 0 { return 0 }
+    if g_nty[node] == TY_F64 { return 1 }
+    let k = g_nk[node]
+    if k == NK_FLOAT { return 1 }
+    if k == NK_CAST && g_nb[node] == TY_F64 { return 1 }
+    if k == NK_LET {
+        if g_nc[node] == TY_F64 { return 1 }
+        return cg_scan_uses_f64(g_nd[node])
+    }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if cg_scan_uses_f64(g_ch[co + i]) != 0 { return 1 }; i += 1 }
+        return cg_scan_uses_f64(g_na[node])
+    }
+    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_BECOME || k == NK_TAKE || k == NK_TRY || k == NK_RESUME || k == NK_LOOP {
+        return cg_scan_uses_f64(g_na[node])
+    }
+    if k == NK_UNARY { return cg_scan_uses_f64(g_nb[node]) }
+    if k == NK_BIN || k == NK_ASSIGN {
+        if cg_scan_uses_f64(g_nb[node]) != 0 { return 1 }
+        return cg_scan_uses_f64(g_nc[node])
+    }
+    if k == NK_IF {
+        if cg_scan_uses_f64(g_na[node]) != 0 { return 1 }
+        if cg_scan_uses_f64(g_nb[node]) != 0 { return 1 }
+        return cg_scan_uses_f64(g_nc[node])
+    }
+    if k == NK_WHILE {
+        if cg_scan_uses_f64(g_na[node]) != 0 { return 1 }
+        return cg_scan_uses_f64(g_nb[node])
+    }
+    if k == NK_FOR {
+        if cg_scan_uses_f64(g_nc[node]) != 0 || cg_scan_uses_f64(g_nd[node]) != 0 { return 1 }
+        if g_ch_len[node] > 0 { return cg_scan_uses_f64(g_ch[g_ch_off[node]]) }
+        return 0
+    }
+    if k == NK_CALL || k == NK_MCALL || k == NK_PERFORM || k == NK_TUPLE || k == NK_ARRAY {
+        if (k == NK_CALL || k == NK_MCALL) && cg_scan_uses_f64(g_na[node]) != 0 { return 1 }
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if cg_scan_uses_f64(g_ch[co + i]) != 0 { return 1 }; i += 1 }
+        return 0
+    }
+    if k == NK_MATCH {
+        if cg_scan_uses_f64(g_na[node]) != 0 { return 1 }
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            if cg_scan_uses_f64(g_nb[arm]) != 0 || cg_scan_uses_f64(g_nc[arm]) != 0 { return 1 }
+            i += 1
+        }
+        return 0
+    }
+    if k == NK_HANDLE { return cg_scan_uses_f64(g_na[node]) }
+    if k == NK_INDEX || k == NK_ASSERT {
+        if cg_scan_uses_f64(g_na[node]) != 0 { return 1 }
+        return cg_scan_uses_f64(g_nb[node])
+    }
+    if k == NK_FIELD || k == NK_TUP_IDX || k == NK_CAST { return cg_scan_uses_f64(g_na[node]) }
+    0
+}
+
+// Returns 1 if evaluating `node` may invoke an external call that clobbers caller-saved XMM2..XMM5.
+// Note: `math.sqrt` lowers inline to `sqrtsd` (zero call, preserves XMM2..XMM5!).
+pub fn cg_expr_has_call(node: i64) -> i64 {
+    if node <= 0 { return 0 }
+    let k = g_nk[node]
+    if k == NK_INT || k == NK_FLOAT || k == NK_BOOL || k == NK_IDENT { return 0 }
+    if k == NK_UNARY { return cg_expr_has_call(g_nb[node]) }
+    if k == NK_CAST { return cg_expr_has_call(g_na[node]) }
+    if k == NK_BIN {
+        if cg_expr_has_call(g_nb[node]) != 0 { return 1 }
+        return cg_expr_has_call(g_nc[node])
+    }
+    if k == NK_MCALL && g_nk[g_na[node]] == NK_IDENT && slice_eq_str(g_na[g_na[node]], g_nb[g_na[node]], "math") != 0 && slice_eq_str(g_nb[node], g_nc[node], "sqrt") != 0 && g_ch_len[node] == 1 {
+        return cg_expr_has_call(g_ch[g_ch_off[node]])
+    }
+    1
+}
+
+// Compile-time scalar constant helpers (immutable `let` + `const` propagation!)
+pub fn cg_try_i64_const(node: i64) -> i64 {
+    if node <= 0 { return 0 }
+    let k = g_nk[node]
+    if k == NK_INT { g_cg_cval = g_na[node]; return 1 }
+    if k == NK_UNARY && g_na[node] == UN_NEG && g_nk[g_nb[node]] == NK_INT {
+        g_cg_cval = 0 - g_na[g_nb[node]]; return 1
+    }
+    if k == NK_IDENT {
+        let li = cg_find_local(g_na[node], g_nb[node])
+        if li >= 0 {
+            if g_cg_lckind[li] == 1 { g_cg_cval = g_cg_lcval[li]; return 1 }
+            return 0
+        }
+        let cid = find_const(g_na[node], g_nb[node])
+        if cid >= 0 && g_const_ty[cid] != TY_F64 { g_cg_cval = g_const_val[cid]; return 1 }
+    }
+    0
+}
+
+pub fn cg_try_f64_const(node: i64) -> i64 {
+    if node <= 0 { return 0 }
+    let k = g_nk[node]
+    if k == NK_FLOAT { g_cg_cval = g_na[node]; return 1 }
+    if k == NK_UNARY && g_na[node] == UN_NEG && g_nk[g_nb[node]] == NK_FLOAT {
+        g_cg_cval = g_na[g_nb[node]] ^ (-9223372036854775807 - 1); return 1
+    }
+    if k == NK_IDENT {
+        let li = cg_find_local(g_na[node], g_nb[node])
+        if li >= 0 {
+            if g_cg_lckind[li] == 2 { g_cg_cval = g_cg_lcval[li]; return 1 }
+            return 0
+        }
+        let cid = find_const(g_na[node], g_nb[node])
+        if cid >= 0 && g_const_ty[cid] == TY_F64 { g_cg_cval = g_const_val[cid]; return 1 }
+    }
+    0
 }
 
 pub fn cg_drop_kind_for_ty(ty: i64) -> i64 {
@@ -231,14 +364,14 @@ pub fn cg_add_local(off: i64, len: i64, ty: i64, can_drop: i64) -> i64 {
     var reg: i64 = -1
     var slot: i64 = 0
     let is_agg = cg_is_agg_ty(ty)
-    if is_agg == 0 && cg_is_pin_forbidden(off, len) == 0 && g_cg_in_env == 0 {
+    if is_agg == 0 && cg_is_pin_forbidden(off, len) == 0 {
         if ty == TY_F64 {
-            if g_cg_xmm_used < 10 {
+            if g_cg_uses_f64 != 0 && g_cg_xmm_used < 10 {
                 reg = 106 + g_cg_xmm_used
                 g_cg_xmm_used += 1
             }
         } else {
-            if g_cg_gpr_used < 5 {
+            if g_cg_gpr_used < 7 {
                 reg = cg_gpr_by_slot(g_cg_gpr_used)
                 g_cg_gpr_used += 1
             }
@@ -251,14 +384,28 @@ pub fn cg_add_local(off: i64, len: i64, ty: i64, can_drop: i64) -> i64 {
     g_cg_loff.push(off); g_cg_llen.push(len); g_cg_lty.push(ty)
     g_cg_lreg.push(reg); g_cg_lslot.push(slot); g_cg_lsize.push(sz)
     g_cg_ldrop.push(dk); g_cg_lmoved.push(0); g_cg_lcap.push(-1)
+    g_cg_lckind.push(0); g_cg_lcval.push(0)
+    idx
+}
+
+pub fn cg_add_const_local(off: i64, len: i64, ty: i64, ckind: i64, cval: i64) -> i64 {
+    let idx = g_cg_loff.len()
+    g_cg_loff.push(off); g_cg_llen.push(len); g_cg_lty.push(ty)
+    g_cg_lreg.push(-1); g_cg_lslot.push(0); g_cg_lsize.push(8)
+    g_cg_ldrop.push(0); g_cg_lmoved.push(0); g_cg_lcap.push(-1)
+    g_cg_lckind.push(ckind); g_cg_lcval.push(cval)
     idx
 }
 
 pub fn cg_load_local_i64(dst_reg: i64, li: i64) {
+    if g_cg_lckind[li] != 0 {
+        x_mov_ri64(dst_reg, g_cg_lcval[li])
+        return
+    }
     let cap = g_cg_lcap[li]
     if cap >= 0 {
-        // Captured inside lifted fn: env_ptr is at [rbp - 48] (never clobbers saved RBX at [rbp - 8]!)
-        x_mov_rm64(R11, RBP, -48)
+        // Captured inside lifted fn: env_ptr is at [rbp - 64] (after 7 saved GPRs!)
+        x_mov_rm64(R11, RBP, 0 - CG_ENV_SLOT)
         let byref = cap & 1
         let coff = cap >> 1
         if byref != 0 {
@@ -282,6 +429,12 @@ pub fn cg_load_local_i64(dst_reg: i64, li: i64) {
 }
 
 pub fn cg_load_local_f64(dst_xmm: i64, li: i64) {
+    if g_cg_lckind[li] == 2 {
+        let bits = g_cg_lcval[li]
+        if bits == 0 { x_xorpd_xx(dst_xmm, dst_xmm) }
+        else { x_movsd_xrip(dst_xmm, intern_f64(bits)) }
+        return
+    }
     let cap = g_cg_lcap[li]
     if cap >= 0 {
         cg_load_local_i64(RAX, li)
@@ -301,7 +454,7 @@ pub fn cg_load_local_f64(dst_xmm: i64, li: i64) {
 pub fn cg_store_local_i64(li: i64, src_reg: i64) {
     let cap = g_cg_lcap[li]
     if cap >= 0 {
-        x_mov_rm64(R11, RBP, -48)
+        x_mov_rm64(R11, RBP, 0 - CG_ENV_SLOT)
         let byref = cap & 1
         let coff = cap >> 1
         if byref != 0 {
@@ -342,7 +495,7 @@ pub fn cg_store_local_f64(li: i64, src_xmm: i64) {
 pub fn cg_addr_local(dst_reg: i64, li: i64) {
     let cap = g_cg_lcap[li]
     if cap >= 0 {
-        x_mov_rm64(R11, RBP, -48)
+        x_mov_rm64(R11, RBP, 0 - CG_ENV_SLOT)
         let byref = cap & 1
         let coff = cap >> 1
         if byref != 0 { x_mov_rm64(dst_reg, R11, coff) }
@@ -442,16 +595,30 @@ pub fn expr_has_resume(node: i64) -> i64 {
 }
 
 // ===========================================================================
-// 1. Direct SSE2 f64 Expression Evaluator (result in XMM0, ZERO GPR roundtrips!)
+// 1. Direct SSE2 f64 Expression Evaluator (RIP-relative f64 pool + zero-spill XMM2..XMM5!)
 // ===========================================================================
+pub fn cg_emit_f64_op_rip(op: i64, dst_xmm: i64, bits: i64) {
+    let fi = intern_f64(bits)
+    if op == TK_PLUS { x_addsd_xrip(dst_xmm, fi) }
+    else if op == TK_MINUS { x_subsd_xrip(dst_xmm, fi) }
+    else if op == TK_STAR { x_mulsd_xrip(dst_xmm, fi) }
+    else if op == TK_SLASH { x_divsd_xrip(dst_xmm, fi) }
+}
+
+pub fn cg_emit_f64_op_xx(op: i64, dst_xmm: i64, src_xmm: i64) {
+    if op == TK_PLUS { x_addsd_xx(dst_xmm, src_xmm) }
+    else if op == TK_MINUS { x_subsd_xx(dst_xmm, src_xmm) }
+    else if op == TK_STAR { x_mulsd_xx(dst_xmm, src_xmm) }
+    else if op == TK_SLASH { x_divsd_xx(dst_xmm, src_xmm) }
+}
+
 pub fn cg_expr_f64(node: i64) {
     if node <= 0 { x_xorpd_xx(0, 0); return }
     let k = g_nk[node]
-    if k == NK_FLOAT {
-        let bits = g_na[node]
+    if cg_try_f64_const(node) != 0 {
+        let bits = g_cg_cval
         if bits == 0 { x_xorpd_xx(0, 0); return }
-        x_mov_ri64(RAX, bits)
-        x_movq_xg(0, RAX)
+        x_movsd_xrip(0, intern_f64(bits))
         return
     }
     if k == NK_IDENT {
@@ -459,7 +626,9 @@ pub fn cg_expr_f64(node: i64) {
         if li >= 0 { cg_load_local_f64(0, li); return }
         let cid = find_const(g_na[node], g_nb[node])
         if cid >= 0 {
-            x_mov_ri64(RAX, g_const_val[cid]); x_movq_xg(0, RAX); return
+            let bits = g_const_val[cid]
+            if bits == 0 { x_xorpd_xx(0, 0) } else { x_movsd_xrip(0, intern_f64(bits)) }
+            return
         }
         let gi = find_global(g_na[node], g_nb[node])
         if gi >= 0 {
@@ -475,8 +644,7 @@ pub fn cg_expr_f64(node: i64) {
     }
     if k == NK_UNARY && g_na[node] == UN_NEG {
         cg_expr_f64(g_nb[node])
-        x_mov_ri64(RAX, -9223372036854775807 - 1)
-        x_movq_xg(1, RAX)
+        x_movsd_xrip(1, intern_f64(-9223372036854775807 - 1))
         x_xorpd_xx(0, 1)
         return
     }
@@ -488,49 +656,90 @@ pub fn cg_expr_f64(node: i64) {
     }
     if k == NK_BIN {
         let op = g_na[node]; let lhs = g_nb[node]; let rhs = g_nc[node]
-        cg_expr_f64(lhs)
-        // Fast path: if rhs is a register-pinned or stack f64 local, ZERO stack spill of XMM0!
+        // Algebraic strength reduction: `2.0 * x` or `x * 2.0` -> `addsd xmm0, xmm0` (1 cycle!)
+        if op == TK_STAR {
+            if cg_try_f64_const(lhs) != 0 && g_cg_cval == 4611686018427387904 {
+                cg_expr_f64(rhs); x_addsd_xx(0, 0); return
+            }
+            if cg_try_f64_const(rhs) != 0 && g_cg_cval == 4611686018427387904 {
+                cg_expr_f64(lhs); x_addsd_xx(0, 0); return
+            }
+        }
+        // Fast path A: rhs is a compile-time f64 constant -> single RIP-relative SSE2 op!
+        if cg_try_f64_const(rhs) != 0 {
+            let rbits = g_cg_cval
+            cg_expr_f64(lhs)
+            cg_emit_f64_op_rip(op, 0, rbits)
+            return
+        }
+        // Fast path B: rhs is a register-pinned or stack f64 local -> ZERO spill of XMM0!
         var fast_xmm: i64 = -1
         var stack_slot: i64 = -1
         if g_nk[rhs] == NK_IDENT {
             let ri = cg_find_local(g_na[rhs], g_nb[rhs])
-            if ri >= 0 && g_cg_lcap[ri] < 0 {
+            if ri >= 0 && g_cg_lcap[ri] < 0 && g_cg_lckind[ri] == 0 {
                 if g_cg_lreg[ri] >= 100 { fast_xmm = g_cg_lreg[ri] - 100 }
                 else if g_cg_lreg[ri] < 0 && g_cg_lty[ri] == TY_F64 { stack_slot = g_cg_lslot[ri] }
             }
         }
         if fast_xmm >= 0 {
-            if op == TK_PLUS { x_addsd_xx(0, fast_xmm) }
-            else if op == TK_MINUS { x_subsd_xx(0, fast_xmm) }
-            else if op == TK_STAR { x_mulsd_xx(0, fast_xmm) }
-            else if op == TK_SLASH { x_divsd_xx(0, fast_xmm) }
+            cg_expr_f64(lhs)
+            cg_emit_f64_op_xx(op, 0, fast_xmm)
             return
         }
         if stack_slot >= 0 {
+            cg_expr_f64(lhs)
             x_movsd_xm(1, RBP, 0 - stack_slot)
-            if op == TK_PLUS { x_addsd_xx(0, 1) }
-            else if op == TK_MINUS { x_subsd_xx(0, 1) }
-            else if op == TK_STAR { x_mulsd_xx(0, 1) }
-            else if op == TK_SLASH { x_divsd_xx(0, 1) }
+            cg_emit_f64_op_xx(op, 0, 1)
             return
         }
-        // Fast path 2: rhs is a float literal -> load directly into XMM1 (zero stack spill!)
-        if g_nk[rhs] == NK_FLOAT {
-            x_mov_ri64(RAX, g_na[rhs]); x_movq_xg(1, RAX)
-            if op == TK_PLUS { x_addsd_xx(0, 1) }
-            else if op == TK_MINUS { x_subsd_xx(0, 1) }
-            else if op == TK_STAR { x_mulsd_xx(0, 1) }
-            else if op == TK_SLASH { x_divsd_xx(0, 1) }
+        // Fast path C: lhs is a simple f64 const/local and rhs is complex (e.g. `dt / (d2 * sqrt(d2))`)!
+        // Evaluate rhs FIRST -> ZERO spill!
+        if cg_try_f64_const(lhs) != 0 {
+            let lbits = g_cg_cval
+            cg_expr_f64(rhs)
+            if op == TK_PLUS || op == TK_STAR {
+                cg_emit_f64_op_rip(op, 0, lbits)
+            } else {
+                x_movsd_xx(1, 0)
+                if lbits == 0 { x_xorpd_xx(0, 0) } else { x_movsd_xrip(0, intern_f64(lbits)) }
+                cg_emit_f64_op_xx(op, 0, 1)
+            }
+            return
+        }
+        if g_nk[lhs] == NK_IDENT {
+            let li = cg_find_local(g_na[lhs], g_nb[lhs])
+            if li >= 0 && g_cg_lcap[li] < 0 && g_cg_lckind[li] == 0 && g_cg_lty[li] == TY_F64 {
+                cg_expr_f64(rhs)
+                if op == TK_PLUS || op == TK_STAR {
+                    if g_cg_lreg[li] >= 100 { cg_emit_f64_op_xx(op, 0, g_cg_lreg[li] - 100) }
+                    else { x_movsd_xm(1, RBP, 0 - g_cg_lslot[li]); cg_emit_f64_op_xx(op, 0, 1) }
+                } else {
+                    x_movsd_xx(1, 0)
+                    cg_load_local_f64(0, li)
+                    cg_emit_f64_op_xx(op, 0, 1)
+                }
+                return
+            }
+        }
+        // Fast path D: both lhs and rhs complex, but rhs has NO function calls -> use caller-saved XMM2..XMM5!
+        cg_expr_f64(lhs)
+        if cg_expr_has_call(rhs) == 0 && g_cg_xtmp_d < 4 {
+            let tx = 2 + g_cg_xtmp_d
+            g_cg_xtmp_d += 1
+            x_movsd_xx(tx, 0)
+            cg_expr_f64(rhs)
+            x_movsd_xx(1, 0)
+            x_movsd_xx(0, tx)
+            g_cg_xtmp_d -= 1
+            cg_emit_f64_op_xx(op, 0, 1)
             return
         }
         let _ = cg_tmp_push_xmm(0)
         cg_expr_f64(rhs)
         x_movsd_xx(1, 0)
         cg_tmp_pop_xmm(0)
-        if op == TK_PLUS { x_addsd_xx(0, 1) }
-        else if op == TK_MINUS { x_subsd_xx(0, 1) }
-        else if op == TK_STAR { x_mulsd_xx(0, 1) }
-        else if op == TK_SLASH { x_divsd_xx(0, 1) }
+        cg_emit_f64_op_xx(op, 0, 1)
         return
     }
     // Fallback: evaluate as 64-bit value in RAX and move bits to XMM0
@@ -556,10 +765,14 @@ pub fn cg_emit_jcc_false(cond: i64) -> i64 {
             if cg_is_f64_expr(lhs) != 0 || cg_is_f64_expr(rhs) != 0 {
                 if op == TK_GT || op == TK_GE || op == TK_LT || op == TK_LE {
                     cg_expr_f64(lhs)
+                    if (op == TK_GT || op == TK_GE) && cg_try_f64_const(rhs) != 0 {
+                        x_ucomisd_xrip(0, intern_f64(g_cg_cval))
+                        return x_jcc_rel32(if op == TK_GT { CC_BE } else { CC_B })
+                    }
                     var rx: i64 = -1; var rslot: i64 = -1
                     if g_nk[rhs] == NK_IDENT {
                         let ri = cg_find_local(g_na[rhs], g_nb[rhs])
-                        if ri >= 0 && g_cg_lcap[ri] < 0 {
+                        if ri >= 0 && g_cg_lcap[ri] < 0 && g_cg_lckind[ri] == 0 {
                             if g_cg_lreg[ri] >= 100 { rx = g_cg_lreg[ri] - 100 }
                             else if g_cg_lreg[ri] < 0 && g_cg_lty[ri] == TY_F64 { rslot = g_cg_lslot[ri] }
                         }
@@ -569,8 +782,9 @@ pub fn cg_emit_jcc_false(cond: i64) -> i64 {
                         rreg = rx
                     } else if rslot >= 0 {
                         x_movsd_xm(1, RBP, 0 - rslot)
-                    } else if g_nk[rhs] == NK_FLOAT {
-                        x_mov_ri64(RAX, g_na[rhs]); x_movq_xg(1, RAX)
+                    } else if cg_try_f64_const(rhs) != 0 {
+                        let bits = g_cg_cval
+                        if bits == 0 { x_xorpd_xx(1, 1) } else { x_movsd_xrip(1, intern_f64(bits)) }
                     } else {
                         let _ = cg_tmp_push_xmm(0)
                         cg_expr_f64(rhs); x_movsd_xx(1, 0)
@@ -583,26 +797,39 @@ pub fn cg_emit_jcc_false(cond: i64) -> i64 {
                     x_ucomisd_xx(rreg, 0); return x_jcc_rel32(CC_B)
                 }
             } else {
-                cg_expr_i64(lhs)
-                if g_nk[rhs] == NK_INT && g_na[rhs] >= -2147483648 && g_na[rhs] <= 2147483647 {
-                    x_cmp_ri32(RAX, g_na[rhs])
+                // Direct pinned-GPR `cmp reg, imm/reg` when lhs is a pinned GPR local!
+                var cmp_lhs_r = RAX
+                if g_nk[lhs] == NK_IDENT {
+                    let li = cg_find_local(g_na[lhs], g_nb[lhs])
+                    if li >= 0 && g_cg_lcap[li] < 0 && g_cg_lckind[li] == 0 && g_cg_lreg[li] >= 0 && g_cg_lreg[li] < 16 {
+                        cmp_lhs_r = g_cg_lreg[li]
+                    }
+                }
+                if cmp_lhs_r == RAX { cg_expr_i64(lhs) }
+                if cg_try_i64_const(rhs) != 0 && g_cg_cval >= -2147483648 && g_cg_cval <= 2147483647 {
+                    x_cmp_ri32(cmp_lhs_r, g_cg_cval)
                 } else {
                     var done_cmp: i64 = 0
                     if g_nk[rhs] == NK_IDENT {
                         let ri = cg_find_local(g_na[rhs], g_nb[rhs])
-                        if ri >= 0 && g_cg_lcap[ri] < 0 {
+                        if ri >= 0 && g_cg_lcap[ri] < 0 && g_cg_lckind[ri] == 0 {
                             if g_cg_lreg[ri] >= 0 && g_cg_lreg[ri] < 16 {
-                                x_cmp_rr(RAX, g_cg_lreg[ri]); done_cmp = 1
+                                x_cmp_rr(cmp_lhs_r, g_cg_lreg[ri]); done_cmp = 1
                             } else if g_cg_lreg[ri] < 0 && cg_is_agg_ty(g_cg_lty[ri]) == 0 {
                                 x_mov_rm64(RCX, RBP, 0 - g_cg_lslot[ri])
-                                x_cmp_rr(RAX, RCX); done_cmp = 1
+                                x_cmp_rr(cmp_lhs_r, RCX); done_cmp = 1
                             }
                         }
                     }
                     if done_cmp == 0 {
-                        let _ = cg_tmp_push(RAX)
-                        cg_expr_i64(rhs); x_mov_rr(RCX, RAX)
-                        cg_tmp_pop(RAX); x_cmp_rr(RAX, RCX)
+                        if cmp_lhs_r != RAX {
+                            cg_expr_i64(rhs)
+                            x_cmp_rr(cmp_lhs_r, RAX)
+                        } else {
+                            let _ = cg_tmp_push(RAX)
+                            cg_expr_i64(rhs); x_mov_rr(RCX, RAX)
+                            cg_tmp_pop(RAX); x_cmp_rr(RAX, RCX)
+                        }
                     }
                 }
                 if op == TK_EQEQ { return x_jcc_rel32(CC_NE) }
@@ -914,7 +1141,7 @@ pub fn cg_expr_i64(node: i64) {
             var rx: i64 = -1; var rslot: i64 = -1
             if g_nk[rhs] == NK_IDENT {
                 let ri = cg_find_local(g_na[rhs], g_nb[rhs])
-                if ri >= 0 && g_cg_lcap[ri] < 0 {
+                if ri >= 0 && g_cg_lcap[ri] < 0 && g_cg_lckind[ri] == 0 {
                     if g_cg_lreg[ri] >= 100 { rx = g_cg_lreg[ri] - 100 }
                     else if g_cg_lreg[ri] < 0 && g_cg_lty[ri] == TY_F64 { rslot = g_cg_lslot[ri] }
                 }
@@ -924,9 +1151,8 @@ pub fn cg_expr_i64(node: i64) {
             } else if rslot >= 0 {
                 x_movsd_xm(1, RBP, 0 - rslot)
                 x_ucomisd_xx(0, 1)
-            } else if g_nk[rhs] == NK_FLOAT {
-                x_mov_ri64(RAX, g_na[rhs]); x_movq_xg(1, RAX)
-                x_ucomisd_xx(0, 1)
+            } else if cg_try_f64_const(rhs) != 0 {
+                x_ucomisd_xrip(0, intern_f64(g_cg_cval))
             } else {
                 let _ = cg_tmp_push_xmm(0)
                 cg_expr_f64(rhs); x_movsd_xx(1, 0)
@@ -941,10 +1167,10 @@ pub fn cg_expr_i64(node: i64) {
             return
         }
 
-        // Fast integer paths: `3 * x + 1` or `rhs` is immediate/register-pinned local!
+        // Fast integer paths: `3 * x + 1` or `rhs` is immediate/const/register-pinned local!
         cg_expr_i64(lhs)
-        if g_nk[rhs] == NK_INT {
-            let imm = g_na[rhs]
+        if cg_try_i64_const(rhs) != 0 {
+            let imm = g_cg_cval
             if imm >= -2147483648 && imm <= 2147483647 {
                 if op == TK_PLUS { x_add_ri32(RAX, imm); return }
                 if op == TK_MINUS { x_sub_ri32(RAX, imm); return }
@@ -965,7 +1191,7 @@ pub fn cg_expr_i64(node: i64) {
         var fast_r: i64 = -1
         if g_nk[rhs] == NK_IDENT {
             let ri = cg_find_local(g_na[rhs], g_nb[rhs])
-            if ri >= 0 && g_cg_lcap[ri] < 0 && g_cg_lreg[ri] >= 0 && g_cg_lreg[ri] < 16 {
+            if ri >= 0 && g_cg_lcap[ri] < 0 && g_cg_lckind[ri] == 0 && g_cg_lreg[ri] >= 0 && g_cg_lreg[ri] < 16 {
                 fast_r = g_cg_lreg[ri]
             }
         }
@@ -998,7 +1224,7 @@ pub fn cg_expr_i64(node: i64) {
         var rhs_loaded: i64 = 0
         if g_nk[rhs] == NK_IDENT {
             let ri = cg_find_local(g_na[rhs], g_nb[rhs])
-            if ri >= 0 && g_cg_lcap[ri] < 0 && g_cg_lreg[ri] < 0 && cg_is_agg_ty(g_cg_lty[ri]) == 0 {
+            if ri >= 0 && g_cg_lcap[ri] < 0 && g_cg_lckind[ri] == 0 && g_cg_lreg[ri] < 0 && cg_is_agg_ty(g_cg_lty[ri]) == 0 {
                 x_mov_rm64(RCX, RBP, 0 - g_cg_lslot[ri])
                 rhs_loaded = 1
             }
@@ -1046,6 +1272,14 @@ pub fn cg_expr_i64(node: i64) {
                 if g_cg_lty[li] == TY_F64 {
                     if op == TK_EQ {
                         cg_expr_f64(rhs); cg_store_local_f64(li, 0)
+                    } else if g_cg_lcap[li] < 0 && g_cg_lreg[li] >= 100 {
+                        // Single-instruction in-place SSE2 compound op: `subsd xmm(r), xmm0`!
+                        let xr = g_cg_lreg[li] - 100
+                        cg_expr_f64(rhs)
+                        if op == TK_PLUSEQ { x_addsd_xx(xr, 0) }
+                        else if op == TK_MINUSEQ { x_subsd_xx(xr, 0) }
+                        else if op == TK_STAREQ { x_mulsd_xx(xr, 0) }
+                        else if op == TK_SLASHEQ { x_divsd_xx(xr, 0) }
                     } else {
                         cg_expr_f64(rhs); x_movsd_xx(1, 0)
                         cg_load_local_f64(0, li)
@@ -1371,9 +1605,20 @@ pub fn cg_expr_i64(node: i64) {
             let st = g_ch[co + i]
             let sk = g_nk[st]
             if sk == NK_LET {
-                let pat = g_na[st]; let ann = g_nc[st]; let init = g_nd[st]
+                let pat = g_na[st]; let is_mut = g_nb[st]; let ann = g_nc[st]; let init = g_nd[st]
                 let vty = if ann != 0 { ann } else { g_nty[init] }
                 let can_drop = if g_nk[init] == NK_IDENT || g_nk[init] == NK_CAST || g_nk[init] == NK_INDEX { 0 } else { 1 }
+                // Compile-time immutable scalar `let` constant propagation (frees GPR/XMM regs!)
+                if is_mut == 0 && g_nk[pat] == NK_PAT_IDENT && cg_is_pin_forbidden(g_na[pat], g_nb[pat]) == 0 {
+                    if vty == TY_F64 && cg_try_f64_const(init) != 0 {
+                        let _ = cg_add_const_local(g_na[pat], g_nb[pat], TY_F64, 2, g_cg_cval)
+                        i += 1; continue
+                    }
+                    if vty == TY_I64 && cg_try_i64_const(init) != 0 {
+                        let _ = cg_add_const_local(g_na[pat], g_nb[pat], TY_I64, 1, g_cg_cval)
+                        i += 1; continue
+                    }
+                }
                 if g_nk[pat] == NK_PAT_IDENT && vty == TY_F64 {
                     cg_expr_f64(init)
                     let li = cg_add_local(g_na[pat], g_nb[pat], TY_F64, 0)
@@ -1419,6 +1664,7 @@ pub fn cg_expr_i64(node: i64) {
             let _ = g_cg_loff.pop(); let _ = g_cg_llen.pop(); let _ = g_cg_lty.pop()
             let _ = g_cg_lreg.pop(); let _ = g_cg_lslot.pop(); let _ = g_cg_lsize.pop()
             let _ = g_cg_ldrop.pop(); let _ = g_cg_lmoved.pop(); let _ = g_cg_lcap.pop()
+            let _ = g_cg_lckind.pop(); let _ = g_cg_lcval.pop()
         }
         g_cg_gpr_used = gpr_mark
         g_cg_xmm_used = xmm_mark
@@ -1476,14 +1722,31 @@ pub fn cg_expr_i64(node: i64) {
         cg_expr_i64(g_nc[node])
         let iv = cg_add_local(g_na[node], g_nb[node], TY_I64, 0)
         cg_store_local_i64(iv, RAX)
-        cg_expr_i64(g_nd[node])
-        let end_slot = cg_alloc_stack(8)
-        x_mov_mr64(RBP, 0 - end_slot, RAX)
+
+        // Direct immediate `cmp iv_reg, end_imm` when loop bound is a compile-time constant!
+        var end_is_imm: i64 = 0
+        var end_imm: i64 = 0
+        var end_slot: i64 = 0
+        if cg_try_i64_const(g_nd[node]) != 0 && g_cg_cval >= -2147483648 && g_cg_cval <= 2147483647 {
+            end_is_imm = 1; end_imm = g_cg_cval
+        } else {
+            cg_expr_i64(g_nd[node])
+            end_slot = cg_alloc_stack(8)
+            x_mov_mr64(RBP, 0 - end_slot, RAX)
+        }
 
         let ltop = cpos()
-        cg_load_local_i64(RAX, iv)
-        x_mov_rm64(RCX, RBP, 0 - end_slot)
-        x_cmp_rr(RAX, RCX)
+        if end_is_imm != 0 {
+            if g_cg_lreg[iv] >= 0 && g_cg_lreg[iv] < 16 {
+                x_cmp_ri32(g_cg_lreg[iv], end_imm)
+            } else {
+                cg_load_local_i64(RAX, iv); x_cmp_ri32(RAX, end_imm)
+            }
+        } else {
+            cg_load_local_i64(RAX, iv)
+            x_mov_rm64(RCX, RBP, 0 - end_slot)
+            x_cmp_rr(RAX, RCX)
+        }
         let jend = x_jcc_rel32(if g_ne[node] != 0 { CC_G } else { CC_GE })
 
         // Reserve continue jump placeholder (patched to step block below!)
@@ -1510,6 +1773,7 @@ pub fn cg_expr_i64(node: i64) {
             let _ = g_cg_loff.pop(); let _ = g_cg_llen.pop(); let _ = g_cg_lty.pop()
             let _ = g_cg_lreg.pop(); let _ = g_cg_lslot.pop(); let _ = g_cg_lsize.pop()
             let _ = g_cg_ldrop.pop(); let _ = g_cg_lmoved.pop(); let _ = g_cg_lcap.pop()
+            let _ = g_cg_lckind.pop(); let _ = g_cg_lcval.pop()
         }
         g_cg_gpr_used = gpr_mark
         g_cg_xmm_used = xmm_mark
@@ -1615,6 +1879,7 @@ pub fn cg_expr_i64(node: i64) {
                 let _ = g_cg_loff.pop(); let _ = g_cg_llen.pop(); let _ = g_cg_lty.pop()
                 let _ = g_cg_lreg.pop(); let _ = g_cg_lslot.pop(); let _ = g_cg_lsize.pop()
                 let _ = g_cg_ldrop.pop(); let _ = g_cg_lmoved.pop(); let _ = g_cg_lcap.pop()
+                let _ = g_cg_lckind.pop(); let _ = g_cg_lcval.pop()
             }
             i += 1
         }
@@ -1903,7 +2168,10 @@ pub fn cg_expr_i64(node: i64) {
                 if slice_eq_str(moff, mlen, "crc32c_bytes") != 0 { x_call_sym(sym_cstr("__std_crc32c_bytes")); return }
                 x_call_sym(sym_cstr("__std_crc32c")); return
             }
-            if slice_eq_str(no, nl, "crypto") != 0 { x_call_sym(sym_cstr("__std_sha256")); return }
+            if slice_eq_str(no, nl, "crypto") != 0 {
+                if slice_eq_str(moff, mlen, "sha256_bytes") != 0 { x_call_sym(sym_cstr("__std_sha256_bytes")); return }
+                x_call_sym(sym_cstr("__std_sha256")); return
+            }
             if slice_eq_str(no, nl, "enc") != 0 {
                 if slice_eq_str(moff, mlen, "base64_decode") != 0 { x_call_sym(sym_cstr("__std_base64_decode")); return }
                 x_call_sym(sym_cstr("__std_base64_encode")); return
@@ -1975,10 +2243,13 @@ pub fn cg_reset_fn_state() {
     g_cg_loff = Vec.new(); g_cg_llen = Vec.new(); g_cg_lty = Vec.new()
     g_cg_lreg = Vec.new(); g_cg_lslot = Vec.new(); g_cg_lsize = Vec.new()
     g_cg_ldrop = Vec.new(); g_cg_lmoved = Vec.new(); g_cg_lcap = Vec.new()
+    g_cg_lckind = Vec.new(); g_cg_lcval = Vec.new()
     g_cg_next_slot = CG_LOCAL_BASE
     g_cg_tmp_d = 0
+    g_cg_xtmp_d = 0
     g_cg_gpr_used = 0
     g_cg_xmm_used = 0
+    g_cg_uses_f64 = 0
     g_lp_cont = Vec.new(); g_lp_brk_start = Vec.new(); g_lp_brks = Vec.new(); g_lp_raii_mark = Vec.new()
     g_ret_jumps = Vec.new()
     g_hdl_raii_mark = Vec.new(); g_hdl_jmp_start = Vec.new(); g_hdl_jmps = Vec.new()
@@ -1987,26 +2258,31 @@ pub fn cg_reset_fn_state() {
 
 pub fn cg_emit_prologue() {
     x_push(RBP); x_mov_rr(RBP, RSP)
-    x_push(RBX); x_push(R12); x_push(R13); x_push(R14); x_push(R15)
+    // 7 Win64 callee-saved GPR pushes (56 bytes -> RSP % 16 == 8; sub CG_FRAME_SIZE(3976) -> RSP % 16 == 0!)
+    x_push(RBX); x_push(RSI); x_push(RDI); x_push(R12); x_push(R13); x_push(R14); x_push(R15)
     x_sub_ri32(RSP, CG_FRAME_SIZE)
-    // Save callee-saved XMM6..XMM15 (Win64 ABI compliance — all 10 non-volatile XMM regs!)
-    var xk: i64 = 0
-    while xk < 10 {
-        x_movsd_mx(RBP, 0 - (CG_XMM_SAVE + xk * 8), 6 + xk)
-        xk += 1
+    // Lazy XMM save: integer-only functions emit ZERO SSE2 instructions in prologue/epilogue!
+    if g_cg_uses_f64 != 0 {
+        var xk: i64 = 0
+        while xk < 10 {
+            x_movsd_mx(RBP, 0 - (CG_XMM_SAVE + xk * 8), 6 + xk)
+            xk += 1
+        }
     }
 }
 
 pub fn cg_emit_epilogue() {
     var i: i64 = 0
     while i < g_ret_jumps.len() { patch_rel(g_ret_jumps[i], cpos()); i += 1 }
-    var xk: i64 = 0
-    while xk < 10 {
-        x_movsd_xm(6 + xk, RBP, 0 - (CG_XMM_SAVE + xk * 8))
-        xk += 1
+    if g_cg_uses_f64 != 0 {
+        var xk: i64 = 0
+        while xk < 10 {
+            x_movsd_xm(6 + xk, RBP, 0 - (CG_XMM_SAVE + xk * 8))
+            xk += 1
+        }
     }
     x_add_ri32(RSP, CG_FRAME_SIZE)
-    x_pop(R15); x_pop(R14); x_pop(R13); x_pop(R12); x_pop(RBX); x_pop(RBP)
+    x_pop(R15); x_pop(R14); x_pop(R13); x_pop(R12); x_pop(RDI); x_pop(RSI); x_pop(RBX); x_pop(RBP)
     x_ret()
 }
 
@@ -2020,10 +2296,17 @@ pub fn cg_compile_user_fn(fi: i64) {
 
     let body = g_fn_body[fi]
     cg_scan_forbid_pin(body, 0)
+    // Determine whether this function touches f64 (params, return, or body)
+    if g_fn_ret[fi] == TY_F64 || cg_scan_uses_f64(body) != 0 { g_cg_uses_f64 = 1 }
+    let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+    var fp_chk: i64 = 0
+    while fp_chk < pc {
+        if g_fnp_ty[ps + fp_chk] == TY_F64 { g_cg_uses_f64 = 1 }
+        fp_chk += 1
+    }
     cg_emit_prologue()
 
     // Receive Win64 params: RCX, RDX, R8, R9, [rbp+48], [rbp+56]...
-    let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
     var p: i64 = 0
     while p < pc {
         let pty = g_fnp_ty[ps + p]
@@ -2056,9 +2339,11 @@ pub fn cg_compile_lifted(idx: i64) {
     let is_abortive = if kind == 2 && expr_has_resume(body) == 0 { 1 } else { 0 }
     g_sym_pos[g_lift_sym[idx]] = cpos()
 
+    cg_scan_forbid_pin(body, 0)
+    if cg_scan_uses_f64(body) != 0 { g_cg_uses_f64 = 1 }
     cg_emit_prologue()
-    // Save env_ptr (RCX) into [rbp - 48]!
-    x_mov_mr64(RBP, -48, RCX)
+    // Save env_ptr (RCX) into [rbp - 64]!
+    x_mov_mr64(RBP, 0 - CG_ENV_SLOT, RCX)
 
     // Register captured outer variables from env_ptr
     let cs = g_lift_cstart[idx]; let cc = g_lift_ccount[idx]
@@ -2068,6 +2353,7 @@ pub fn cg_compile_lifted(idx: i64) {
         g_cg_lty.push(g_lift_cap_ty[cs + ci]); g_cg_lreg.push(-1); g_cg_lslot.push(0)
         g_cg_lsize.push(8); g_cg_ldrop.push(0); g_cg_lmoved.push(0)
         g_cg_lcap.push(((ci * 8) << 1) | g_lift_cap_byref[cs + ci])
+        g_cg_lckind.push(0); g_cg_lcval.push(0)
         ci += 1
     }
 

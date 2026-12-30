@@ -895,6 +895,59 @@ pub fn emit_all_x64_runtime(is_elf: i64) {
     x_mov_rm64_sib(RAX, RAX, RCX, 3)
     x_ret()
 
+    let _ = def_sym_cstr("__rt_sys_exec")
+    // Win64: RCX = cmd cstr -> returns child exit code (or -1 if CreateProcessA fails)
+    // Stack: retaddr(8)+rbp(8)+rbx(8)+r12(8)=32B (16B aligned); sub rsp, 960 -> RSP=RBP-976 (16B aligned!)
+    //   [rbp-976 .. rbp-897] = Win64 shadow + stack args (80B)
+    //   [rbp-768 .. rbp-257] = mutable 512B command line copy
+    //   [rbp-256 .. rbp-153] = STARTUPINFOA (104B)
+    //   [rbp-128 .. rbp-105] = PROCESS_INFORMATION (24B)
+    //   [rbp-96]             = DWORD exitCode
+    x_push(RBP); x_mov_rr(RBP, RSP); x_push(RBX); x_push(R12)
+    x_sub_ri32(RSP, 960)
+    x_mov_rr(R10, RCX); x_lea_rm(R11, RBP, -768); x_mov_ri64(RDX, 0)
+    let ex_cp = cpos()
+    x_cmp_ri32(RDX, 510)
+    let ex_cp_end = x_jcc_rel32(CC_GE)
+    x_movzx_rm8_sib(RAX, R10, RDX)
+    x_mov_mr8_sib(R11, RDX, RAX)
+    x_test_rr(RAX, RAX)
+    let ex_cp_done = x_jcc_rel32(CC_E)
+    x_add_ri32(RDX, 1)
+    patch_rel(x_jmp_rel32(), ex_cp)
+    patch_rel(ex_cp_end, cpos())
+    x_mov_ri64(RAX, 0); x_mov_mr8_sib(R11, RDX, RAX)
+    patch_rel(ex_cp_done, cpos())
+    // Zero 176 bytes starting at [rbp - 256]
+    x_mov_ri64(RDX, 22); x_mov_ri64(RAX, 0); x_lea_rm(R11, RBP, -256)
+    let ex_zr = cpos()
+    x_mov_mr64(R11, 0, RAX); x_add_ri32(R11, 8); x_sub_ri32(RDX, 1)
+    x_test_rr(RDX, RDX)
+    let ex_zr_lp = x_jcc_rel32(CC_NE)
+    patch_rel(ex_zr_lp, ex_zr)
+    x_mov_ri64(RAX, 104); x_mov_mr32(RBP, -256, RAX) // STARTUPINFOA.cb = 104
+    x_mov_ri64(RAX, 1); x_mov_mr64(RSP, 32, RAX)     // bInheritHandles = TRUE
+    x_mov_ri64(RAX, 0)
+    x_mov_mr64(RSP, 40, RAX); x_mov_mr64(RSP, 48, RAX); x_mov_mr64(RSP, 56, RAX)
+    x_lea_rm(RAX, RBP, -256); x_mov_mr64(RSP, 64, RAX)
+    x_lea_rm(RAX, RBP, -128); x_mov_mr64(RSP, 72, RAX)
+    x_mov_ri64(RCX, 0); x_lea_rm(RDX, RBP, -768); x_mov_ri64(R8, 0); x_mov_ri64(R9, 0)
+    x_call_iat(IMP_CREATE_PROC_A)
+    x_test_rr(RAX, RAX)
+    let ex_ok = x_jcc_rel32(CC_NE)
+    x_mov_ri64(RAX, -1)
+    let ex_ret_fail = x_jmp_rel32()
+    patch_rel(ex_ok, cpos())
+    x_mov_rm64(RBX, RBP, -128) // hProcess
+    x_mov_rm64(R12, RBP, -120) // hThread
+    x_mov_rr(RCX, RBX); x_mov_ri64(RDX, -1); x_call_iat(IMP_WAIT_SINGLE)
+    x_mov_rr(RCX, RBX); x_lea_rm(RDX, RBP, -96); x_call_iat(IMP_GET_EXIT_CODE)
+    x_mov_rr(RCX, RBX); x_call_iat(IMP_CLOSE_HANDLE)
+    x_mov_rr(RCX, R12); x_call_iat(IMP_CLOSE_HANDLE)
+    x_mov_rm32(RAX, RBP, -96)
+    patch_rel(ex_ret_fail, cpos())
+    x_add_ri32(RSP, 960); x_pop(R12); x_pop(RBX); x_pop(RBP); x_ret()
+
     // -----------------------------------------------------------------------
     // 8. Native Win32 Multi-Threading (`spawn`, `join`, `Chan[T]`, `parallel_for`!)
     // -----------------------------------------------------------------------

@@ -243,10 +243,10 @@ pub fn x_movq_gx(gpr: i64, xmm: i64) {
     e8(102); rex(1, xmm, 0, gpr); e8(15); e8(126); modrm_reg(xmm, gpr)
 }
 
-// `movsd dst_xmm, src_xmm` (F2 [REX] 0F 10 /r)
+// `movapd dst_xmm, src_xmm` (66 [REX] 0F 28 /r) — 0-cycle hardware move elimination & breaks false 128-bit partial-reg stalls!
 pub fn x_movsd_xx(dst: i64, src: i64) {
     if dst == src { return }
-    e8(242); x_sse_rex(dst, src); e8(15); e8(16); modrm_reg(dst, src)
+    e8(102); x_sse_rex(dst, src); e8(15); e8(40); modrm_reg(dst, src)
 }
 
 // `movsd dst_xmm, [base + disp]` (F2 [REX] 0F 10 /r)
@@ -267,6 +267,26 @@ pub fn x_sqrtsd_xx(d: i64, s: i64) { e8(242); x_sse_rex(d, s); e8(15); e8(81); m
 pub fn x_ucomisd_xx(a: i64, b: i64) { e8(102); x_sse_rex(a, b); e8(15); e8(46); modrm_reg(a, b) }
 pub fn x_xorpd_xx(d: i64, s: i64) { e8(102); x_sse_rex(d, s); e8(15); e8(87); modrm_reg(d, s) }
 
+// RIP-relative .rdata f64 constant-pool instructions (ZERO GPR cross-domain stalls!)
+pub fn x_movsd_xrip(d: i64, f64_idx: i64) {
+    e8(242); if d >= 8 { rex(0, d, 0, 0) }; e8(15); e8(16); e8(((d & 7) << 3) | 5); let p = cpos(); e32(0); add_reloc(p, RK_F64, f64_idx)
+}
+pub fn x_addsd_xrip(d: i64, f64_idx: i64) {
+    e8(242); if d >= 8 { rex(0, d, 0, 0) }; e8(15); e8(88); e8(((d & 7) << 3) | 5); let p = cpos(); e32(0); add_reloc(p, RK_F64, f64_idx)
+}
+pub fn x_subsd_xrip(d: i64, f64_idx: i64) {
+    e8(242); if d >= 8 { rex(0, d, 0, 0) }; e8(15); e8(92); e8(((d & 7) << 3) | 5); let p = cpos(); e32(0); add_reloc(p, RK_F64, f64_idx)
+}
+pub fn x_mulsd_xrip(d: i64, f64_idx: i64) {
+    e8(242); if d >= 8 { rex(0, d, 0, 0) }; e8(15); e8(89); e8(((d & 7) << 3) | 5); let p = cpos(); e32(0); add_reloc(p, RK_F64, f64_idx)
+}
+pub fn x_divsd_xrip(d: i64, f64_idx: i64) {
+    e8(242); if d >= 8 { rex(0, d, 0, 0) }; e8(15); e8(94); e8(((d & 7) << 3) | 5); let p = cpos(); e32(0); add_reloc(p, RK_F64, f64_idx)
+}
+pub fn x_ucomisd_xrip(d: i64, f64_idx: i64) {
+    e8(102); if d >= 8 { rex(0, d, 0, 0) }; e8(15); e8(46); e8(((d & 7) << 3) | 5); let p = cpos(); e32(0); add_reloc(p, RK_F64, f64_idx)
+}
+
 // `cvtsi2sd xmm, gpr64` (F2 REX.W 0F 2A /r)
 pub fn x_cvtsi2sd_xg(xmm: i64, gpr: i64) {
     e8(242); rex(1, xmm, 0, gpr); e8(15); e8(42); modrm_reg(xmm, gpr)
@@ -277,8 +297,22 @@ pub fn x_cvttsd2si_gx(gpr: i64, xmm: i64) {
     e8(242); rex(1, gpr, 0, xmm); e8(15); e8(44); modrm_reg(gpr, xmm)
 }
 
-// Symbol Table Helpers for Codegen
+// O(1) Hash-Indexed Symbol Table Helpers for Codegen
 pub fn find_or_add_sym(off: i64, len: i64) -> i64 {
+    if g_sym_off.len() < 6000 {
+        var sl = slice_hash(off, len) & HT_MASK
+        while true {
+            let idx = g_sym_ht[sl]
+            if idx < 0 {
+                let nidx = g_sym_off.len()
+                g_sym_off.push(off); g_sym_len.push(len); g_sym_pos.push(-1)
+                g_sym_ht[sl] = nidx
+                return nidx
+            }
+            if slice_eq(g_sym_off[idx], g_sym_len[idx], off, len) != 0 { return idx }
+            sl = (sl + 1) & HT_MASK
+        }
+    }
     var i: i64 = 0
     while i < g_sym_off.len() {
         if slice_eq(g_sym_off[i], g_sym_len[i], off, len) != 0 { return i }
@@ -290,6 +324,22 @@ pub fn find_or_add_sym(off: i64, len: i64) -> i64 {
 }
 
 pub fn sym_cstr(s: str) -> i64 {
+    if g_sym_off.len() < 6000 {
+        var sl = str_hash(s) & HT_MASK
+        while true {
+            let idx = g_sym_ht[sl]
+            if idx < 0 {
+                let st = sbuf_push_cstr(s)
+                let slen = g_sbuf.len() - st
+                let nidx = g_sym_off.len()
+                g_sym_off.push(st); g_sym_len.push(slen); g_sym_pos.push(-1)
+                g_sym_ht[sl] = nidx
+                return nidx
+            }
+            if slice_eq_str(g_sym_off[idx], g_sym_len[idx], s) != 0 { return idx }
+            sl = (sl + 1) & HT_MASK
+        }
+    }
     var i: i64 = 0
     while i < g_sym_off.len() {
         if slice_eq_str(g_sym_off[i], g_sym_len[i], s) != 0 { return i }

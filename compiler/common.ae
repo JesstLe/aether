@@ -209,6 +209,10 @@ const RK_STR: i64    = 3
 const RK_GLOB: i64   = 4
 const RK_DATA: i64   = 5
 const RK_FNADDR: i64 = 6
+const RK_F64: i64    = 7
+
+const HT_SIZE: i64   = 8192
+const HT_MASK: i64   = 8191
 
 // Canonical 30-entry Win32 kernel32.dll IAT indices (shared by PE64, Runtime, and Native JIT!)
 const IMP_EXIT_PROCESS: i64       = 0
@@ -423,6 +427,19 @@ static mut g_sym_pos: Vec[i64] = 0
 static mut g_lit_off: Vec[i64] = 0
 static mut g_lit_len: Vec[i64] = 0
 static mut g_lit_rva: Vec[i64] = 0
+static mut g_f64_bits: Vec[i64] = 0
+static mut g_f64_rva: Vec[i64] = 0
+// O(1) lazy-indexed open-addressed hash tables for compiler lookups (Flywheel v1.1.0)
+static mut g_fn_ht: Vec[i64] = 0
+static mut g_fn_ht_len: i64 = 0
+static mut g_glob_ht: Vec[i64] = 0
+static mut g_glob_ht_len: i64 = 0
+static mut g_const_ht: Vec[i64] = 0
+static mut g_const_ht_len: i64 = 0
+static mut g_sym_ht: Vec[i64] = 0
+static mut g_sym_ht_len: i64 = 0
+static mut g_lit_ht: Vec[i64] = 0
+static mut g_lit_ht_len: i64 = 0
 static mut g_check_leaks: i64 = 0
 static mut g_test_mode: i64 = 0
 static mut g_entry_dir_off: i64 = 0
@@ -513,6 +530,17 @@ pub fn compiler_reset() {
     g_rel_idx = Vec.with_capacity(4096)
     g_sym_off = Vec.new(); g_sym_len = Vec.new(); g_sym_pos = Vec.new()
     g_lit_off = Vec.new(); g_lit_len = Vec.new(); g_lit_rva = Vec.new()
+    g_f64_bits = Vec.new(); g_f64_rva = Vec.new()
+    g_fn_ht = Vec.with_capacity(HT_SIZE); g_glob_ht = Vec.with_capacity(HT_SIZE)
+    g_const_ht = Vec.with_capacity(HT_SIZE); g_sym_ht = Vec.with_capacity(HT_SIZE)
+    g_lit_ht = Vec.with_capacity(HT_SIZE)
+    var hi: i64 = 0
+    while hi < HT_SIZE {
+        g_fn_ht.push(-1); g_glob_ht.push(-1); g_const_ht.push(-1)
+        g_sym_ht.push(-1); g_lit_ht.push(-1)
+        hi += 1
+    }
+    g_fn_ht_len = 0; g_glob_ht_len = 0; g_const_ht_len = 0; g_sym_ht_len = 0; g_lit_ht_len = 0
     g_entry_dir_off = 0; g_entry_dir_len = 0
 }
 
@@ -567,6 +595,28 @@ pub fn sbuf_push_slice(off: i64, len: i64) -> i64 {
         i += 1
     }
     start
+}
+
+pub fn slice_hash(off: i64, len: i64) -> i64 {
+    var h: i64 = 2166136261
+    var i: i64 = 0
+    while i < len {
+        h = (h ^ g_sbuf[off + i]) * 16777619
+        i += 1
+    }
+    h
+}
+
+pub fn str_hash(s: str) -> i64 {
+    var h: i64 = 2166136261
+    var i: i64 = 0
+    while true {
+        let b = str.byte_at(s, i)
+        if b == 0 { break }
+        h = (h ^ b) * 16777619
+        i += 1
+    }
+    h
 }
 
 pub fn slice_eq(o1: i64, l1: i64, o2: i64, l2: i64) -> i64 {
@@ -767,9 +817,24 @@ pub fn flush_diags() {
 }
 
 // ===========================================================================
-// 8. Name Lookup Helpers
+// 8. O(1) Hash-Indexed Name & Constant Pool Lookup Helpers
 // ===========================================================================
 pub fn find_const(off: i64, len: i64) -> i64 {
+    while g_const_ht_len < g_const_off.len() && g_const_ht_len < 6000 {
+        let idx = g_const_ht_len; g_const_ht_len += 1
+        var sl = slice_hash(g_const_off[idx], g_const_len[idx]) & HT_MASK
+        while g_const_ht[sl] >= 0 { sl = (sl + 1) & HT_MASK }
+        g_const_ht[sl] = idx
+    }
+    if g_const_off.len() <= 6000 {
+        var sl = slice_hash(off, len) & HT_MASK
+        while true {
+            let idx = g_const_ht[sl]
+            if idx < 0 { return -1 }
+            if slice_eq(g_const_off[idx], g_const_len[idx], off, len) != 0 { return idx }
+            sl = (sl + 1) & HT_MASK
+        }
+    }
     var i: i64 = 0
     while i < g_const_off.len() {
         if slice_eq(g_const_off[i], g_const_len[i], off, len) != 0 { return i }
@@ -779,6 +844,21 @@ pub fn find_const(off: i64, len: i64) -> i64 {
 }
 
 pub fn find_global(off: i64, len: i64) -> i64 {
+    while g_glob_ht_len < g_glob_off.len() && g_glob_ht_len < 6000 {
+        let idx = g_glob_ht_len; g_glob_ht_len += 1
+        var sl = slice_hash(g_glob_off[idx], g_glob_len[idx]) & HT_MASK
+        while g_glob_ht[sl] >= 0 { sl = (sl + 1) & HT_MASK }
+        g_glob_ht[sl] = idx
+    }
+    if g_glob_off.len() <= 6000 {
+        var sl = slice_hash(off, len) & HT_MASK
+        while true {
+            let idx = g_glob_ht[sl]
+            if idx < 0 { return -1 }
+            if slice_eq(g_glob_off[idx], g_glob_len[idx], off, len) != 0 { return idx }
+            sl = (sl + 1) & HT_MASK
+        }
+    }
     var i: i64 = 0
     while i < g_glob_off.len() {
         if slice_eq(g_glob_off[i], g_glob_len[i], off, len) != 0 { return i }
@@ -787,7 +867,26 @@ pub fn find_global(off: i64, len: i64) -> i64 {
     -1
 }
 
+pub fn sync_fn_ht() {
+    while g_fn_ht_len < g_fn_off.len() && g_fn_ht_len < 6000 {
+        let idx = g_fn_ht_len; g_fn_ht_len += 1
+        var sl = slice_hash(g_fn_off[idx], g_fn_len[idx]) & HT_MASK
+        while g_fn_ht[sl] >= 0 { sl = (sl + 1) & HT_MASK }
+        g_fn_ht[sl] = idx
+    }
+}
+
 pub fn find_fn(off: i64, len: i64) -> i64 {
+    sync_fn_ht()
+    if g_fn_off.len() <= 6000 {
+        var sl = slice_hash(off, len) & HT_MASK
+        while true {
+            let idx = g_fn_ht[sl]
+            if idx < 0 { return -1 }
+            if slice_eq(g_fn_off[idx], g_fn_len[idx], off, len) != 0 { return idx }
+            sl = (sl + 1) & HT_MASK
+        }
+    }
     var i: i64 = 0
     while i < g_fn_off.len() {
         if slice_eq(g_fn_off[i], g_fn_len[i], off, len) != 0 { return i }
@@ -797,6 +896,16 @@ pub fn find_fn(off: i64, len: i64) -> i64 {
 }
 
 pub fn find_fn_str(name: str) -> i64 {
+    sync_fn_ht()
+    if g_fn_off.len() <= 6000 {
+        var sl = str_hash(name) & HT_MASK
+        while true {
+            let idx = g_fn_ht[sl]
+            if idx < 0 { return -1 }
+            if slice_eq_str(g_fn_off[idx], g_fn_len[idx], name) != 0 { return idx }
+            sl = (sl + 1) & HT_MASK
+        }
+    }
     var i: i64 = 0
     while i < g_fn_off.len() {
         if slice_eq_str(g_fn_off[i], g_fn_len[i], name) != 0 { return i }
@@ -884,6 +993,22 @@ pub fn find_enum_variant(eid: i64, voff: i64, vlen: i64) -> i64 {
 }
 
 pub fn intern_lit(off: i64, len: i64) -> i64 {
+    if g_lit_off.len() < 6000 {
+        var sl = slice_hash(off, len) & HT_MASK
+        while true {
+            let idx = g_lit_ht[sl]
+            if idx < 0 {
+                let nidx = g_lit_off.len()
+                g_lit_off.push(off)
+                g_lit_len.push(len)
+                g_lit_rva.push(0)
+                g_lit_ht[sl] = nidx
+                return nidx
+            }
+            if slice_eq(g_lit_off[idx], g_lit_len[idx], off, len) != 0 { return idx }
+            sl = (sl + 1) & HT_MASK
+        }
+    }
     var i: i64 = 0
     while i < g_lit_off.len() {
         if slice_eq(g_lit_off[i], g_lit_len[i], off, len) != 0 { return i }
@@ -893,6 +1018,18 @@ pub fn intern_lit(off: i64, len: i64) -> i64 {
     g_lit_off.push(off)
     g_lit_len.push(len)
     g_lit_rva.push(0)
+    idx
+}
+
+pub fn intern_f64(bits: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_f64_bits.len() {
+        if g_f64_bits[i] == bits { return i }
+        i += 1
+    }
+    let idx = g_f64_bits.len()
+    g_f64_bits.push(bits)
+    g_f64_rva.push(0)
     idx
 }
 

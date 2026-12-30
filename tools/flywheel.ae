@@ -1,0 +1,95 @@
+// tools/flywheel.ae — 100% Pure-Aether Self-Optimization Flywheel Driver!
+// "Using Aether to Optimize Aether":
+//   1. Drives 3-stage self-hosting bootstrap (bin/aether.exe -> Stage-1 -> Stage-2 -> Stage-3)
+//   2. Verifies bit-for-bit SHA-256 fixed point using pure-Aether FIPS 180-4 SHA-256 (std/runtime.ae)
+//   3. Compiles & benchmarks all 6 pure-scalar kernels + 20-thread parallel_for with Stage-3
+//   4. Optional `--promote`: promotes Stage-3 -> bin/aether.exe ONLY after all gates pass!
+
+fn bytes_equal(a: Bytes, b: Bytes) -> i64 {
+    if a.len() != b.len() { return 0 }
+    var i: i64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return 0 }
+        i += 1
+    }
+    1
+}
+
+fn run_step(label: str, cmd: str) -> i64 {
+    let t0 = time.now_ns()
+    let rc = sys.exec(cmd)
+    let ms = (time.now_ns() - t0) / 1000000
+    if rc != 0 {
+        print("  [FAIL] "); print(label); print(" exit="); println(rc)
+        return -1
+    }
+    print("  [OK]   "); print(label); print(" (wall="); print(ms); println(" ms)")
+    ms
+}
+
+pub fn main() -> i64 {
+    var promote: i64 = 0
+    let argc = sys.argc()
+    var ai: i64 = 1
+    while ai < argc {
+        if str.eq(sys.arg(ai), "--promote") { promote = 1 }
+        ai += 1
+    }
+
+    println("=========================================================================")
+    println("  AETHER SELF-OPTIMIZATION FLYWHEEL (100% Pure Aether, ZERO C/Rust/LLVM)")
+    println("=========================================================================")
+
+    // Ensure build/ directory exists via native cmd
+    let _ = sys.exec("cmd /c if not exist build mkdir build")
+
+    // Stage-1: Current bin/aether.exe -> build/fw_s1.exe
+    let t_s1 = run_step("Stage-0 -> Stage-1", "bin\\aether.exe build --profile compiler\\main.ae -o build\\fw_s1.exe")
+    if t_s1 < 0 { return 1 }
+
+    // Stage-2: Stage-1 -> build/fw_s2.exe
+    let t_s2 = run_step("Stage-1 -> Stage-2", "build\\fw_s1.exe build --profile compiler\\main.ae -o build\\fw_s2.exe")
+    if t_s2 < 0 { return 1 }
+
+    // Stage-3: Stage-2 -> build/fw_s3.exe (Fixed-Point Verification!)
+    let t_s3 = run_step("Stage-2 -> Stage-3", "build\\fw_s2.exe build --profile compiler\\main.ae -o build\\fw_s3.exe")
+    if t_s3 < 0 { return 1 }
+
+    // Pure-Aether FIPS 180-4 SHA-256 Fixed-Point Verification!
+    let b2 = fs.read_bytes("build\\fw_s2.exe")
+    let b3 = fs.read_bytes("build\\fw_s3.exe")
+    let h2 = crypto.sha256_bytes(b2)
+    let h3 = crypto.sha256_bytes(b3)
+
+    print("  Stage-2 size   : "); print(b2.len()); println(" bytes")
+    print("  Stage-3 size   : "); print(b3.len()); println(" bytes")
+    print("  Stage-2 SHA-256: "); println(h2)
+    print("  Stage-3 SHA-256: "); println(h3)
+
+    if bytes_equal(b2, b3) == 0 || str.eq(h2, h3) == 0 {
+        println("  [GATE 1 FAILED] Stage-2 != Stage-3 — fixed point violated! Aborting promotion.")
+        return 2
+    }
+    println("  [GATE 1 PASSED] Bit-for-bit SHA-256 self-hosting fixed point VERIFIED!")
+
+    // Gate 2: Compile & Run Scalar + 20-Thread Benchmarks with Stage-3
+    println("--- GATE 2: Stage-3 Self-Benchmark & Bit-Exact Kernel Verification ---")
+    if run_step("Compile bench_aether.ae", "build\\fw_s3.exe build bench\\bench_aether.ae -o build\\fw_bench.exe") < 0 { return 3 }
+    if run_step("Compile bench_parallel.ae", "build\\fw_s3.exe build bench\\bench_parallel.ae -o build\\fw_par.exe") < 0 { return 3 }
+
+    if run_step("Kernel mandelbrot", "build\\fw_bench.exe mandelbrot") < 0 { return 4 }
+    if run_step("Kernel nbody", "build\\fw_bench.exe nbody") < 0 { return 4 }
+    if run_step("Kernel collatz", "build\\fw_bench.exe collatz") < 0 { return 4 }
+    if run_step("Kernel sieve", "build\\fw_bench.exe sieve") < 0 { return 4 }
+    if run_step("Kernel quicksort", "build\\fw_bench.exe quicksort") < 0 { return 4 }
+    if run_step("Kernel tail_lcg", "build\\fw_bench.exe tail_lcg") < 0 { return 4 }
+    if run_step("Kernel parallel_for (20T)", "build\\fw_par.exe") < 0 { return 4 }
+
+    if promote != 0 {
+        let _ = fs.write_bytes("bin\\aether.exe", b3)
+        println("  [PROMOTED] build\\fw_s3.exe -> bin\\aether.exe (Flywheel generation advanced!)")
+    } else {
+        println("  [DRY RUN] All flywheel gates PASSED! Re-run with `--promote` to advance bin\\aether.exe.")
+    }
+    0
+}

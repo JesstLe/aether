@@ -81,6 +81,12 @@ pub fn emit_pe64_bytes() -> Bytes {
         li += 1
     }
     while (rdata.len() & 7) != 0 { rdata.push(0) }
+    var fi: i64 = 0
+    while fi < g_f64_bits.len() {
+        g_f64_rva[fi] = rdata_rva + rdata.len()
+        bytes_push_u64(rdata, g_f64_bits[fi])
+        fi += 1
+    }
 
     let id_off = rdata.len()
     let id_rva = rdata_rva + id_off
@@ -172,6 +178,8 @@ pub fn emit_pe64_bytes() -> Bytes {
             target_rva = g_glob_rva[idx]
         } else if rk == RK_DATA {
             target_rva = data_rvas[idx]
+        } else if rk == RK_F64 {
+            target_rva = g_f64_rva[idx]
         }
         patch32(at, target_rva - next_rva)
         ri += 1

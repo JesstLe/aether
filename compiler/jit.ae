@@ -21,6 +21,13 @@ pub fn run_native_jit(entry_sym_name: str) -> i64 {
         rdata.push(0)
         li += 1
     }
+    while (rdata.len() & 7) != 0 { rdata.push(0) }
+    var fi: i64 = 0
+    while fi < g_f64_bits.len() {
+        g_f64_rva[fi] = rdata_off + rdata.len()
+        bytes_push_u64(rdata, g_f64_bits[fi])
+        fi += 1
+    }
 
     // 2. Data section (globals + runtime data symbols)
     let data_off = align_up(rdata_off + rdata.len(), 16)
@@ -60,6 +67,8 @@ pub fn run_native_jit(entry_sym_name: str) -> i64 {
             tgt = g_glob_rva[idx]
         } else if rk == RK_DATA {
             tgt = data_offs[idx]
+        } else if rk == RK_F64 {
+            tgt = g_f64_rva[idx]
         }
         patch32(at, tgt - next_pos)
         ri += 1

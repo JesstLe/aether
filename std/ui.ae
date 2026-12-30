@@ -1,0 +1,92 @@
+// std/ui.ae — Pure-Aether Declarative Wasm32 Binary DOM / CSSOM / Canvas UI Library
+// Zero HTML string concatenation (`0` innerHTML, `0` `<div` tags!).
+// Writes a compact 32-bit binary command stream into Wasm32 linear memory starting at `UI_CMD_BASE`.
+
+const UI_CMD_BASE: i64  = 262144  // 256 KiB
+const UI_STR_BASE: i64  = 393216  // 384 KiB
+const UI_FB_BASE: i64   = 524288  // 512 KiB (640x320 RGBA framebuffer = 819,200 bytes)
+
+// Binary DOM/CSSOM/Event Opcodes
+const OP_CREATE_EL: i64    = 1
+const OP_APPEND: i64       = 2
+const OP_SET_TEXT: i64     = 3
+const OP_SET_ATTR: i64     = 4
+const OP_SET_STYLE: i64    = 5
+const OP_ADD_CSS: i64      = 6
+const OP_ON_CLICK: i64     = 7
+const OP_MOUNT_CANVAS: i64 = 8
+const OP_SET_CLASS: i64    = 9
+
+static mut g_cmd_pos: i64 = 262144
+static mut g_next_id: i64 = 1
+
+pub fn ui_reset() {
+    g_cmd_pos = UI_CMD_BASE
+    g_next_id = 1
+    mem.store32(UI_CMD_BASE, 0)
+}
+
+pub fn ui_cmd_ptr() -> i64 { UI_CMD_BASE }
+pub fn ui_cmd_bytes() -> i64 { g_cmd_pos - UI_CMD_BASE }
+pub fn ui_fb_ptr() -> i64 { UI_FB_BASE }
+
+fn emit32(v: i64) {
+    mem.store32(g_cmd_pos, v)
+    g_cmd_pos += 4
+}
+
+pub fn ui_el(tag: str) -> i64 {
+    let id = g_next_id
+    g_next_id += 1
+    emit32(OP_CREATE_EL)
+    emit32(id)
+    emit32(tag as i64)
+    id
+}
+
+pub fn ui_append(parent: i64, child: i64) {
+    emit32(OP_APPEND)
+    emit32(parent)
+    emit32(child)
+}
+
+pub fn ui_text(id: i64, text: str) {
+    emit32(OP_SET_TEXT)
+    emit32(id)
+    emit32(text as i64)
+}
+
+pub fn ui_class(id: i64, cls: str) {
+    emit32(OP_SET_CLASS)
+    emit32(id)
+    emit32(cls as i64)
+}
+
+pub fn ui_attr(id: i64, k: str, v: str) {
+    emit32(OP_SET_ATTR)
+    emit32(id)
+    emit32(k as i64)
+    emit32(v as i64)
+}
+
+pub fn ui_css(rule: str) {
+    emit32(OP_ADD_CSS)
+    emit32(rule as i64)
+}
+
+pub fn ui_on_click(id: i64, action_id: i64) {
+    emit32(OP_ON_CLICK)
+    emit32(id)
+    emit32(action_id)
+}
+
+pub fn ui_canvas(parent: i64, w: i64, h: i64) -> i64 {
+    let id = g_next_id
+    g_next_id += 1
+    emit32(OP_MOUNT_CANVAS)
+    emit32(id)
+    emit32(parent)
+    emit32(w)
+    emit32(h)
+    id
+}

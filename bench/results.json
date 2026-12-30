@@ -1,0 +1,116 @@
+{
+  "cpu": "Intel Core i5-14600K (14C/20T)",
+  "compile_ms": {
+    "msvc_c": 2083.65,
+    "aether_direct_x64": 59.06,
+    "aether_aot": 1997.71,
+    "rustc": 333.66,
+    "go": 366.3
+  },
+  "geomean": {
+    "vs_go": 1.201,
+    "vs_c": 1.114,
+    "vs_rust": 0.804
+  },
+  "kernels": [
+    {
+      "kernel": "mandelbrot",
+      "aether_ms": 349.23,
+      "c_ms": 337.44,
+      "rust_ms": 329.3,
+      "go_ms": 344.08,
+      "vs_c": 0.97,
+      "vs_rust": 0.94,
+      "vs_go": 0.99,
+      "checksum": "188259895"
+    },
+    {
+      "kernel": "nbody",
+      "aether_ms": 71.33,
+      "c_ms": 75.12,
+      "rust_ms": 71.55,
+      "go_ms": 141.3,
+      "vs_c": 1.05,
+      "vs_rust": 1.0,
+      "vs_go": 1.98,
+      "checksum": "538264891"
+    },
+    {
+      "kernel": "collatz",
+      "aether_ms": 346.92,
+      "c_ms": 340.71,
+      "rust_ms": 209.7,
+      "go_ms": 299.96,
+      "vs_c": 0.98,
+      "vs_rust": 0.6,
+      "vs_go": 0.86,
+      "checksum": "277182223"
+    },
+    {
+      "kernel": "sieve",
+      "aether_ms": 239.98,
+      "c_ms": 252.64,
+      "rust_ms": 242.25,
+      "go_ms": 231.44,
+      "vs_c": 1.05,
+      "vs_rust": 1.01,
+      "vs_go": 0.96,
+      "checksum": "3001134"
+    },
+    {
+      "kernel": "quicksort",
+      "aether_ms": 123.84,
+      "c_ms": 113.44,
+      "rust_ms": 117.4,
+      "go_ms": 115.93,
+      "vs_c": 0.92,
+      "vs_rust": 0.95,
+      "vs_go": 0.94,
+      "checksum": "1625905169"
+    },
+    {
+      "kernel": "tail_lcg",
+      "aether_ms": 24.05,
+      "c_ms": 47.7,
+      "rust_ms": 12.06,
+      "go_ms": 47.41,
+      "vs_c": 1.98,
+      "vs_rust": 0.5,
+      "vs_go": 1.97,
+      "checksum": "2060502201"
+    }
+  ],
+  "direct_x64_kernels": [
+    {
+      "kernel": "mandelbrot",
+      "direct_x64_ms": 1120.04,
+      "checksum": "188259895"
+    },
+    {
+      "kernel": "nbody",
+      "direct_x64_ms": 206.36,
+      "checksum": "538264891"
+    },
+    {
+      "kernel": "collatz",
+      "direct_x64_ms": 873.51,
+      "checksum": "277182223"
+    },
+    {
+      "kernel": "sieve",
+      "direct_x64_ms": 511.72,
+      "checksum": "3001134"
+    },
+    {
+      "kernel": "quicksort",
+      "direct_x64_ms": 299.83,
+      "checksum": "1625905169"
+    },
+    {
+      "kernel": "tail_lcg",
+      "direct_x64_ms": 126.17,
+      "checksum": "2060502201"
+    }
+  ],
+  "parallel_mandelbrot": "checksum=188259895 seq_us=347709 par_us=48838 cpus=20"
+}

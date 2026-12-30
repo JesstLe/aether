@@ -1,0 +1,59 @@
+// examples/concurrency.ae — Multi-Core Structured Concurrency & Channels
+// Runs natively across hardware CPU cores on Aether AOT & JIT!
+
+pub fn main() -> i64 {
+    // 1. OS Thread `spawn` + `join` + Typed Thread-Safe `Chan[i64]`
+    let ch: Chan[i64] = Chan.new(16)
+    let h1 = spawn {
+        var s: i64 = 0
+        for i in 1..=1000 {
+            s += i
+        }
+        ch.send(s)
+        s
+    }
+    let h2 = spawn {
+        var s: i64 = 0
+        for i in 1001..=2000 {
+            s += i
+        }
+        ch.send(s)
+        s
+    }
+    let r1 = h1.join()
+    let r2 = h2.join()
+    let c1 = ch.recv()
+    let c2 = ch.recv()
+    assert r1 + r2 == 2001000
+    assert c1 + c2 == 2001000
+
+    // 2. Multi-core `parallel_for` writing disjoint slots across all CPU threads!
+    let n: i64 = 16
+    var out: Vec[i64] = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(0)
+    }
+    parallel_for i in 0..n {
+        // Compute heavy deterministic Collatz sum per shard in parallel
+        var acc: i64 = 0
+        let base = i * 10000 + 1
+        for k in base..(base + 10000) {
+            var x = k
+            var steps: i64 = 0
+            while x > 1 {
+                if (x & 1) == 0 { x = x >> 1 } else { x = 3 * x + 1 }
+                steps += 1
+            }
+            acc += steps
+        }
+        out[i] = acc
+    }
+    var total_steps: i64 = 0
+    for i in 0..n {
+        total_steps += out[i]
+    }
+    assert total_steps > 0
+    println("Aether Concurrency PASS! total_steps=")
+    println(total_steps)
+    0
+}

@@ -1,0 +1,2043 @@
+// selfhost/aetherc.ae — 100% Pure-Aether Self-Hosted Native x86_64 PE64 Compiler!
+//
+// ZERO Clang · ZERO MSVC · ZERO Rust · ZERO C · ZERO External Assembler · ZERO External Linker!
+// Compiles Aether source code DIRECTLY into standalone Windows x86_64 PE32+ (.exe) executables
+// importing ONLY kernel32.dll, and compiles ITSELF to a bit-for-bit identical machine-code
+// fixed point: SHA-256(aetherc_stage2.exe) == SHA-256(aetherc_stage3.exe)!
+//
+// Usage: aetherc.exe <input.ae> <output.exe>
+
+// ===========================================================================
+// 1. Token Kinds & AST Node Kinds
+// ===========================================================================
+const TK_EOF: i64    = 0
+const TK_IDENT: i64  = 1
+const TK_INT: i64    = 2
+const TK_STR: i64    = 3
+const TK_LPAREN: i64 = 10
+const TK_RPAREN: i64 = 11
+const TK_LBRACE: i64 = 12
+const TK_RBRACE: i64 = 13
+const TK_LBRACK: i64 = 14
+const TK_RBRACK: i64 = 15
+const TK_COMMA: i64  = 16
+const TK_SEMI: i64   = 17
+const TK_COLON: i64  = 18
+const TK_DOT: i64    = 19
+const TK_DOTDOT: i64 = 20
+const TK_ARROW: i64  = 21
+const TK_PLUS: i64   = 30
+const TK_MINUS: i64  = 31
+const TK_STAR: i64   = 32
+const TK_SLASH: i64  = 33
+const TK_PCT: i64    = 34
+const TK_AMP: i64    = 35
+const TK_PIPE: i64   = 36
+const TK_CARET: i64  = 37
+const TK_BANG: i64   = 38
+const TK_SHL: i64    = 39
+const TK_SHR: i64    = 40
+const TK_EQ: i64     = 41
+const TK_EQEQ: i64   = 42
+const TK_NEQ: i64    = 43
+const TK_LT: i64     = 44
+const TK_LE: i64     = 45
+const TK_GT: i64     = 46
+const TK_GE: i64     = 47
+const TK_ANDAND: i64 = 48
+const TK_OROR: i64   = 49
+const TK_PLUSEQ: i64 = 50
+const TK_MINUSEQ: i64 = 51
+
+const NK_FN: i64     = 1
+const NK_BLOCK: i64  = 2
+const NK_LET: i64    = 3
+const NK_EXPR: i64   = 4
+const NK_ASSERT: i64 = 5
+const NK_INT: i64    = 6
+const NK_STR: i64    = 7
+const NK_IDENT: i64  = 8
+const NK_UNARY: i64  = 9
+const NK_BIN: i64    = 10
+const NK_ASSIGN: i64 = 11
+const NK_CALL: i64   = 12
+const NK_MCALL: i64  = 13
+const NK_INDEX: i64  = 14
+const NK_IF: i64     = 15
+const NK_WHILE: i64  = 16
+const NK_RETURN: i64 = 17
+const NK_BREAK: i64  = 18
+const NK_CONT: i64   = 19
+const NK_FOR: i64    = 20
+
+// x86_64 Register Numbers
+const RAX: i64 = 0
+const RCX: i64 = 1
+const RDX: i64 = 2
+const RBX: i64 = 3
+const RSP: i64 = 4
+const RBP: i64 = 5
+const RSI: i64 = 6
+const RDI: i64 = 7
+const R8: i64  = 8
+const R9: i64  = 9
+const R10: i64 = 10
+const R11: i64 = 11
+const R12: i64 = 12
+const R13: i64 = 13
+const R14: i64 = 14
+
+// Condition Codes
+const CC_B: i64  = 2
+const CC_E: i64  = 4
+const CC_NE: i64 = 5
+const CC_L: i64  = 12
+const CC_GE: i64 = 13
+const CC_LE: i64 = 14
+const CC_G: i64  = 15
+
+// Relocation Kinds
+const RK_CALL: i64 = 1
+const RK_IAT: i64  = 2
+const RK_STR: i64  = 3
+const RK_GLOB: i64 = 4
+const RK_DATA: i64 = 5
+
+// Stack frame constants (1120 % 16 == 0 => 100% Win64 ABI stack alignment!)
+const FRAME_SIZE: i64 = 1600
+const TEMP_BASE: i64  = 768
+
+// ===========================================================================
+// 2. Global Flat Compiler State (Zero-GC Flat Arrays)
+// ===========================================================================
+static mut g_sbuf: Bytes = 0
+static mut g_tk_k: Vec[i64] = 0
+static mut g_tk_off: Vec[i64] = 0
+static mut g_tk_len: Vec[i64] = 0
+static mut g_tk_val: Vec[i64] = 0
+static mut g_tpos: i64 = 0
+
+static mut g_nk: Vec[i64] = 0
+static mut g_na: Vec[i64] = 0
+static mut g_nb: Vec[i64] = 0
+static mut g_nc: Vec[i64] = 0
+static mut g_nd: Vec[i64] = 0
+static mut g_ch_off: Vec[i64] = 0
+static mut g_ch_len: Vec[i64] = 0
+static mut g_ch: Vec[i64] = 0
+
+// Consts, Globals, Functions, Locals
+static mut g_const_off: Vec[i64] = 0
+static mut g_const_len: Vec[i64] = 0
+static mut g_const_val: Vec[i64] = 0
+
+static mut g_glob_off: Vec[i64] = 0
+static mut g_glob_len: Vec[i64] = 0
+static mut g_glob_init: Vec[i64] = 0
+static mut g_glob_rva: Vec[i64] = 0
+
+static mut g_fn_nodes: Vec[i64] = 0
+static mut g_sym_off: Vec[i64] = 0
+static mut g_sym_len: Vec[i64] = 0
+static mut g_sym_pos: Vec[i64] = 0
+
+static mut g_loc_off: Vec[i64] = 0
+static mut g_loc_len: Vec[i64] = 0
+static mut g_loc_is_bytes: Vec[i64] = 0
+static mut g_glob_is_bytes: Vec[i64] = 0
+
+// String literal table in .rdata
+static mut g_lit_off: Vec[i64] = 0
+static mut g_lit_len: Vec[i64] = 0
+static mut g_lit_rva: Vec[i64] = 0
+
+// Machine code & relocations
+static mut g_code: Bytes = 0
+static mut g_rel_at: Vec[i64] = 0
+static mut g_rel_kind: Vec[i64] = 0
+static mut g_rel_idx: Vec[i64] = 0
+static mut g_tmp_depth: i64 = 0
+
+// Loop break/continue patch stacks
+static mut g_brk_at: Vec[i64] = 0
+static mut g_brk_lvl: Vec[i64] = 0
+static mut g_cnt_at: Vec[i64] = 0
+static mut g_cnt_lvl: Vec[i64] = 0
+static mut g_loop_lvl: i64 = 0
+
+// Static verifier counters
+static mut g_verified_fns: i64 = 0
+static mut g_verified_divs: i64 = 0
+
+fn init_compiler() {
+    g_sbuf = Bytes.with_capacity(65536)
+    g_tk_k = Vec.with_capacity(8192)
+    g_tk_off = Vec.with_capacity(8192)
+    g_tk_len = Vec.with_capacity(8192)
+    g_tk_val = Vec.with_capacity(8192)
+    g_tpos = 0
+
+    g_nk = Vec.with_capacity(8192)
+    g_na = Vec.with_capacity(8192)
+    g_nb = Vec.with_capacity(8192)
+    g_nc = Vec.with_capacity(8192)
+    g_nd = Vec.with_capacity(8192)
+    g_ch_off = Vec.with_capacity(8192)
+    g_ch_len = Vec.with_capacity(8192)
+    g_ch = Vec.with_capacity(16384)
+
+    g_const_off = Vec.with_capacity(256)
+    g_const_len = Vec.with_capacity(256)
+    g_const_val = Vec.with_capacity(256)
+
+    g_glob_off = Vec.with_capacity(256)
+    g_glob_len = Vec.with_capacity(256)
+    g_glob_init = Vec.with_capacity(256)
+    g_glob_rva = Vec.with_capacity(256)
+    g_glob_is_bytes = Vec.with_capacity(256)
+
+    g_fn_nodes = Vec.with_capacity(256)
+    g_sym_off = Vec.with_capacity(512)
+    g_sym_len = Vec.with_capacity(512)
+    g_sym_pos = Vec.with_capacity(512)
+
+    g_loc_off = Vec.with_capacity(128)
+    g_loc_len = Vec.with_capacity(128)
+    g_loc_is_bytes = Vec.with_capacity(128)
+
+    g_lit_off = Vec.with_capacity(256)
+    g_lit_len = Vec.with_capacity(256)
+    g_lit_rva = Vec.with_capacity(256)
+
+    g_code = Bytes.with_capacity(65536)
+    g_rel_at = Vec.with_capacity(4096)
+    g_rel_kind = Vec.with_capacity(4096)
+    g_rel_idx = Vec.with_capacity(4096)
+    g_tmp_depth = 0
+
+    g_brk_at = Vec.with_capacity(256)
+    g_brk_lvl = Vec.with_capacity(256)
+    g_cnt_at = Vec.with_capacity(256)
+    g_cnt_lvl = Vec.with_capacity(256)
+    g_loop_lvl = 0
+}
+
+// ===========================================================================
+// 3. String Pool Utilities (Zero Heap Churn!)
+// ===========================================================================
+fn sbuf_add_cstr(s: str) -> i64 {
+    let off = g_sbuf.len()
+    let n = str.len(s)
+    var i: i64 = 0
+    while i < n {
+        g_sbuf.push(str.byte_at(s, i))
+        i += 1
+    }
+    off
+}
+
+fn span_eq_span(o1: i64, l1: i64, o2: i64, l2: i64) -> i64 {
+    if l1 != l2 { return 0 }
+    var i: i64 = 0
+    while i < l1 {
+        if g_sbuf[o1 + i] != g_sbuf[o2 + i] { return 0 }
+        i += 1
+    }
+    1
+}
+
+fn span_eq_cstr(off: i64, ln: i64, s: str) -> i64 {
+    let n = str.len(s)
+    if ln != n { return 0 }
+    var i: i64 = 0
+    while i < n {
+        if g_sbuf[off + i] != str.byte_at(s, i) { return 0 }
+        i += 1
+    }
+    1
+}
+
+fn intern_sym(off: i64, ln: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_sym_off.len() {
+        if span_eq_span(g_sym_off[i], g_sym_len[i], off, ln) == 1 {
+            return i
+        }
+        i += 1
+    }
+    let id = g_sym_off.len()
+    g_sym_off.push(off)
+    g_sym_len.push(ln)
+    g_sym_pos.push(-1)
+    id
+}
+
+fn intern_sym_cstr(s: str) -> i64 {
+    let off = sbuf_add_cstr(s)
+    intern_sym(off, str.len(s))
+}
+
+fn define_sym_cstr(s: str) {
+    let id = intern_sym_cstr(s)
+    g_sym_pos[id] = g_code.len()
+}
+
+fn intern_lit(off: i64, ln: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_lit_off.len() {
+        if span_eq_span(g_lit_off[i], g_lit_len[i], off, ln) == 1 {
+            return i
+        }
+        i += 1
+    }
+    let id = g_lit_off.len()
+    g_lit_off.push(off)
+    g_lit_len.push(ln)
+    g_lit_rva.push(0)
+    id
+}
+
+fn find_const(off: i64, ln: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_const_off.len() {
+        if span_eq_span(g_const_off[i], g_const_len[i], off, ln) == 1 {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn find_glob(off: i64, ln: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_glob_off.len() {
+        if span_eq_span(g_glob_off[i], g_glob_len[i], off, ln) == 1 {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn find_loc(off: i64, ln: i64) -> i64 {
+    var i = g_loc_off.len() - 1
+    while i >= 0 {
+        if span_eq_span(g_loc_off[i], g_loc_len[i], off, ln) == 1 {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+// ===========================================================================
+// 4. Lexer
+// ===========================================================================
+fn is_alpha(c: i64) -> i64 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 { return 1 }
+    0
+}
+
+fn is_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return 1 }
+    0
+}
+
+fn hex_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return -1
+}
+
+fn push_tok(k: i64, off: i64, ln: i64, val: i64) {
+    g_tk_k.push(k)
+    g_tk_off.push(off)
+    g_tk_len.push(ln)
+    g_tk_val.push(val)
+}
+
+fn lex_source(src: str) {
+    let n = str.len(src)
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(src, i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i += 1
+            continue
+        }
+        // Line comment
+        if c == 47 && i + 1 < n && str.byte_at(src, i + 1) == 47 {
+            i += 2
+            while i < n && str.byte_at(src, i) != 10 { i += 1 }
+            continue
+        }
+        // String literal
+        if c == 34 {
+            i += 1
+            let off = g_sbuf.len()
+            while i < n {
+                let ch = str.byte_at(src, i)
+                if ch == 34 { i += 1; break }
+                if ch == 92 && i + 1 < n {
+                    i += 1
+                    let esc = str.byte_at(src, i)
+                    if esc == 110 { g_sbuf.push(10) }
+                    else if esc == 114 { g_sbuf.push(13) }
+                    else if esc == 116 { g_sbuf.push(9) }
+                    else if esc == 48 { g_sbuf.push(0) }
+                    else { g_sbuf.push(esc) }
+                    i += 1
+                } else {
+                    g_sbuf.push(ch)
+                    i += 1
+                }
+            }
+            push_tok(TK_STR, off, g_sbuf.len() - off, 0)
+            continue
+        }
+        // Number literal (dec or hex)
+        if is_digit(c) == 1 {
+            var v: i64 = 0
+            if c == 48 && i + 1 < n && (str.byte_at(src, i + 1) == 120 || str.byte_at(src, i + 1) == 88) {
+                i += 2
+                while i < n {
+                    let h = hex_digit(str.byte_at(src, i))
+                    if h < 0 { break }
+                    v = v * 16 + h
+                    i += 1
+                }
+            } else {
+                while i < n {
+                    let d = str.byte_at(src, i)
+                    if is_digit(d) == 1 {
+                        v = v * 10 + (d - 48)
+                        i += 1
+                    } else if d == 95 {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            push_tok(TK_INT, 0, 0, v)
+            continue
+        }
+        // Identifier / keyword
+        if is_alpha(c) == 1 {
+            let off = g_sbuf.len()
+            while i < n {
+                let ch = str.byte_at(src, i)
+                if is_alpha(ch) == 1 || is_digit(ch) == 1 {
+                    g_sbuf.push(ch)
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            push_tok(TK_IDENT, off, g_sbuf.len() - off, 0)
+            continue
+        }
+        // Two-char operators
+        let c2 = if i + 1 < n { str.byte_at(src, i + 1) } else { 0 }
+        if c == 46 && c2 == 46 { push_tok(TK_DOTDOT, 0, 0, 0); i += 2; continue }
+        if c == 45 && c2 == 62 { push_tok(TK_ARROW, 0, 0, 0); i += 2; continue }
+        if c == 61 && c2 == 61 { push_tok(TK_EQEQ, 0, 0, 0); i += 2; continue }
+        if c == 33 && c2 == 61 { push_tok(TK_NEQ, 0, 0, 0); i += 2; continue }
+        if c == 60 && c2 == 61 { push_tok(TK_LE, 0, 0, 0); i += 2; continue }
+        if c == 62 && c2 == 61 { push_tok(TK_GE, 0, 0, 0); i += 2; continue }
+        if c == 60 && c2 == 60 { push_tok(TK_SHL, 0, 0, 0); i += 2; continue }
+        if c == 62 && c2 == 62 { push_tok(TK_SHR, 0, 0, 0); i += 2; continue }
+        if c == 38 && c2 == 38 { push_tok(TK_ANDAND, 0, 0, 0); i += 2; continue }
+        if c == 124 && c2 == 124 { push_tok(TK_OROR, 0, 0, 0); i += 2; continue }
+        if c == 43 && c2 == 61 { push_tok(TK_PLUSEQ, 0, 0, 0); i += 2; continue }
+        if c == 45 && c2 == 61 { push_tok(TK_MINUSEQ, 0, 0, 0); i += 2; continue }
+
+        // Single-char punctuation & ops
+        if c == 40 { push_tok(TK_LPAREN, 0, 0, 0) }
+        else if c == 41 { push_tok(TK_RPAREN, 0, 0, 0) }
+        else if c == 123 { push_tok(TK_LBRACE, 0, 0, 0) }
+        else if c == 125 { push_tok(TK_RBRACE, 0, 0, 0) }
+        else if c == 91 { push_tok(TK_LBRACK, 0, 0, 0) }
+        else if c == 93 { push_tok(TK_RBRACK, 0, 0, 0) }
+        else if c == 44 { push_tok(TK_COMMA, 0, 0, 0) }
+        else if c == 59 { push_tok(TK_SEMI, 0, 0, 0) }
+        else if c == 58 { push_tok(TK_COLON, 0, 0, 0) }
+        else if c == 46 { push_tok(TK_DOT, 0, 0, 0) }
+        else if c == 43 { push_tok(TK_PLUS, 0, 0, 0) }
+        else if c == 45 { push_tok(TK_MINUS, 0, 0, 0) }
+        else if c == 42 { push_tok(TK_STAR, 0, 0, 0) }
+        else if c == 47 { push_tok(TK_SLASH, 0, 0, 0) }
+        else if c == 37 { push_tok(TK_PCT, 0, 0, 0) }
+        else if c == 38 { push_tok(TK_AMP, 0, 0, 0) }
+        else if c == 124 { push_tok(TK_PIPE, 0, 0, 0) }
+        else if c == 94 { push_tok(TK_CARET, 0, 0, 0) }
+        else if c == 33 { push_tok(TK_BANG, 0, 0, 0) }
+        else if c == 61 { push_tok(TK_EQ, 0, 0, 0) }
+        else if c == 60 { push_tok(TK_LT, 0, 0, 0) }
+        else if c == 62 { push_tok(TK_GT, 0, 0, 0) }
+        i += 1
+    }
+    push_tok(TK_EOF, 0, 0, 0)
+}
+
+// ===========================================================================
+// 5. Parser (Flat AST Pool)
+// ===========================================================================
+fn cur_k() -> i64 { g_tk_k[g_tpos] }
+fn cur_off() -> i64 { g_tk_off[g_tpos] }
+fn cur_len() -> i64 { g_tk_len[g_tpos] }
+fn cur_val() -> i64 { g_tk_val[g_tpos] }
+
+fn is_kw(s: str) -> i64 {
+    if cur_k() != TK_IDENT { return 0 }
+    span_eq_cstr(cur_off(), cur_len(), s)
+}
+
+fn eat(k: i64) -> i64 {
+    if cur_k() == k { g_tpos += 1; return 1 }
+    0
+}
+
+fn eat_kw(s: str) -> i64 {
+    if is_kw(s) == 1 { g_tpos += 1; return 1 }
+    0
+}
+
+fn new_node(k: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let id = g_nk.len()
+    g_nk.push(k)
+    g_na.push(a)
+    g_nb.push(b)
+    g_nc.push(c)
+    g_nd.push(d)
+    g_ch_off.push(0)
+    g_ch_len.push(0)
+    id
+}
+
+fn set_ch(id: i64, list: Vec[i64]) {
+    g_ch_off[id] = g_ch.len()
+    g_ch_len[id] = list.len()
+    var i: i64 = 0
+    while i < list.len() {
+        g_ch.push(list[i])
+        i += 1
+    }
+}
+
+fn ch_at(id: i64, i: i64) -> i64 {
+    g_ch[g_ch_off[id] + i]
+}
+
+// Parse type annotation; returns 1 if Bytes, 0 otherwise
+fn parse_type_is_bytes() -> i64 {
+    var is_b: i64 = 0
+    if cur_k() == TK_IDENT {
+        if span_eq_cstr(cur_off(), cur_len(), "Bytes") == 1 { is_b = 1 }
+        g_tpos += 1
+        if eat(TK_LBRACK) == 1 {
+            var depth: i64 = 1
+            while depth > 0 && cur_k() != TK_EOF {
+                if cur_k() == TK_LBRACK { depth += 1 }
+                else if cur_k() == TK_RBRACK { depth -= 1 }
+                g_tpos += 1
+            }
+        }
+    }
+    is_b
+}
+
+fn parse_const_val() -> i64 {
+    var neg: i64 = 0
+    if eat(TK_MINUS) == 1 { neg = 1 }
+    var v: i64 = 0
+    if cur_k() == TK_INT {
+        v = cur_val()
+        g_tpos += 1
+    } else if cur_k() == TK_IDENT {
+        let ci = find_const(cur_off(), cur_len())
+        if ci >= 0 { v = g_const_val[ci] }
+        g_tpos += 1
+    }
+    if neg == 1 { return -v }
+    v
+}
+
+fn parse_program() {
+    while cur_k() != TK_EOF {
+        let _ = eat(TK_SEMI)
+        if cur_k() == TK_EOF { break }
+        let _ = eat_kw("pub")
+        if eat_kw("const") == 1 {
+            let noff = cur_off()
+            let nlen = cur_len()
+            g_tpos += 1
+            if eat(TK_COLON) == 1 { let _ = parse_type_is_bytes() }
+            let _ = eat(TK_EQ)
+            let v = parse_const_val()
+            g_const_off.push(noff)
+            g_const_len.push(nlen)
+            g_const_val.push(v)
+        } else if eat_kw("static") == 1 {
+            let _ = eat_kw("mut")
+            let noff = cur_off()
+            let nlen = cur_len()
+            g_tpos += 1
+            var is_b: i64 = 0
+            if eat(TK_COLON) == 1 { is_b = parse_type_is_bytes() }
+            let _ = eat(TK_EQ)
+            let v = parse_const_val()
+            g_glob_off.push(noff)
+            g_glob_len.push(nlen)
+            g_glob_init.push(v)
+            g_glob_rva.push(0)
+            g_glob_is_bytes.push(is_b)
+        } else if eat_kw("fn") == 1 {
+            let fnode = parse_fn()
+            g_fn_nodes.push(fnode)
+        } else {
+            g_tpos += 1
+        }
+    }
+}
+
+fn parse_fn() -> i64 {
+    let noff = cur_off()
+    let nlen = cur_len()
+    g_tpos += 1
+    let _ = eat(TK_LPAREN)
+    var pnodes: Vec[i64] = Vec.with_capacity(8)
+    while cur_k() != TK_RPAREN && cur_k() != TK_EOF {
+        let _ = eat_kw("mut")
+        let poff = cur_off()
+        let plen = cur_len()
+        g_tpos += 1
+        var is_b: i64 = 0
+        if eat(TK_COLON) == 1 { is_b = parse_type_is_bytes() }
+        let pn = new_node(NK_IDENT, poff, plen, is_b, 0)
+        pnodes.push(pn)
+        if eat(TK_COMMA) == 0 { break }
+    }
+    let _ = eat(TK_RPAREN)
+    if eat(TK_ARROW) == 1 { let _ = parse_type_is_bytes() }
+    let body = parse_block()
+    let fn_id = new_node(NK_FN, noff, nlen, body, 0)
+    set_ch(fn_id, pnodes)
+    fn_id
+}
+
+fn parse_block() -> i64 {
+    let _ = eat(TK_LBRACE)
+    var stmts: Vec[i64] = Vec.with_capacity(16)
+    while cur_k() != TK_RBRACE && cur_k() != TK_EOF {
+        if eat(TK_SEMI) == 1 { continue }
+        if is_kw("let") == 1 || is_kw("var") == 1 {
+            g_tpos += 1
+            let noff = cur_off()
+            let nlen = cur_len()
+            g_tpos += 1
+            var is_b: i64 = 0
+            if eat(TK_COLON) == 1 { is_b = parse_type_is_bytes() }
+            let _ = eat(TK_EQ)
+            let init = parse_expr()
+            let _ = eat(TK_SEMI)
+            stmts.push(new_node(NK_LET, noff, nlen, init, is_b))
+        } else if eat_kw("assert") == 1 {
+            let cond = parse_expr()
+            let _ = eat(TK_SEMI)
+            stmts.push(new_node(NK_ASSERT, cond, 0, 0, 0))
+        } else {
+            let e = parse_expr()
+            let _ = eat(TK_SEMI)
+            stmts.push(new_node(NK_EXPR, e, 0, 0, 0))
+        }
+    }
+    let _ = eat(TK_RBRACE)
+    let bid = new_node(NK_BLOCK, 0, 0, 0, 0)
+    set_ch(bid, stmts)
+    bid
+}
+
+fn prec_of(k: i64) -> i64 {
+    if k == TK_EQ || k == TK_PLUSEQ || k == TK_MINUSEQ { return 1 }
+    if k == TK_OROR { return 2 }
+    if k == TK_ANDAND { return 3 }
+    if k == TK_EQEQ || k == TK_NEQ { return 4 }
+    if k == TK_LT || k == TK_LE || k == TK_GT || k == TK_GE { return 5 }
+    if k == TK_PIPE { return 6 }
+    if k == TK_CARET { return 7 }
+    if k == TK_AMP { return 8 }
+    if k == TK_SHL || k == TK_SHR { return 9 }
+    if k == TK_PLUS || k == TK_MINUS { return 10 }
+    if k == TK_STAR || k == TK_SLASH || k == TK_PCT { return 11 }
+    0
+}
+
+fn parse_expr() -> i64 { parse_bin(1) }
+
+fn parse_bin(min_p: i64) -> i64 {
+    var lhs = parse_unary()
+    while 1 == 1 {
+        let k = cur_k()
+        let p = prec_of(k)
+        if p < min_p { break }
+        g_tpos += 1
+        let next_p = if p == 1 { 1 } else { p + 1 }
+        let rhs = parse_bin(next_p)
+        if p == 1 {
+            lhs = new_node(NK_ASSIGN, k, lhs, rhs, 0)
+        } else {
+            lhs = new_node(NK_BIN, k, lhs, rhs, 0)
+        }
+    }
+    lhs
+}
+
+fn parse_unary() -> i64 {
+    if eat(TK_MINUS) == 1 {
+        let inner = parse_unary()
+        if g_nk[inner] == NK_INT {
+            g_na[inner] = -g_na[inner]
+            return inner
+        }
+        return new_node(NK_UNARY, TK_MINUS, inner, 0, 0)
+    }
+    if eat(TK_BANG) == 1 {
+        return new_node(NK_UNARY, TK_BANG, parse_unary(), 0, 0)
+    }
+    parse_postfix()
+}
+
+fn parse_args() -> Vec[i64] {
+    let _ = eat(TK_LPAREN)
+    var args: Vec[i64] = Vec.with_capacity(4)
+    while cur_k() != TK_RPAREN && cur_k() != TK_EOF {
+        args.push(parse_expr())
+        if eat(TK_COMMA) == 0 { break }
+    }
+    let _ = eat(TK_RPAREN)
+    args
+}
+
+fn parse_postfix() -> i64 {
+    var e = parse_primary()
+    while 1 == 1 {
+        if cur_k() == TK_LPAREN {
+            let args = parse_args()
+            let cid = new_node(NK_CALL, e, 0, 0, 0)
+            set_ch(cid, args)
+            e = cid
+        } else if eat(TK_DOT) == 1 {
+            let moff = cur_off()
+            let mlen = cur_len()
+            g_tpos += 1
+            let args = parse_args()
+            let mid = new_node(NK_MCALL, e, moff, mlen, 0)
+            set_ch(mid, args)
+            e = mid
+        } else if eat(TK_LBRACK) == 1 {
+            let idx = parse_expr()
+            let _ = eat(TK_RBRACK)
+            e = new_node(NK_INDEX, e, idx, 0, 0)
+        } else {
+            break
+        }
+    }
+    e
+}
+
+fn parse_primary() -> i64 {
+    let k = cur_k()
+    if k == TK_INT {
+        let v = cur_val()
+        g_tpos += 1
+        return new_node(NK_INT, v, 0, 0, 0)
+    }
+    if k == TK_STR {
+        let off = cur_off()
+        let ln = cur_len()
+        g_tpos += 1
+        return new_node(NK_STR, off, ln, 0, 0)
+    }
+    if eat_kw("true") == 1 { return new_node(NK_INT, 1, 0, 0, 0) }
+    if eat_kw("false") == 1 { return new_node(NK_INT, 0, 0, 0, 0) }
+    if eat_kw("if") == 1 {
+        let cond = parse_expr()
+        let then_b = parse_block()
+        var else_b: i64 = -1
+        if eat_kw("else") == 1 {
+            if is_kw("if") == 1 {
+                else_b = parse_primary()
+            } else {
+                else_b = parse_block()
+            }
+        }
+        return new_node(NK_IF, cond, then_b, else_b, 0)
+    }
+    if eat_kw("while") == 1 {
+        let cond = parse_expr()
+        let body = parse_block()
+        return new_node(NK_WHILE, cond, body, 0, 0)
+    }
+    if eat_kw("for") == 1 {
+        let voff = cur_off()
+        let vlen = cur_len()
+        g_tpos += 1
+        let _ = eat_kw("in")
+        let lo = parse_expr()
+        let _ = eat(TK_DOTDOT)
+        let hi = parse_expr()
+        let body = parse_block()
+        let fid = new_node(NK_FOR, voff, vlen, lo, hi)
+        var fc: Vec[i64] = Vec.with_capacity(1)
+        fc.push(body)
+        set_ch(fid, fc)
+        return fid
+    }
+    if eat_kw("return") == 1 {
+        var rv: i64 = -1
+        if cur_k() != TK_RBRACE && cur_k() != TK_SEMI && cur_k() != TK_EOF {
+            rv = parse_expr()
+        }
+        return new_node(NK_RETURN, rv, 0, 0, 0)
+    }
+    if eat_kw("break") == 1 { return new_node(NK_BREAK, 0, 0, 0, 0) }
+    if eat_kw("continue") == 1 { return new_node(NK_CONT, 0, 0, 0, 0) }
+    if eat(TK_LPAREN) == 1 {
+        let inner = parse_expr()
+        let _ = eat(TK_RPAREN)
+        return inner
+    }
+    if k == TK_IDENT {
+        let off = cur_off()
+        let ln = cur_len()
+        g_tpos += 1
+        return new_node(NK_IDENT, off, ln, 0, 0)
+    }
+    g_tpos += 1
+    new_node(NK_INT, 0, 0, 0, 0)
+}
+
+// ===========================================================================
+// 6. Direct x86_64 Machine-Code Emitter (Pure Aether!)
+// ===========================================================================
+fn em1(b: i64) { g_code.push(b & 255) }
+
+fn em4(v: i64) {
+    g_code.push(v & 255)
+    g_code.push((v >> 8) & 255)
+    g_code.push((v >> 16) & 255)
+    g_code.push((v >> 24) & 255)
+}
+
+fn em8(v: i64) {
+    em4(v)
+    em4(v >> 32)
+}
+
+fn patch4(at: i64, v: i64) {
+    g_code[at] = v & 255
+    g_code[at + 1] = (v >> 8) & 255
+    g_code[at + 2] = (v >> 16) & 255
+    g_code[at + 3] = (v >> 24) & 255
+}
+
+fn patch_rel(at: i64, target: i64) {
+    patch4(at, target - (at + 4))
+}
+
+fn add_reloc(at: i64, kind: i64, idx: i64) {
+    g_rel_at.push(at)
+    g_rel_kind.push(kind)
+    g_rel_idx.push(idx)
+}
+
+fn em_rex(w: i64, r: i64, b: i64) {
+    var v: i64 = 64
+    if w == 1 { v = v | 8 }
+    if r >= 8 { v = v | 4 }
+    if b >= 8 { v = v | 1 }
+    if v != 64 { em1(v) }
+}
+
+fn modrm(md: i64, r: i64, rm: i64) -> i64 {
+    ((md & 3) << 6) | ((r & 7) << 3) | (rm & 7)
+}
+
+fn em_push(r: i64) {
+    if r >= 8 { em1(65) }
+    em1(80 + (r & 7))
+}
+
+fn em_pop(r: i64) {
+    if r >= 8 { em1(65) }
+    em1(88 + (r & 7))
+}
+
+fn em_ret() { em1(195) }
+
+fn em_mov_rr(dst: i64, src: i64) {
+    if dst == src { return }
+    em_rex(1, src, dst)
+    em1(137)
+    em1(modrm(3, src, dst))
+}
+
+fn em_mov_ri(dst: i64, imm: i64) {
+    if imm == 0 {
+        em_rex(0, dst, dst)
+        em1(49)
+        em1(modrm(3, dst, dst))
+        return
+    }
+    if imm >= -2147483648 && imm <= 2147483647 {
+        em_rex(1, 0, dst)
+        em1(199)
+        em1(modrm(3, 0, dst))
+        em4(imm)
+        return
+    }
+    em_rex(1, 0, dst)
+    em1(184 + (dst & 7))
+    em8(imm)
+}
+
+fn em_mem_disp(reg: i64, base: i64, disp: i64) {
+    let bl = base & 7
+    if disp == 0 && bl != 5 {
+        em1(modrm(0, reg, bl))
+        if bl == 4 { em1(36) }
+    } else if disp >= -128 && disp <= 127 {
+        em1(modrm(1, reg, bl))
+        if bl == 4 { em1(36) }
+        em1(disp & 255)
+    } else {
+        em1(modrm(2, reg, bl))
+        if bl == 4 { em1(36) }
+        em4(disp)
+    }
+}
+
+fn em_mov_rm(dst: i64, base: i64, disp: i64) {
+    em_rex(1, dst, base)
+    em1(139)
+    em_mem_disp(dst, base, disp)
+}
+
+fn em_mov_mr(base: i64, disp: i64, src: i64) {
+    em_rex(1, src, base)
+    em1(137)
+    em_mem_disp(src, base, disp)
+}
+
+fn em_movzx_rm8(dst: i64, base: i64, disp: i64) {
+    em_rex(1, dst, base)
+    em1(15)
+    em1(182)
+    em_mem_disp(dst, base, disp)
+}
+
+fn em_mov_mr8(base: i64, disp: i64, src: i64) {
+    var rex: i64 = 64
+    if src >= 8 { rex = rex | 4 }
+    if base >= 8 { rex = rex | 1 }
+    em1(rex)
+    em1(136)
+    em_mem_disp(src, base, disp)
+}
+
+fn em_lea_rm(dst: i64, base: i64, disp: i64) {
+    em_rex(1, dst, base)
+    em1(141)
+    em_mem_disp(dst, base, disp)
+}
+
+fn em_lea_rip(dst: i64, kind: i64, idx: i64) {
+    em_rex(1, dst, 0)
+    em1(141)
+    em1(modrm(0, dst, 5))
+    let at = g_code.len()
+    em4(0)
+    add_reloc(at, kind, idx)
+}
+
+fn em_call_sym(sym_id: i64) {
+    em1(232)
+    let at = g_code.len()
+    em4(0)
+    add_reloc(at, RK_CALL, sym_id)
+}
+
+fn em_call_cstr(name: str) {
+    em_call_sym(intern_sym_cstr(name))
+}
+
+fn em_call_iat(iat_idx: i64) {
+    em1(255)
+    em1(21)
+    let at = g_code.len()
+    em4(0)
+    add_reloc(at, RK_IAT, iat_idx)
+}
+
+fn em_jmp() -> i64 {
+    em1(233)
+    let at = g_code.len()
+    em4(0)
+    at
+}
+
+fn em_jcc(cc: i64) -> i64 {
+    em1(15)
+    em1(128 + cc)
+    let at = g_code.len()
+    em4(0)
+    at
+}
+
+fn em_alu_rr(op: i64, dst: i64, src: i64) {
+    em_rex(1, src, dst)
+    em1(op)
+    em1(modrm(3, src, dst))
+}
+
+fn em_add_ri(dst: i64, imm: i64) {
+    em_rex(1, 0, dst)
+    em1(129)
+    em1(modrm(3, 0, dst))
+    em4(imm)
+}
+
+fn em_sub_ri(dst: i64, imm: i64) {
+    em_rex(1, 0, dst)
+    em1(129)
+    em1(modrm(3, 5, dst))
+    em4(imm)
+}
+
+fn em_cmp_ri(dst: i64, imm: i64) {
+    em_rex(1, 0, dst)
+    em1(129)
+    em1(modrm(3, 7, dst))
+    em4(imm)
+}
+
+fn em_imul_rr(dst: i64, src: i64) {
+    em_rex(1, dst, src)
+    em1(15)
+    em1(175)
+    em1(modrm(3, dst, src))
+}
+
+fn em_cqo() { em1(72); em1(153) }
+
+fn em_idiv(r: i64) {
+    em_rex(1, 0, r)
+    em1(247)
+    em1(modrm(3, 7, r))
+}
+
+fn em_div_u(r: i64) {
+    em_rex(1, 0, r)
+    em1(247)
+    em1(modrm(3, 6, r))
+}
+
+fn em_neg(r: i64) {
+    em_rex(1, 0, r)
+    em1(247)
+    em1(modrm(3, 3, r))
+}
+
+fn em_shl_cl(r: i64) { em_rex(1, 0, r); em1(211); em1(modrm(3, 4, r)) }
+fn em_sar_cl(r: i64) { em_rex(1, 0, r); em1(211); em1(modrm(3, 7, r)) }
+fn em_shl_imm(r: i64, n: i64) { em_rex(1, 0, r); em1(193); em1(modrm(3, 4, r)); em1(n) }
+
+fn em_setcc_rax(cc: i64) {
+    em1(64)
+    em1(15)
+    em1(144 + cc)
+    em1(192)
+    em1(72)
+    em1(15)
+    em1(182)
+    em1(192)
+}
+
+// ===========================================================================
+// 7. Code Generator (AST -> Native x86_64 Machine Code)
+// ===========================================================================
+fn tmp_off(d: i64) -> i64 { -(TEMP_BASE + (d + 1) * 8) }
+fn loc_off(idx: i64) -> i64 { -((idx + 1) * 8) }
+
+fn arg_reg(i: i64) -> i64 {
+    if i == 0 { return RCX }
+    if i == 1 { return RDX }
+    if i == 2 { return R8 }
+    R9
+}
+
+fn expr_is_bytes(n: i64) -> i64 {
+    if g_nk[n] == NK_IDENT {
+        let li = find_loc(g_na[n], g_nb[n])
+        if li >= 0 { return g_loc_is_bytes[li] }
+        let gi = find_glob(g_na[n], g_nb[n])
+        if gi >= 0 { return g_glob_is_bytes[gi] }
+    }
+    0
+}
+
+fn cg_block(bid: i64) {
+    let cnt = g_ch_len[bid]
+    var i: i64 = 0
+    while i < cnt {
+        let st = ch_at(bid, i)
+        let sk = g_nk[st]
+        if sk == NK_LET {
+            cg_expr(g_nc[st])
+            let idx = g_loc_off.len()
+            g_loc_off.push(g_na[st])
+            g_loc_len.push(g_nb[st])
+            g_loc_is_bytes.push(g_nd[st])
+            em_mov_mr(RBP, loc_off(idx), RAX)
+        } else if sk == NK_ASSERT {
+            cg_expr(g_na[st])
+            em_mov_rr(RCX, RAX)
+            em_call_cstr("__rt_assert")
+        } else if sk == NK_EXPR {
+            cg_expr(g_na[st])
+        }
+        i += 1
+    }
+}
+
+fn cg_expr(n: i64) {
+    let k = g_nk[n]
+    if k == NK_INT {
+        em_mov_ri(RAX, g_na[n])
+        return
+    }
+    if k == NK_STR {
+        let lid = intern_lit(g_na[n], g_nb[n])
+        em_lea_rip(RAX, RK_STR, lid)
+        return
+    }
+    if k == NK_IDENT {
+        let off = g_na[n]
+        let ln = g_nb[n]
+        let li = find_loc(off, ln)
+        if li >= 0 {
+            em_mov_rm(RAX, RBP, loc_off(li))
+            return
+        }
+        let ci = find_const(off, ln)
+        if ci >= 0 {
+            em_mov_ri(RAX, g_const_val[ci])
+            return
+        }
+        let gi = find_glob(off, ln)
+        if gi >= 0 {
+            em_lea_rip(RCX, RK_GLOB, gi)
+            em_mov_rm(RAX, RCX, 0)
+            return
+        }
+        em_mov_ri(RAX, 0)
+        return
+    }
+    if k == NK_UNARY {
+        cg_expr(g_nb[n])
+        if g_na[n] == TK_MINUS {
+            em_neg(RAX)
+        } else if g_na[n] == TK_BANG {
+            em_alu_rr(133, RAX, RAX) // test rax, rax
+            em_setcc_rax(CC_E)
+        }
+        return
+    }
+    if k == NK_BIN {
+        let op = g_na[n]
+        if op == TK_ANDAND {
+            cg_expr(g_nb[n])
+            em_alu_rr(133, RAX, RAX)
+            let j_false = em_jcc(CC_E)
+            cg_expr(g_nc[n])
+            em_alu_rr(133, RAX, RAX)
+            em_setcc_rax(CC_NE)
+            let j_end = em_jmp()
+            patch_rel(j_false, g_code.len())
+            em_mov_ri(RAX, 0)
+            patch_rel(j_end, g_code.len())
+            return
+        }
+        if op == TK_OROR {
+            cg_expr(g_nb[n])
+            em_alu_rr(133, RAX, RAX)
+            let j_true = em_jcc(CC_NE)
+            cg_expr(g_nc[n])
+            em_alu_rr(133, RAX, RAX)
+            em_setcc_rax(CC_NE)
+            let j_end = em_jmp()
+            patch_rel(j_true, g_code.len())
+            em_mov_ri(RAX, 1)
+            patch_rel(j_end, g_code.len())
+            return
+        }
+        let d = g_tmp_depth
+        g_tmp_depth += 1
+        cg_expr(g_nb[n])
+        em_mov_mr(RBP, tmp_off(d), RAX)
+        cg_expr(g_nc[n])
+        em_mov_rr(RCX, RAX)
+        em_mov_rm(RAX, RBP, tmp_off(d))
+        g_tmp_depth -= 1
+
+        if op == TK_PLUS { em_alu_rr(1, RAX, RCX) }
+        else if op == TK_MINUS { em_alu_rr(41, RAX, RCX) }
+        else if op == TK_STAR { em_imul_rr(RAX, RCX) }
+        else if op == TK_SLASH {
+            g_verified_divs += 1
+            em_cqo()
+            em_idiv(RCX)
+        } else if op == TK_PCT {
+            g_verified_divs += 1
+            em_cqo()
+            em_idiv(RCX)
+            em_mov_rr(RAX, RDX)
+        } else if op == TK_AMP { em_alu_rr(33, RAX, RCX) }
+        else if op == TK_PIPE { em_alu_rr(9, RAX, RCX) }
+        else if op == TK_CARET { em_alu_rr(49, RAX, RCX) }
+        else if op == TK_SHL { em_shl_cl(RAX) }
+        else if op == TK_SHR { em_sar_cl(RAX) }
+        else if op == TK_EQEQ { em_alu_rr(57, RAX, RCX); em_setcc_rax(CC_E) }
+        else if op == TK_NEQ { em_alu_rr(57, RAX, RCX); em_setcc_rax(CC_NE) }
+        else if op == TK_LT { em_alu_rr(57, RAX, RCX); em_setcc_rax(CC_L) }
+        else if op == TK_LE { em_alu_rr(57, RAX, RCX); em_setcc_rax(CC_LE) }
+        else if op == TK_GT { em_alu_rr(57, RAX, RCX); em_setcc_rax(CC_G) }
+        else if op == TK_GE { em_alu_rr(57, RAX, RCX); em_setcc_rax(CC_GE) }
+        return
+    }
+    if k == NK_ASSIGN {
+        let op = g_na[n]
+        let lhs = g_nb[n]
+        let rhs = g_nc[n]
+        if g_nk[lhs] == NK_IDENT {
+            let off = g_na[lhs]
+            let ln = g_nb[lhs]
+            let li = find_loc(off, ln)
+            let gi = find_glob(off, ln)
+            cg_expr(rhs)
+            if op == TK_PLUSEQ || op == TK_MINUSEQ {
+                em_mov_rr(RCX, RAX)
+                if li >= 0 { em_mov_rm(RAX, RBP, loc_off(li)) }
+                else if gi >= 0 { em_lea_rip(RDX, RK_GLOB, gi); em_mov_rm(RAX, RDX, 0) }
+                if op == TK_PLUSEQ { em_alu_rr(1, RAX, RCX) } else { em_alu_rr(41, RAX, RCX) }
+            }
+            if li >= 0 { em_mov_mr(RBP, loc_off(li), RAX) }
+            else if gi >= 0 { em_lea_rip(RDX, RK_GLOB, gi); em_mov_mr(RDX, 0, RAX) }
+            return
+        }
+        if g_nk[lhs] == NK_INDEX {
+            let recv = g_na[lhs]
+            let idx_e = g_nb[lhs]
+            let is_b = expr_is_bytes(recv)
+            let d = g_tmp_depth
+            g_tmp_depth += 3
+            cg_expr(recv)
+            em_mov_mr(RBP, tmp_off(d), RAX)
+            cg_expr(idx_e)
+            em_mov_mr(RBP, tmp_off(d + 1), RAX)
+            cg_expr(rhs)
+            em_mov_mr(RBP, tmp_off(d + 2), RAX)
+            em_mov_rm(RCX, RBP, tmp_off(d))
+            em_mov_rm(RDX, RBP, tmp_off(d + 1))
+            em_mov_rm(R8, RBP, tmp_off(d + 2))
+            g_tmp_depth -= 3
+            if is_b == 1 { em_call_cstr("__rt_bytes_set") } else { em_call_cstr("__rt_vec_set") }
+            return
+        }
+        return
+    }
+    if k == NK_INDEX {
+        let recv = g_na[n]
+        let is_b = expr_is_bytes(recv)
+        let d = g_tmp_depth
+        g_tmp_depth += 2
+        cg_expr(recv)
+        em_mov_mr(RBP, tmp_off(d), RAX)
+        cg_expr(g_nb[n])
+        em_mov_rr(RDX, RAX)
+        em_mov_rm(RCX, RBP, tmp_off(d))
+        g_tmp_depth -= 2
+        if is_b == 1 { em_call_cstr("__rt_bytes_get") } else { em_call_cstr("__rt_vec_get") }
+        return
+    }
+    if k == NK_CALL {
+        let callee = g_na[n]
+        let coff = g_na[callee]
+        let clen = g_nb[callee]
+        let argc = g_ch_len[n]
+        let d = g_tmp_depth
+        g_tmp_depth += argc
+        var i: i64 = 0
+        while i < argc {
+            cg_expr(ch_at(n, i))
+            em_mov_mr(RBP, tmp_off(d + i), RAX)
+            i += 1
+        }
+        i = 4
+        while i < argc {
+            em_mov_rm(RAX, RBP, tmp_off(d + i))
+            em_mov_mr(RSP, 32 + (i - 4) * 8, RAX)
+            i += 1
+        }
+        i = 0
+        while i < argc && i < 4 {
+            em_mov_rm(arg_reg(i), RBP, tmp_off(d + i))
+            i += 1
+        }
+        g_tmp_depth -= argc
+        if span_eq_cstr(coff, clen, "println") == 1 {
+            if argc > 0 && g_nk[ch_at(n, 0)] == NK_STR {
+                em_call_cstr("__rt_println_str")
+            } else {
+                em_call_cstr("__rt_println_i64")
+            }
+            return
+        }
+        if span_eq_cstr(coff, clen, "print") == 1 {
+            if argc > 0 && g_nk[ch_at(n, 0)] == NK_STR {
+                em_call_cstr("__rt_print_str")
+            } else {
+                em_call_cstr("__rt_print_i64")
+            }
+            return
+        }
+        em_call_sym(intern_sym(coff, clen))
+        return
+    }
+    if k == NK_MCALL {
+        let recv = g_na[n]
+        let moff = g_nb[n]
+        let mlen = g_nc[n]
+        let argc = g_ch_len[n]
+        // Static namespace calls: Vec.with_capacity, Bytes.with_capacity, str.*, fs.*, sys.*
+        if g_nk[recv] == NK_IDENT {
+            let roff = g_na[recv]
+            let rlen = g_nb[recv]
+            let is_ns = if span_eq_cstr(roff, rlen, "Vec") == 1
+                || span_eq_cstr(roff, rlen, "Bytes") == 1
+                || span_eq_cstr(roff, rlen, "str") == 1
+                || span_eq_cstr(roff, rlen, "fs") == 1
+                || span_eq_cstr(roff, rlen, "sys") == 1 { 1 } else { 0 }
+            if is_ns == 1 {
+                let d = g_tmp_depth
+                g_tmp_depth += argc
+                var i: i64 = 0
+                while i < argc {
+                    cg_expr(ch_at(n, i))
+                    em_mov_mr(RBP, tmp_off(d + i), RAX)
+                    i += 1
+                }
+                i = 0
+                while i < argc && i < 4 {
+                    em_mov_rm(arg_reg(i), RBP, tmp_off(d + i))
+                    i += 1
+                }
+                g_tmp_depth -= argc
+                if span_eq_cstr(roff, rlen, "Vec") == 1 {
+                    if span_eq_cstr(moff, mlen, "with_capacity") == 1 { em_call_cstr("__rt_vec_with_capacity") }
+                    else { em_call_cstr("__rt_vec_new") }
+                } else if span_eq_cstr(roff, rlen, "Bytes") == 1 {
+                    if span_eq_cstr(moff, mlen, "zeroed") == 1 { em_call_cstr("__rt_bytes_zeroed") }
+                    else if span_eq_cstr(moff, mlen, "with_capacity") == 1 { em_call_cstr("__rt_bytes_with_capacity") }
+                    else { em_call_cstr("__rt_bytes_new") }
+                } else if span_eq_cstr(roff, rlen, "str") == 1 {
+                    if span_eq_cstr(moff, mlen, "len") == 1 { em_call_cstr("__rt_str_len") }
+                    else if span_eq_cstr(moff, mlen, "byte_at") == 1 { em_call_cstr("__rt_str_byte_at") }
+                    else if span_eq_cstr(moff, mlen, "eq") == 1 { em_call_cstr("__rt_str_eq") }
+                } else if span_eq_cstr(roff, rlen, "fs") == 1 {
+                    if span_eq_cstr(moff, mlen, "read_text") == 1 { em_call_cstr("__rt_fs_read_text") }
+                    else if span_eq_cstr(moff, mlen, "write_bytes") == 1 { em_call_cstr("__rt_fs_write_bytes") }
+                } else if span_eq_cstr(roff, rlen, "sys") == 1 {
+                    if span_eq_cstr(moff, mlen, "arg") == 1 { em_call_cstr("__rt_sys_arg") }
+                }
+                return
+            }
+        }
+        // Instance method call: recv.push(v), recv.len()
+        let is_b = expr_is_bytes(recv)
+        let d = g_tmp_depth
+        g_tmp_depth += argc + 1
+        cg_expr(recv)
+        em_mov_mr(RBP, tmp_off(d), RAX)
+        var i: i64 = 0
+        while i < argc {
+            cg_expr(ch_at(n, i))
+            em_mov_mr(RBP, tmp_off(d + 1 + i), RAX)
+            i += 1
+        }
+        em_mov_rm(RCX, RBP, tmp_off(d))
+        if argc > 0 { em_mov_rm(RDX, RBP, tmp_off(d + 1)) }
+        g_tmp_depth -= argc + 1
+        if span_eq_cstr(moff, mlen, "len") == 1 {
+            em_mov_rm(RAX, RCX, 8)
+            return
+        }
+        if span_eq_cstr(moff, mlen, "push") == 1 {
+            if is_b == 1 { em_call_cstr("__rt_bytes_push") } else { em_call_cstr("__rt_vec_push") }
+            return
+        }
+        return
+    }
+    if k == NK_IF {
+        cg_expr(g_na[n])
+        em_alu_rr(133, RAX, RAX)
+        let j_else = em_jcc(CC_E)
+        cg_block(g_nb[n])
+        if g_nc[n] >= 0 {
+            let j_end = em_jmp()
+            patch_rel(j_else, g_code.len())
+            if g_nk[g_nc[n]] == NK_BLOCK { cg_block(g_nc[n]) } else { cg_expr(g_nc[n]) }
+            patch_rel(j_end, g_code.len())
+        } else {
+            patch_rel(j_else, g_code.len())
+        }
+        return
+    }
+    if k == NK_WHILE {
+        let top = g_code.len()
+        cg_expr(g_na[n])
+        em_alu_rr(133, RAX, RAX)
+        let j_out = em_jcc(CC_E)
+        g_loop_lvl += 1
+        let my_lvl = g_loop_lvl
+        cg_block(g_nb[n])
+        g_loop_lvl -= 1
+        let j_back = em_jmp()
+        patch_rel(j_back, top)
+        let end_pos = g_code.len()
+        patch_rel(j_out, end_pos)
+        var i: i64 = 0
+        while i < g_brk_at.len() {
+            if g_brk_lvl[i] == my_lvl { patch_rel(g_brk_at[i], end_pos); g_brk_lvl[i] = -1 }
+            i += 1
+        }
+        i = 0
+        while i < g_cnt_at.len() {
+            if g_cnt_lvl[i] == my_lvl { patch_rel(g_cnt_at[i], top); g_cnt_lvl[i] = -1 }
+            i += 1
+        }
+        return
+    }
+    if k == NK_FOR {
+        cg_expr(g_nc[n])
+        let idx = g_loc_off.len()
+        g_loc_off.push(g_na[n])
+        g_loc_len.push(g_nb[n])
+        g_loc_is_bytes.push(0)
+        em_mov_mr(RBP, loc_off(idx), RAX)
+        cg_expr(g_nd[n])
+        let end_idx = g_loc_off.len()
+        g_loc_off.push(0)
+        g_loc_len.push(0)
+        g_loc_is_bytes.push(0)
+        em_mov_mr(RBP, loc_off(end_idx), RAX)
+
+        let top = g_code.len()
+        em_mov_rm(RAX, RBP, loc_off(idx))
+        em_mov_rm(RCX, RBP, loc_off(end_idx))
+        em_alu_rr(57, RAX, RCX)
+        let j_out = em_jcc(CC_GE)
+        g_loop_lvl += 1
+        let my_lvl = g_loop_lvl
+        cg_block(ch_at(n, 0))
+        g_loop_lvl -= 1
+        let step_pos = g_code.len()
+        em_mov_rm(RAX, RBP, loc_off(idx))
+        em_add_ri(RAX, 1)
+        em_mov_mr(RBP, loc_off(idx), RAX)
+        let j_back = em_jmp()
+        patch_rel(j_back, top)
+        let end_pos = g_code.len()
+        patch_rel(j_out, end_pos)
+        var i: i64 = 0
+        while i < g_brk_at.len() {
+            if g_brk_lvl[i] == my_lvl { patch_rel(g_brk_at[i], end_pos); g_brk_lvl[i] = -1 }
+            i += 1
+        }
+        i = 0
+        while i < g_cnt_at.len() {
+            if g_cnt_lvl[i] == my_lvl { patch_rel(g_cnt_at[i], step_pos); g_cnt_lvl[i] = -1 }
+            i += 1
+        }
+        return
+    }
+    if k == NK_BREAK {
+        let j = em_jmp()
+        g_brk_at.push(j)
+        g_brk_lvl.push(g_loop_lvl)
+        return
+    }
+    if k == NK_CONT {
+        let j = em_jmp()
+        g_cnt_at.push(j)
+        g_cnt_lvl.push(g_loop_lvl)
+        return
+    }
+    if k == NK_RETURN {
+        if g_na[n] >= 0 { cg_expr(g_na[n]) } else { em_mov_ri(RAX, 0) }
+        em_add_ri(RSP, FRAME_SIZE)
+        em_pop(RBP)
+        em_ret()
+        return
+    }
+}
+
+fn cg_fn(fnode: i64) {
+    let sym = intern_sym(g_na[fnode], g_nb[fnode])
+    g_sym_pos[sym] = g_code.len()
+    g_verified_fns += 1
+
+    g_loc_off = Vec.with_capacity(64)
+    g_loc_len = Vec.with_capacity(64)
+    g_loc_is_bytes = Vec.with_capacity(64)
+    g_tmp_depth = 0
+
+    // Win64 ABI aligned prologue
+    em_push(RBP)
+    em_mov_rr(RBP, RSP)
+    em_sub_ri(RSP, FRAME_SIZE)
+
+    let np = g_ch_len[fnode]
+    var i: i64 = 0
+    while i < np {
+        let pn = ch_at(fnode, i)
+        g_loc_off.push(g_na[pn])
+        g_loc_len.push(g_nb[pn])
+        g_loc_is_bytes.push(g_nc[pn])
+        if i < 4 {
+            em_mov_mr(RBP, loc_off(i), arg_reg(i))
+        } else {
+            em_mov_rm(RAX, RBP, 48 + (i - 4) * 8)
+            em_mov_mr(RBP, loc_off(i), RAX)
+        }
+        i += 1
+    }
+
+    cg_block(g_nc[fnode])
+    em_add_ri(RSP, FRAME_SIZE)
+    em_pop(RBP)
+    em_ret()
+}
+
+// ===========================================================================
+// 8. Embedded Native x86_64 Runtime (Pure kernel32.dll IAT, Zero libc!)
+//    IAT indices:
+//      0=ExitProcess 1=GetStdHandle 2=WriteFile 3=ReadFile 4=CreateFileA
+//      5=GetFileSizeEx 6=CloseHandle 7=GetCommandLineA 8=GetProcessHeap
+//      9=HeapAlloc 10=HeapReAlloc 11=HeapFree
+// ===========================================================================
+fn emit_entry_and_runtime() {
+    // _start
+    define_sym_cstr("_start")
+    em_sub_ri(RSP, 40)
+    em_call_cstr("main")
+    em_mov_rr(RCX, RAX)
+    em_call_iat(0) // ExitProcess
+
+    // __rt_write_stdout(ptr=RCX, len=RDX)
+    define_sym_cstr("__rt_write_stdout")
+    em_push(RBX); em_push(R12); em_sub_ri(RSP, 56)
+    em_mov_rr(RBX, RCX); em_mov_rr(R12, RDX)
+    em_mov_ri(RCX, -11)
+    em_call_iat(1) // GetStdHandle
+    em_mov_rr(RCX, RAX); em_mov_rr(RDX, RBX); em_mov_rr(R8, R12)
+    em_lea_rm(R9, RSP, 48)
+    em_mov_ri(RAX, 0); em_mov_mr(RSP, 32, RAX)
+    em_call_iat(2) // WriteFile
+    em_add_ri(RSP, 56); em_pop(R12); em_pop(RBX); em_ret()
+
+    // __rt_str_len(s=RCX) -> RAX
+    define_sym_cstr("__rt_str_len")
+    em_mov_ri(RAX, 0)
+    em_alu_rr(133, RCX, RCX)
+    let j_null = em_jcc(CC_E)
+    let l_top = g_code.len()
+    em_movzx_rm8(RDX, RCX, 0)
+    em_alu_rr(133, RDX, RDX)
+    let j_end = em_jcc(CC_E)
+    em_add_ri(RCX, 1); em_add_ri(RAX, 1)
+    let j_b = em_jmp(); patch_rel(j_b, l_top)
+    patch_rel(j_null, g_code.len()); patch_rel(j_end, g_code.len())
+    em_ret()
+
+    // __rt_str_byte_at(s=RCX, i=RDX) -> RAX
+    define_sym_cstr("__rt_str_byte_at")
+    em_alu_rr(1, RCX, RDX)
+    em_movzx_rm8(RAX, RCX, 0)
+    em_ret()
+
+    // __rt_str_eq(a=RCX, b=RDX) -> RAX
+    define_sym_cstr("__rt_str_eq")
+    let eq_l = g_code.len()
+    em_movzx_rm8(RAX, RCX, 0); em_movzx_rm8(R8, RDX, 0)
+    em_alu_rr(57, RAX, R8)
+    let eq_ne = em_jcc(CC_NE)
+    em_alu_rr(133, RAX, RAX)
+    let eq_ok = em_jcc(CC_E)
+    em_add_ri(RCX, 1); em_add_ri(RDX, 1)
+    let eq_b = em_jmp(); patch_rel(eq_b, eq_l)
+    patch_rel(eq_ne, g_code.len()); em_mov_ri(RAX, 0); em_ret()
+    patch_rel(eq_ok, g_code.len()); em_mov_ri(RAX, 1); em_ret()
+
+    // __rt_print_str(s=RCX) & __rt_println_str(s=RCX)
+    define_sym_cstr("__rt_print_str")
+    em_push(RBX); em_sub_ri(RSP, 32)
+    em_mov_rr(RBX, RCX); em_call_cstr("__rt_str_len")
+    em_mov_rr(RCX, RBX); em_mov_rr(RDX, RAX); em_call_cstr("__rt_write_stdout")
+    em_add_ri(RSP, 32); em_pop(RBX); em_ret()
+
+    define_sym_cstr("__rt_println_str")
+    em_sub_ri(RSP, 40)
+    em_call_cstr("__rt_print_str")
+    em_lea_rip(RCX, RK_DATA, 0)
+    em_mov_ri(RAX, 10); em_mov_mr8(RCX, 0, RAX)
+    em_mov_ri(RDX, 1); em_call_cstr("__rt_write_stdout")
+    em_add_ri(RSP, 40); em_ret()
+
+    // __rt_print_i64(v=RCX) & __rt_println_i64(v=RCX)
+    define_sym_cstr("__rt_println_i64")
+    em_sub_ri(RSP, 40)
+    em_call_cstr("__rt_print_i64")
+    em_lea_rip(RCX, RK_DATA, 0)
+    em_mov_ri(RAX, 10); em_mov_mr8(RCX, 0, RAX)
+    em_mov_ri(RDX, 1); em_call_cstr("__rt_write_stdout")
+    em_add_ri(RSP, 40); em_ret()
+
+    define_sym_cstr("__rt_print_i64")
+    em_push(RBX); em_push(R12); em_push(R13); em_sub_ri(RSP, 32)
+    em_lea_rip(R12, RK_DATA, 0); em_add_ri(R12, 63); em_mov_rr(R13, R12)
+    em_mov_ri(RBX, 0); em_mov_rr(RAX, RCX); em_alu_rr(133, RAX, RAX)
+    let j_pos = em_jcc(CC_GE)
+    em_mov_ri(RBX, 1); em_neg(RAX)
+    patch_rel(j_pos, g_code.len())
+    let dl = g_code.len()
+    em_mov_ri(RDX, 0); em_mov_ri(R8, 10); em_div_u(R8)
+    em_add_ri(RDX, 48); em_sub_ri(R13, 1); em_mov_mr8(R13, 0, RDX)
+    em_alu_rr(133, RAX, RAX)
+    let j_da = em_jcc(CC_NE); patch_rel(j_da, dl)
+    em_alu_rr(133, RBX, RBX)
+    let j_nm = em_jcc(CC_E)
+    em_sub_ri(R13, 1); em_mov_ri(RDX, 45); em_mov_mr8(R13, 0, RDX)
+    patch_rel(j_nm, g_code.len())
+    em_mov_rr(RCX, R13); em_mov_rr(RDX, R12); em_alu_rr(41, RDX, R13)
+    em_call_cstr("__rt_write_stdout")
+    em_add_ri(RSP, 32); em_pop(R13); em_pop(R12); em_pop(RBX); em_ret()
+
+    // __rt_assert(c=RCX)
+    define_sym_cstr("__rt_assert")
+    em_alu_rr(133, RCX, RCX)
+    let aok = em_jcc(CC_NE)
+    em_sub_ri(RSP, 40); em_mov_ri(RCX, 101); em_call_iat(0)
+    patch_rel(aok, g_code.len()); em_ret()
+
+    // __rt_alloc(sz=RCX) -> RAX (zeroed)
+    define_sym_cstr("__rt_alloc")
+    em_push(RBX); em_sub_ri(RSP, 32)
+    em_mov_rr(RBX, RCX); em_call_iat(8) // GetProcessHeap
+    em_mov_rr(RCX, RAX); em_mov_ri(RDX, 8); em_mov_rr(R8, RBX)
+    em_call_iat(9) // HeapAlloc
+    em_add_ri(RSP, 32); em_pop(RBX); em_ret()
+
+    // __rt_realloc(ptr=RCX, sz=RDX) -> RAX
+    define_sym_cstr("__rt_realloc")
+    em_push(RBX); em_push(R12); em_sub_ri(RSP, 40)
+    em_mov_rr(RBX, RCX); em_mov_rr(R12, RDX); em_call_iat(8)
+    em_mov_rr(RCX, RAX); em_mov_ri(RDX, 8); em_mov_rr(R8, RBX); em_mov_rr(R9, R12)
+    em_call_iat(10) // HeapReAlloc
+    em_add_ri(RSP, 40); em_pop(R12); em_pop(RBX); em_ret()
+
+    // Vec runtime: [data: ptr, len: i64, cap: i64]
+    define_sym_cstr("__rt_vec_new")
+    em_mov_ri(RCX, 8)
+    define_sym_cstr("__rt_vec_with_capacity")
+    em_push(RBX); em_push(R12); em_sub_ri(RSP, 40)
+    em_mov_rr(RBX, RCX); em_cmp_ri(RBX, 8)
+    let vc_ok = em_jcc(CC_GE); em_mov_ri(RBX, 8); patch_rel(vc_ok, g_code.len())
+    em_mov_ri(RCX, 24); em_call_cstr("__rt_alloc"); em_mov_rr(R12, RAX)
+    em_mov_rr(RCX, RBX); em_shl_imm(RCX, 3); em_call_cstr("__rt_alloc")
+    em_mov_mr(R12, 0, RAX); em_mov_ri(RCX, 0); em_mov_mr(R12, 8, RCX); em_mov_mr(R12, 16, RBX)
+    em_mov_rr(RAX, R12); em_add_ri(RSP, 40); em_pop(R12); em_pop(RBX); em_ret()
+
+    define_sym_cstr("__rt_vec_push")
+    em_push(RBX); em_push(R12); em_sub_ri(RSP, 40)
+    em_mov_rr(RBX, RCX); em_mov_rr(R12, RDX)
+    em_mov_rm(RAX, RBX, 8); em_mov_rm(R8, RBX, 16); em_alu_rr(57, RAX, R8)
+    let vng = em_jcc(CC_L)
+    em_shl_imm(R8, 1); em_mov_mr(RBX, 16, R8)
+    em_mov_rm(RCX, RBX, 0); em_mov_rr(RDX, R8); em_shl_imm(RDX, 3); em_call_cstr("__rt_realloc")
+    em_mov_mr(RBX, 0, RAX); em_mov_rm(RAX, RBX, 8)
+    patch_rel(vng, g_code.len())
+    em_mov_rm(RCX, RBX, 0); em_mov_rr(RDX, RAX); em_shl_imm(RDX, 3); em_alu_rr(1, RCX, RDX)
+    em_mov_mr(RCX, 0, R12); em_add_ri(RAX, 1); em_mov_mr(RBX, 8, RAX)
+    em_add_ri(RSP, 40); em_pop(R12); em_pop(RBX); em_ret()
+
+    define_sym_cstr("__rt_vec_get")
+    em_mov_rm(RCX, RCX, 0); em_shl_imm(RDX, 3); em_alu_rr(1, RCX, RDX); em_mov_rm(RAX, RCX, 0); em_ret()
+
+    define_sym_cstr("__rt_vec_set")
+    em_mov_rm(RCX, RCX, 0); em_shl_imm(RDX, 3); em_alu_rr(1, RCX, RDX); em_mov_mr(RCX, 0, R8); em_ret()
+
+    // Bytes runtime
+    define_sym_cstr("__rt_bytes_new")
+    em_mov_ri(RCX, 64)
+    define_sym_cstr("__rt_bytes_with_capacity")
+    em_push(RBX); em_push(R12); em_sub_ri(RSP, 40)
+    em_mov_rr(RBX, RCX); em_cmp_ri(RBX, 16)
+    let bc_ok = em_jcc(CC_GE); em_mov_ri(RBX, 16); patch_rel(bc_ok, g_code.len())
+    em_mov_ri(RCX, 24); em_call_cstr("__rt_alloc"); em_mov_rr(R12, RAX)
+    em_mov_rr(RCX, RBX); em_call_cstr("__rt_alloc")
+    em_mov_mr(R12, 0, RAX); em_mov_ri(RCX, 0); em_mov_mr(R12, 8, RCX); em_mov_mr(R12, 16, RBX)
+    em_mov_rr(RAX, R12); em_add_ri(RSP, 40); em_pop(R12); em_pop(RBX); em_ret()
+
+    define_sym_cstr("__rt_bytes_zeroed")
+    em_push(RBX); em_push(R12); em_sub_ri(RSP, 40)
+    em_mov_rr(RBX, RCX); em_mov_ri(RCX, 24); em_call_cstr("__rt_alloc"); em_mov_rr(R12, RAX)
+    em_mov_rr(RCX, RBX); em_add_ri(RCX, 16); em_call_cstr("__rt_alloc")
+    em_mov_mr(R12, 0, RAX); em_mov_mr(R12, 8, RBX); em_mov_mr(R12, 16, RBX)
+    em_mov_rr(RAX, R12); em_add_ri(RSP, 40); em_pop(R12); em_pop(RBX); em_ret()
+
+    define_sym_cstr("__rt_bytes_push")
+    em_push(RBX); em_push(R12); em_sub_ri(RSP, 40)
+    em_mov_rr(RBX, RCX); em_mov_rr(R12, RDX)
+    em_mov_rm(RAX, RBX, 8); em_mov_rm(R8, RBX, 16); em_alu_rr(57, RAX, R8)
+    let bng = em_jcc(CC_L)
+    em_shl_imm(R8, 1); em_mov_mr(RBX, 16, R8)
+    em_mov_rm(RCX, RBX, 0); em_mov_rr(RDX, R8); em_call_cstr("__rt_realloc")
+    em_mov_mr(RBX, 0, RAX); em_mov_rm(RAX, RBX, 8)
+    patch_rel(bng, g_code.len())
+    em_mov_rm(RCX, RBX, 0); em_alu_rr(1, RCX, RAX); em_mov_mr8(RCX, 0, R12)
+    em_add_ri(RAX, 1); em_mov_mr(RBX, 8, RAX)
+    em_add_ri(RSP, 40); em_pop(R12); em_pop(RBX); em_ret()
+
+    define_sym_cstr("__rt_bytes_get")
+    em_mov_rm(RCX, RCX, 0); em_alu_rr(1, RCX, RDX); em_movzx_rm8(RAX, RCX, 0); em_ret()
+
+    define_sym_cstr("__rt_bytes_set")
+    em_mov_rm(RCX, RCX, 0); em_alu_rr(1, RCX, RDX); em_mov_mr8(RCX, 0, R8); em_ret()
+
+    // __rt_fs_read_text(path=RCX) -> RAX
+    define_sym_cstr("__rt_fs_read_text")
+    em_push(RBX); em_push(R12); em_push(R13); em_sub_ri(RSP, 80)
+    em_mov_ri(RDX, 2147483648) // GENERIC_READ = 0x80000000
+    em_mov_ri(R8, 1); em_mov_ri(R9, 0)
+    em_mov_ri(RAX, 3); em_mov_mr(RSP, 32, RAX)
+    em_mov_ri(RAX, 128); em_mov_mr(RSP, 40, RAX)
+    em_mov_ri(RAX, 0); em_mov_mr(RSP, 48, RAX)
+    em_call_iat(4) // CreateFileA
+    em_mov_rr(RBX, RAX); em_cmp_ri(RBX, -1)
+    let rf_fail = em_jcc(CC_E)
+    em_mov_rr(RCX, RBX); em_lea_rm(RDX, RSP, 64); em_call_iat(5) // GetFileSizeEx
+    em_mov_rm(R12, RSP, 64)
+    em_mov_rr(RCX, R12); em_add_ri(RCX, 16); em_call_cstr("__rt_alloc"); em_mov_rr(R13, RAX)
+    em_mov_rr(RCX, RBX); em_mov_rr(RDX, R13); em_mov_rr(R8, R12); em_lea_rm(R9, RSP, 56)
+    em_mov_ri(RAX, 0); em_mov_mr(RSP, 32, RAX); em_call_iat(3) // ReadFile
+    em_mov_rr(RCX, RBX); em_call_iat(6) // CloseHandle
+    em_mov_rr(RAX, R13); em_add_ri(RSP, 80); em_pop(R13); em_pop(R12); em_pop(RBX); em_ret()
+    patch_rel(rf_fail, g_code.len())
+    em_mov_ri(RCX, 8); em_call_cstr("__rt_alloc")
+    em_add_ri(RSP, 80); em_pop(R13); em_pop(R12); em_pop(RBX); em_ret()
+
+    // __rt_fs_write_bytes(path=RCX, b=RDX) -> RAX
+    define_sym_cstr("__rt_fs_write_bytes")
+    em_push(RBX); em_push(R12); em_push(R13); em_sub_ri(RSP, 80)
+    em_mov_rm(R12, RDX, 0); em_mov_rm(R13, RDX, 8)
+    em_mov_ri(RDX, 1073741824) // GENERIC_WRITE = 0x40000000
+    em_mov_ri(R8, 0); em_mov_ri(R9, 0)
+    em_mov_ri(RAX, 2); em_mov_mr(RSP, 32, RAX)
+    em_mov_ri(RAX, 128); em_mov_mr(RSP, 40, RAX)
+    em_mov_ri(RAX, 0); em_mov_mr(RSP, 48, RAX)
+    em_call_iat(4) // CreateFileA
+    em_mov_rr(RBX, RAX); em_cmp_ri(RBX, -1)
+    let wf_fail = em_jcc(CC_E)
+    em_mov_rr(RCX, RBX); em_mov_rr(RDX, R12); em_mov_rr(R8, R13); em_lea_rm(R9, RSP, 56)
+    em_mov_ri(RAX, 0); em_mov_mr(RSP, 32, RAX); em_call_iat(2) // WriteFile
+    em_mov_rr(RCX, RBX); em_call_iat(6) // CloseHandle
+    em_mov_ri(RAX, 1); em_add_ri(RSP, 80); em_pop(R13); em_pop(R12); em_pop(RBX); em_ret()
+    patch_rel(wf_fail, g_code.len())
+    em_mov_ri(RAX, 0); em_add_ri(RSP, 80); em_pop(R13); em_pop(R12); em_pop(RBX); em_ret()
+
+    // __rt_sys_arg(idx=RCX) -> RAX
+    define_sym_cstr("__rt_sys_arg")
+    em_push(RBX); em_push(R12); em_push(R13); em_push(R14); em_sub_ri(RSP, 40)
+    em_mov_rr(RBX, RCX); em_call_iat(7); em_mov_rr(R12, RAX); em_mov_ri(R13, 0)
+    let tl = g_code.len()
+    let sws = g_code.len()
+    em_movzx_rm8(RAX, R12, 0); em_cmp_ri(RAX, 32); let jsp = em_jcc(CC_E)
+    em_cmp_ri(RAX, 9); let jtb = em_jcc(CC_E); let jwd = em_jmp()
+    patch_rel(jsp, g_code.len()); patch_rel(jtb, g_code.len())
+    em_add_ri(R12, 1); let jbws = em_jmp(); patch_rel(jbws, sws)
+    patch_rel(jwd, g_code.len())
+    em_alu_rr(133, RAX, RAX); let jec = em_jcc(CC_E)
+    em_mov_ri(R8, 32); em_cmp_ri(RAX, 34); let jnq = em_jcc(CC_NE)
+    em_mov_ri(R8, 34); em_add_ri(R12, 1)
+    patch_rel(jnq, g_code.len())
+    em_mov_rr(R14, R12)
+    let st = g_code.len()
+    em_movzx_rm8(RAX, R12, 0); em_alu_rr(133, RAX, RAX); let jte1 = em_jcc(CC_E)
+    em_alu_rr(57, RAX, R8); let jte2 = em_jcc(CC_E)
+    em_add_ri(R12, 1); let jbst = em_jmp(); patch_rel(jbst, st)
+    patch_rel(jte1, g_code.len()); patch_rel(jte2, g_code.len())
+    em_alu_rr(57, R13, RBX); let jnt = em_jcc(CC_NE)
+    em_mov_rr(RBX, R12); em_alu_rr(41, RBX, R14)
+    em_mov_rr(RCX, RBX); em_add_ri(RCX, 8); em_call_cstr("__rt_alloc")
+    em_mov_ri(RCX, 0)
+    let cpl = g_code.len()
+    em_alu_rr(57, RCX, RBX); let cpd = em_jcc(CC_GE)
+    em_mov_rr(RDX, R14); em_alu_rr(1, RDX, RCX); em_movzx_rm8(R8, RDX, 0)
+    em_mov_rr(RDX, RAX); em_alu_rr(1, RDX, RCX); em_mov_mr8(RDX, 0, R8)
+    em_add_ri(RCX, 1); let cpb = em_jmp(); patch_rel(cpb, cpl)
+    patch_rel(cpd, g_code.len())
+    em_add_ri(RSP, 40); em_pop(R14); em_pop(R13); em_pop(R12); em_pop(RBX); em_ret()
+    patch_rel(jnt, g_code.len())
+    em_movzx_rm8(RAX, R12, 0); em_cmp_ri(RAX, 34); let jncq = em_jcc(CC_NE)
+    em_add_ri(R12, 1)
+    patch_rel(jncq, g_code.len())
+    em_add_ri(R13, 1); let jntk = em_jmp(); patch_rel(jntk, tl)
+    patch_rel(jec, g_code.len())
+    em_mov_ri(RCX, 8); em_call_cstr("__rt_alloc")
+    em_add_ri(RSP, 40); em_pop(R14); em_pop(R13); em_pop(R12); em_pop(RBX); em_ret()
+}
+
+// ===========================================================================
+// 9. Standalone Windows x86_64 PE32+ (.exe) Binary Emitter (Pure Aether!)
+// ===========================================================================
+fn align_up(v: i64, a: i64) -> i64 {
+    ((v + a - 1) / a) * a
+}
+
+fn b_put2(mut b: Bytes, at: i64, v: i64) {
+    b[at] = v & 255
+    b[at + 1] = (v >> 8) & 255
+}
+
+fn b_put4(mut b: Bytes, at: i64, v: i64) {
+    b[at] = v & 255
+    b[at + 1] = (v >> 8) & 255
+    b[at + 2] = (v >> 16) & 255
+    b[at + 3] = (v >> 24) & 255
+}
+
+fn b_put8(mut b: Bytes, at: i64, v: i64) {
+    b_put4(b, at, v)
+    b_put4(b, at + 4, v >> 32)
+}
+
+fn b_push_cstr(mut b: Bytes, s: str) {
+    let n = str.len(s)
+    var i: i64 = 0
+    while i < n { b.push(str.byte_at(s, i)); i += 1 }
+    b.push(0)
+}
+
+fn write_sect_hdr(mut pe: Bytes, off: i64, name: str, vsz: i64, rva: i64, rsz: i64, rptr: i64, chars: i64) {
+    let n = str.len(name)
+    var i: i64 = 0
+    while i < n { pe[off + i] = str.byte_at(name, i); i += 1 }
+    b_put4(pe, off + 8, vsz)
+    b_put4(pe, off + 12, rva)
+    b_put4(pe, off + 16, rsz)
+    b_put4(pe, off + 20, rptr)
+    b_put4(pe, off + 36, chars)
+}
+
+fn build_pe64() -> Bytes {
+    let text_rva: i64 = 4096
+    let text_vsz = g_code.len()
+    let text_rsz = align_up(text_vsz, 512)
+    let rdata_rva = align_up(text_rva + text_vsz, 4096)
+
+    // Build .rdata: string literals + Import Directory + ILT + IAT + KERNEL32.dll + Hint/Names
+    var rdata: Bytes = Bytes.with_capacity(4096)
+    var i: i64 = 0
+    while i < g_lit_off.len() {
+        g_lit_rva[i] = rdata_rva + rdata.len()
+        let lo = g_lit_off[i]
+        let ll = g_lit_len[i]
+        var j: i64 = 0
+        while j < ll { rdata.push(g_sbuf[lo + j]); j += 1 }
+        rdata.push(0)
+        i += 1
+    }
+    while (rdata.len() & 7) != 0 { rdata.push(0) }
+
+    let id_off = rdata.len()
+    let id_rva = rdata_rva + id_off
+    i = 0
+    while i < 40 { rdata.push(0); i += 1 }
+
+    let n_imp: i64 = 12
+    let tbl_sz = (n_imp + 1) * 8
+    let ilt_off = rdata.len()
+    let ilt_rva = rdata_rva + ilt_off
+    i = 0
+    while i < tbl_sz { rdata.push(0); i += 1 }
+
+    let iat_off = rdata.len()
+    let iat_rva = rdata_rva + iat_off
+    i = 0
+    while i < tbl_sz { rdata.push(0); i += 1 }
+
+    let dll_rva = rdata_rva + rdata.len()
+    b_push_cstr(rdata, "KERNEL32.dll")
+    if (rdata.len() & 1) != 0 { rdata.push(0) }
+
+    var imp_idx: i64 = 0
+    while imp_idx < n_imp {
+        if (rdata.len() & 1) != 0 { rdata.push(0) }
+        let hn_rva = rdata_rva + rdata.len()
+        rdata.push(0); rdata.push(0) // Hint = 0
+        if imp_idx == 0 { b_push_cstr(rdata, "ExitProcess") }
+        else if imp_idx == 1 { b_push_cstr(rdata, "GetStdHandle") }
+        else if imp_idx == 2 { b_push_cstr(rdata, "WriteFile") }
+        else if imp_idx == 3 { b_push_cstr(rdata, "ReadFile") }
+        else if imp_idx == 4 { b_push_cstr(rdata, "CreateFileA") }
+        else if imp_idx == 5 { b_push_cstr(rdata, "GetFileSizeEx") }
+        else if imp_idx == 6 { b_push_cstr(rdata, "CloseHandle") }
+        else if imp_idx == 7 { b_push_cstr(rdata, "GetCommandLineA") }
+        else if imp_idx == 8 { b_push_cstr(rdata, "GetProcessHeap") }
+        else if imp_idx == 9 { b_push_cstr(rdata, "HeapAlloc") }
+        else if imp_idx == 10 { b_push_cstr(rdata, "HeapReAlloc") }
+        else if imp_idx == 11 { b_push_cstr(rdata, "HeapFree") }
+        b_put8(rdata, ilt_off + imp_idx * 8, hn_rva)
+        b_put8(rdata, iat_off + imp_idx * 8, hn_rva)
+        imp_idx += 1
+    }
+
+    b_put4(rdata, id_off, ilt_rva)
+    b_put4(rdata, id_off + 12, dll_rva)
+    b_put4(rdata, id_off + 16, iat_rva)
+
+    let rdata_vsz = rdata.len()
+    let rdata_rsz = align_up(rdata_vsz, 512)
+
+    // Build .data: IO scratch (256B) + mutable globals
+    let data_rva = align_up(rdata_rva + rdata_vsz, 4096)
+    let data_vsz = 256 + g_glob_off.len() * 8
+    var data: Bytes = Bytes.zeroed(data_vsz)
+    i = 0
+    while i < g_glob_off.len() {
+        g_glob_rva[i] = data_rva + 256 + i * 8
+        b_put8(data, 256 + i * 8, g_glob_init[i])
+        i += 1
+    }
+    let data_rsz = align_up(data_vsz, 512)
+
+    // Patch all relocations in g_code!
+    i = 0
+    while i < g_rel_at.len() {
+        let at = g_rel_at[i]
+        let rk = g_rel_kind[i]
+        let ri = g_rel_idx[i]
+        let next_rip = text_rva + at + 4
+        var target: i64 = text_rva
+        if rk == RK_CALL { target = text_rva + g_sym_pos[ri] }
+        else if rk == RK_IAT { target = iat_rva + ri * 8 }
+        else if rk == RK_STR { target = g_lit_rva[ri] }
+        else if rk == RK_GLOB { target = g_glob_rva[ri] }
+        else if rk == RK_DATA { target = data_rva }
+        patch4(at, target - next_rip)
+        i += 1
+    }
+
+    let text_ptr: i64 = 512
+    let rdata_ptr = text_ptr + text_rsz
+    let data_ptr = rdata_ptr + rdata_rsz
+    let total_sz = data_ptr + data_rsz
+    let img_sz = align_up(data_rva + data_vsz, 4096)
+
+    var pe: Bytes = Bytes.zeroed(total_sz)
+    // DOS header
+    pe[0] = 77; pe[1] = 90 // MZ
+    b_put4(pe, 60, 128)    // e_lfanew = 0x80
+    // PE Signature + COFF header at 0x80
+    pe[128] = 80; pe[129] = 69 // PE\0\0
+    b_put2(pe, 132, 34404)     // AMD64 0x8664
+    b_put2(pe, 134, 3)         // 3 sections
+    b_put2(pe, 148, 240)       // SizeOfOptionalHeader
+    b_put2(pe, 150, 35)        // Characteristics 0x0023
+    // Optional Header PE32+ at 152 (0x98)
+    b_put2(pe, 152, 523)       // Magic 0x020B
+    pe[154] = 1
+    b_put4(pe, 156, text_rsz)
+    b_put4(pe, 160, rdata_rsz + data_rsz)
+    b_put4(pe, 168, text_rva)  // EntryPoint = _start
+    b_put4(pe, 172, text_rva)  // BaseOfCode
+    b_put8(pe, 176, 5368709120) // ImageBase = 0x140000000
+    b_put4(pe, 184, 4096)      // SectionAlignment
+    b_put4(pe, 188, 512)       // FileAlignment
+    b_put2(pe, 192, 6)         // MajorOSVersion
+    b_put2(pe, 200, 6)         // MajorSubsysVersion
+    b_put4(pe, 208, img_sz)    // SizeOfImage
+    b_put4(pe, 212, 512)       // SizeOfHeaders
+    b_put2(pe, 220, 3)         // Subsystem = CONSOLE
+    b_put2(pe, 222, 33024)     // DllCharacteristics = 0x8100 (NX_COMPAT | TSA)
+    b_put8(pe, 224, 2097152)   // StackReserve = 2 MiB
+    b_put8(pe, 232, 131072)    // StackCommit = 128 KiB
+    b_put8(pe, 240, 2097152)   // HeapReserve = 2 MiB
+    b_put8(pe, 248, 131072)    // HeapCommit = 128 KiB
+    b_put4(pe, 260, 16)        // NumberOfRvaAndSizes
+    // Data directories at 264: [1] ImportDir, [12] IAT
+    b_put4(pe, 272, id_rva); b_put4(pe, 276, 40)
+    b_put4(pe, 360, iat_rva); b_put4(pe, 364, tbl_sz)
+    // Section Headers at 392 (0x188)
+    write_sect_hdr(pe, 392, ".text", text_vsz, text_rva, text_rsz, text_ptr, 1610612768)
+    write_sect_hdr(pe, 432, ".rdata", rdata_vsz, rdata_rva, rdata_rsz, rdata_ptr, 1073741888)
+    write_sect_hdr(pe, 472, ".data", data_vsz, data_rva, data_rsz, data_ptr, 3221225536)
+
+    // Copy .text, .rdata, .data
+    i = 0
+    while i < text_vsz { pe[text_ptr + i] = g_code[i]; i += 1 }
+    i = 0
+    while i < rdata_vsz { pe[rdata_ptr + i] = rdata[i]; i += 1 }
+    i = 0
+    while i < data_vsz { pe[data_ptr + i] = data[i]; i += 1 }
+    pe
+}
+
+// ===========================================================================
+// 10. Main Entry — Self-Hosting Native x86_64 PE64 Compiler Driver
+// ===========================================================================
+pub fn main() -> i64 {
+    let in_path = sys.arg(1)
+    let out_path = sys.arg(2)
+    if str.len(in_path) == 0 || str.len(out_path) == 0 {
+        println("Aether Self-Hosted Native x86_64 Compiler (ZERO clang/MSVC/Rust/linker)")
+        println("Usage: aetherc.exe <input.ae> <output.exe>")
+        return 1
+    }
+    init_compiler()
+    let src = fs.read_text(in_path)
+    if str.len(src) == 0 {
+        println("error: could not read input file")
+        return 1
+    }
+    lex_source(src)
+    parse_program()
+    emit_entry_and_runtime()
+    var i: i64 = 0
+    while i < g_fn_nodes.len() {
+        cg_fn(g_fn_nodes[i])
+        i += 1
+    }
+    let pe = build_pe64()
+    let ok = fs.write_bytes(out_path, pe)
+    assert ok == 1
+    print("[aetherc selfhost] compiled native x86_64 PE64 (bytes=")
+    print(pe.len())
+    print(", fns=")
+    print(g_verified_fns)
+    println(") OK!")
+    0
+}

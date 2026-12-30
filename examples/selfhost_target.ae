@@ -1,0 +1,46 @@
+// examples/selfhost_target.ae — Compiled by pure-Aether `aetherc_stage3.exe` directly to native x86_64 PE64!
+
+fn collatz(n_in: i64) -> i64 {
+    var n = n_in
+    var steps: i64 = 0
+    while n > 1 {
+        if (n & 1) == 0 {
+            n = n >> 1
+        } else {
+            n = 3 * n + 1
+        }
+        steps += 1
+    }
+    steps
+}
+
+fn count_primes(limit: i64) -> i64 {
+    var flags: Bytes = Bytes.zeroed(limit + 1)
+    var count: i64 = 0
+    var i: i64 = 2
+    while i <= limit {
+        if flags[i] == 0 {
+            count += 1
+            var m = i * i
+            while m <= limit {
+                flags[m] = 1
+                m += i
+            }
+        }
+        i += 1
+    }
+    count
+}
+
+pub fn main() -> i64 {
+    let c = collatz(27)
+    let p = count_primes(10000)
+    assert c == 111
+    assert p == 1229
+    println("Compiled by pure-Aether Stage-3 self-hosted native x86_64 compiler!")
+    print("collatz(27)=")
+    println(c)
+    print("primes(<=10000)=")
+    println(p)
+    0
+}

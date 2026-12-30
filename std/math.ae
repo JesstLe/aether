@@ -1,0 +1,32 @@
+// std/math.ae — Pure-Aether mathematical helpers backed by hardware SSE2/f64 intrinsics
+
+pub const PI: f64  = 3.14159265358979323846
+pub const TAU: f64 = 6.28318530717958647692
+pub const E: f64   = 2.71828182845904523536
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+pub fn hypot(a: f64, b: f64) -> f64 {
+    math.sqrt(a * a + b * b)
+}
+
+pub fn gcd(a_in: i64, b_in: i64) -> i64 {
+    var a = if a_in < 0 { -a_in } else { a_in }
+    var b = if b_in < 0 { -b_in } else { b_in }
+    while b != 0 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    a
+}

@@ -1,0 +1,11 @@
+/target/
+/build/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.wasm
+!site/*.wasm
+/tmp/

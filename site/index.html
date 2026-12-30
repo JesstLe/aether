@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Aether 1.0 — Pure-Aether Wasm32 Declarative UI</title>
+</head>
+<body>
+<div id="app"></div>
+<script>
+// Minimal 45-line generic binary DOM/CSSOM/Canvas command bridge for std/ui.ae (zero innerHTML!)
+(async () => {
+  const resp = await fetch('./aether_site.wasm');
+  const bytes = await resp.arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes);
+  const ex = instance.exports;
+  const mem = ex.memory;
+  const dec = new TextDecoder();
+  const nodes = new Map([[0, document.getElementById('app')]]);
+  const styleEl = document.createElement('style');
+  document.head.appendChild(styleEl);
+  let canvasCtx = null, canvasW = 480, canvasH = 240;
+
+  function readCStr(ptr) {
+    const u8 = new Uint8Array(mem.buffer);
+    let end = ptr;
+    while (u8[end] !== 0) end++;
+    return dec.decode(u8.subarray(ptr, end));
+  }
+
+  function flushCmds() {
+    const base = Number(ex.ui_cmd_ptr());
+    const len = Number(ex.ui_cmd_bytes());
+    const dv = new DataView(mem.buffer, base, len);
+    let p = 0;
+    while (p < len) {
+      const op = dv.getInt32(p, true); p += 4;
+      if (op === 1) {
+        const id = dv.getInt32(p, true); const tag = readCStr(dv.getInt32(p + 4, true)); p += 8;
+        nodes.set(id, document.createElement(tag));
+      } else if (op === 2) {
+        const par = dv.getInt32(p, true); const ch = dv.getInt32(p + 4, true); p += 8;
+        nodes.get(par)?.appendChild(nodes.get(ch));
+      } else if (op === 3) {
+        const id = dv.getInt32(p, true); const txt = readCStr(dv.getInt32(p + 4, true)); p += 8;
+        const el = nodes.get(id); if (el) el.textContent = txt;
+      } else if (op === 4) {
+        const id = dv.getInt32(p, true); const k = readCStr(dv.getInt32(p + 4, true)); const v = readCStr(dv.getInt32(p + 8, true)); p += 12;
+        nodes.get(id)?.setAttribute(k, v);
+      } else if (op === 6) {
+        const rule = readCStr(dv.getInt32(p, true)); p += 4;
+        styleEl.sheet.insertRule(rule, styleEl.sheet.cssRules.length);
+      } else if (op === 7) {
+        const id = dv.getInt32(p, true); const act = dv.getInt32(p + 4, true); p += 8;
+        nodes.get(id)?.addEventListener('click', () => { ex.wasm_verify_demo(BigInt(act)); flushCmds(); blit(); });
+      } else if (op === 8) {
+        const id = dv.getInt32(p, true); const par = dv.getInt32(p + 4, true); canvasW = dv.getInt32(p + 8, true); canvasH = dv.getInt32(p + 12, true); p += 16;
+        const cv = document.createElement('canvas'); cv.width = canvasW; cv.height = canvasH;
+        nodes.set(id, cv); nodes.get(par)?.appendChild(cv); canvasCtx = cv.getContext('2d');
+      } else if (op === 9) {
+        const id = dv.getInt32(p, true); const cls = readCStr(dv.getInt32(p + 4, true)); p += 8;
+        const el = nodes.get(id); if (el) el.className = cls;
+      } else break;
+    }
+  }
+
+  function blit() {
+    if (!canvasCtx) return;
+    const fbPtr = Number(ex.ui_fb_ptr());
+    const img = new ImageData(new Uint8ClampedArray(mem.buffer, fbPtr, canvasW * canvasH * 4), canvasW, canvasH);
+    canvasCtx.putImageData(img, 0, 0);
+  }
+
+  ex.mount_app();
+  flushCmds();
+  let tick = 0n;
+  function loop() {
+    ex.render_frame(tick++);
+    blit();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

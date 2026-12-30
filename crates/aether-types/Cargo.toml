@@ -1,0 +1,8 @@
+[package]
+name = "aether-types"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aether-diag = { path = "../aether-diag" }
+aether-syntax = { path = "../aether-syntax" }

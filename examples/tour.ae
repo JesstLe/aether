@@ -1,0 +1,173 @@
+// examples/tour.ae — Complete Aether 1.0 Language Showcase
+// Demonstrates:
+//   1. TRUE Executable Algebraic Effects (`State`, `Yield`, abortive `Fail` with RAII cleanup)
+//   2. Reduced-Product Octagon × Congruence Static Verification + Refinement Types
+//   3. Traits + Impl + Unboxed Stack Structs, Enums, Tuples & Fixed Arrays (ZERO malloc!)
+//   4. Deep Exhaustive Pattern Matching (ranges, guards, or-patterns, nested destructuring)
+//   5. Capturing Closures, Pipe Operator `|>`, Guaranteed Tail Calls (`become`), Zero-Leak RAII
+
+const PI: f64 = 3.141592653589793
+
+type Positive = { x: i64 | x > 0 }
+
+effect State {
+    fn get() -> i64
+    fn put(v: i64)
+}
+
+effect Fail {
+    fn fail(code: i64) -> i64
+}
+
+trait Area {
+    fn area(&self) -> f64
+}
+
+enum Shape {
+    Point,
+    Circle(f64),
+    Rect { w: f64, h: f64 },
+}
+
+impl Area for Shape {
+    pub fn area(&self) -> f64 {
+        match self {
+            Shape::Point => 0.0,
+            Shape::Circle(r) => PI * r * r,
+            Shape::Rect { w, h } => w * h,
+        }
+    }
+}
+
+struct Vec2 {
+    x: i64,
+    y: i64,
+}
+
+impl Vec2 {
+    pub fn dot(&self, other: &Vec2) -> i64 {
+        self.x * other.x + self.y * other.y
+    }
+}
+
+// Refinement type + Octagon contract: divisor statically proven non-zero (div0_elided!)
+fn safe_div(a: i64, b: Positive) -> i64 {
+    a / b
+}
+
+// Congruence domain proves `2 * k + 1` is ALWAYS odd -> ALWAYS non-zero, even if sign of `k` is unknown!
+fn divide_by_odd(a: i64, k: i64) -> i64 {
+    let denom = 2 * k + 1
+    a / denom
+}
+
+// Executable Algebraic Effects: cross-function State[i64]
+fn accumulate_state(n: i64) -> i64 with State {
+    var i: i64 = 1
+    while i <= n {
+        let cur = perform State.get()
+        perform State.put(cur + i)
+        i += 1
+    }
+    perform State.get()
+}
+
+// Abortive Algebraic Effect with local owned Vec (RAII drops cleanly even on abort = 0 leaks!)
+fn risky_compute(x: i64) -> i64 with Fail {
+    var scratch: Vec[i64] = Vec.with_capacity(8)
+    scratch.push(x)
+    scratch.push(x * 2)
+    if x < 0 {
+        perform Fail.fail(-999)
+    }
+    scratch[0] + scratch[1]
+}
+
+// Guaranteed O(1)-stack tail recursion (`become`)
+fn tail_sum(n: i64, acc: i64) -> i64 {
+    if n <= 0 {
+        return acc
+    }
+    become tail_sum(n - 1, acc + n)
+}
+
+// Deep pattern matching: ranges, guards, or-patterns
+fn classify(n: i64) -> i64 {
+    match n {
+        0 => 100,
+        1..=9 if n % 2 == 0 => 200,
+        1..=9 => 300,
+        10 | 20 | 30 => 400,
+        _ => 500,
+    }
+}
+
+fn double(x: i64) -> i64 { x * 2 }
+fn add_ten(x: i64) -> i64 { x + 10 }
+
+pub fn main() -> i64 {
+    // 1. Octagon × Congruence verified calls + bounds-elided loop
+    let q1 = safe_div(84, 2)
+    assert q1 == 42
+    let q2 = divide_by_odd(99, 4)
+    assert q2 == 11
+
+    var xs: Vec[i64] = Vec.with_capacity(10)
+    for i in 0..10 {
+        xs.push(i * 3)
+    }
+    var sum_xs: i64 = 0
+    for i in 0..xs.len() {
+        sum_xs += xs[i]
+    }
+    assert sum_xs == 135
+
+    // 2. Executable Algebraic Effects: stateful handler & abortive handler
+    var s: i64 = 0
+    let state_total = handle {
+        accumulate_state(100)
+    } with {
+        State.get() => resume(s),
+        State.put(v) => { s = v; resume(()) },
+    }
+    assert state_total == 5050
+
+    let ok_v = handle { risky_compute(14) } with { Fail.fail(c) => c }
+    let ab_v = handle { risky_compute(-5) } with { Fail.fail(c) => c }
+    assert ok_v == 42
+    assert ab_v == -999
+
+    // 3. Unboxed Stack Structs, Enums, Traits & Tuples
+    let a = Vec2 { x: 3, y: 4 }
+    let b = Vec2 { x: 5, y: 6 }
+    assert a.dot(&b) == 39
+
+    let c = Shape::Circle(2.0)
+    let r = Shape::Rect { w: 3.5, h: 4.0 }
+    assert (c.area() as i64) == 12
+    assert (r.area() as i64) == 14
+
+    let pair = (17, 25)
+    assert pair.0 + pair.1 == 42
+
+    // 4. Deep pattern matching + Pipe operator `|>` + Capturing closure + `become`
+    assert classify(0) == 100
+    assert classify(4) == 200
+    assert classify(7) == 300
+    assert classify(20) == 400
+    assert classify(99) == 500
+
+    let piped = 16 |> double |> add_ten
+    assert piped == 42
+
+    let bias: i64 = 7
+    let adder = |x: i64| -> i64 { x + bias }
+    assert adder(35) == 42
+
+    let ts = tail_sum(100000, 0)
+    assert ts == 5000050000
+
+    println("Aether 1.0 Tour: ALL ASSERTIONS PASSED!")
+    println(state_total)
+    0
+}

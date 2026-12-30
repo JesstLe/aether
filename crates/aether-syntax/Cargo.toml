@@ -1,0 +1,7 @@
+[package]
+name = "aether-syntax"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aether-diag = { path = "../aether-diag" }

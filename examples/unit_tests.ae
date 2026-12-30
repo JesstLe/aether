@@ -1,0 +1,51 @@
+// examples/unit_tests.ae — Built-in `aether test` Suite
+
+effect Counter {
+    fn inc(by: i64) -> i64
+}
+
+fn bump_three() -> i64 with Counter {
+    let a = perform Counter.inc(10)
+    let b = perform Counter.inc(20)
+    let c = perform Counter.inc(12)
+    c
+}
+
+test "algebraic effect counter" {
+    var count: i64 = 0
+    let fin = handle {
+        bump_three()
+    } with {
+        Counter.inc(by) => { count += by; resume(count) },
+    }
+    assert fin == 42
+    assert count == 42
+}
+
+test "raii vec deterministic zero leak" {
+    var v: Vec[i64] = Vec.with_capacity(32)
+    for i in 0..32 {
+        v.push(i * i)
+    }
+    var total: i64 = 0
+    for i in 0..v.len() {
+        total += v[i]
+    }
+    assert total == 10416
+}
+
+test "deep pattern matching ranges and or" {
+    var score: i64 = 0
+    for x in 0..12 {
+        let pts = match x {
+            0 => 1,
+            1..=4 if (x & 1) == 0 => 10,
+            1..=4 => 5,
+            5 | 10 => 100,
+            _ => 2,
+        }
+        score += pts
+    }
+    // 0->1, 1->5, 2->10, 3->5, 4->10, 5->100, 6->2, 7->2, 8->2, 9->2, 10->100, 11->2 => 241
+    assert score == 241
+}

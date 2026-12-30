@@ -1,0 +1,80 @@
+// tests/stdlib_diff.ae — Strict RFC 8259 JSON, SHA-256, Base64, CRC-32C, SwissTable, 8-ary Heap & Radix Sort Audit
+
+pub fn main() -> i64 {
+    // 1. Strict RFC 8259 JSON: reject ALL 9 invalid inputs!
+    let bad1 = json.parse("01")
+    let bad2 = json.parse("-01")
+    let bad3 = json.parse("1.")
+    let bad4 = json.parse("1e+")
+    let bad5 = json.parse("\"\\q\"")
+    let bad6 = json.parse("\"\\u123\"")
+    let bad7 = json.parse("")
+    let bad8 = json.parse("1 2")
+    let bad9 = json.parse("[1,]")
+    assert !bad1.is_valid()
+    assert !bad2.is_valid()
+    assert !bad3.is_valid()
+    assert !bad4.is_valid()
+    assert !bad5.is_valid()
+    assert !bad6.is_valid()
+    assert !bad7.is_valid()
+    assert !bad8.is_valid()
+    assert !bad9.is_valid()
+
+    // Valid JSON + field queries
+    let good = json.parse("{\"id\": 7, \"score\": 42, \"ok\": true}")
+    assert good.is_valid()
+    assert good.len() == 3
+    assert good.get_i64("score", 0) == 42
+    assert good.get_i64("id", 0) == 7
+
+    // 2. NIST FIPS 180-4 SHA-256 exact vector: sha256("abc")
+    let digest = crypto.sha256("abc")
+    assert str.eq(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+    // 3. RFC 4648 Base64 exact vector: base64("Aether1.0")
+    let b64 = enc.base64_encode("Aether1.0")
+    assert str.eq(b64, "QWV0aGVyMS4w")
+
+    // 4. Castagnoli CRC-32C exact iSCSI check vector: crc32c("123456789") == 0xE3069283 (3808858755)
+    let cb = Bytes.from_str("123456789")
+    let crc = hash.crc32c_bytes(cb)
+    assert crc == 3808858755
+
+    // 5. SwissTable HashMap (10,000 inserts + lookups)
+    var m: Map[i64, i64] = Map.with_capacity(1024)
+    for i in 0..10000 {
+        m.insert(i * 17, i * 3 + 1)
+    }
+    assert m.len() == 10000
+    assert m.contains(1700)
+    assert m.get(1700) == 301
+
+    // 6. 8-ary BinaryHeap (max-heap exact descending extraction)
+    var h: BinaryHeap[i64] = BinaryHeap.with_capacity(128)
+    for i in 0..500 {
+        h.push((i * 73) % 500)
+    }
+    var prev: i64 = 1000000
+    var popped: i64 = 0
+    while h.len() > 0 {
+        let top = h.pop()
+        assert top <= prev
+        prev = top
+        popped += 1
+    }
+    assert popped == 500
+
+    // 7. 11-bit LSD Radix Sort on signed negative & positive integers
+    var v: Vec[i64] = Vec.with_capacity(2000)
+    var seed: i64 = 987654321
+    for _ in 0..2000 {
+        seed = (seed * 6364136223846793005 + 1442695040888963407) & 2147483647
+        v.push(seed - 1073741824)
+    }
+    sort.asc(v)
+    assert sort.is_sorted(v)
+
+    println("stdlib_diff: ALL 7 STDLIB & CRYPTO VECTORS PASS!")
+    0
+}

@@ -1,0 +1,70 @@
+// bench/bench_parallel.ae — Multi-Core `parallel_for` vs Single-Core Mandelbrot 2000x2000 (200 iter)
+// Proves real data-race-free multi-core scaling on Intel Core i5-14600K (14C/20T)!
+
+pub fn main() -> i64 {
+    let size: i64 = 2000
+    let max_iter: i64 = 200
+    let inv: f64 = 1.0 / (size as f64)
+
+    // 1. Single-core baseline
+    let t0 = time.now_ns()
+    var seq_total: i64 = 0
+    for py in 0..size {
+        let cy = (py as f64) * inv * 2.4 - 1.2
+        for px in 0..size {
+            let cx = (px as f64) * inv * 3.0 - 2.0
+            var zx: f64 = 0.0
+            var zy: f64 = 0.0
+            var it: i64 = 0
+            while it < max_iter {
+                let zx2 = zx * zx
+                let zy2 = zy * zy
+                if zx2 + zy2 > 4.0 { break }
+                zy = 2.0 * zx * zy + cy
+                zx = zx2 - zy2 + cx
+                it += 1
+            }
+            seq_total += it
+        }
+    }
+    let seq_us = (time.now_ns() - t0) / 1000
+
+    // 2. Multi-core `parallel_for` (exact same computation, disjoint per-row slots!)
+    var rows: Vec[i64] = Vec.with_capacity(size)
+    for _ in 0..size { rows.push(0) }
+    let t1 = time.now_ns()
+    parallel_for py in 0..size {
+        let cy = (py as f64) * inv * 2.4 - 1.2
+        var row_sum: i64 = 0
+        for px in 0..size {
+            let cx = (px as f64) * inv * 3.0 - 2.0
+            var zx: f64 = 0.0
+            var zy: f64 = 0.0
+            var it: i64 = 0
+            while it < max_iter {
+                let zx2 = zx * zx
+                let zy2 = zy * zy
+                if zx2 + zy2 > 4.0 { break }
+                zy = 2.0 * zx * zy + cy
+                zx = zx2 - zy2 + cx
+                it += 1
+            }
+            row_sum += it
+        }
+        rows[py] = row_sum
+    }
+    var par_total: i64 = 0
+    for py in 0..size { par_total += rows[py] }
+    let par_us = (time.now_ns() - t1) / 1000
+
+    assert seq_total == par_total
+    print("checksum=")
+    print(par_total)
+    print(" seq_us=")
+    print(seq_us)
+    print(" par_us=")
+    print(par_us)
+    print(" cpus=")
+    println(sys.cpu_count())
+    0
+}

@@ -1,0 +1,54 @@
+// examples/verify_showcase.ae — Reduced-Product Octagon × Congruence Formal Verification Showcase
+// Demonstrates capabilities IMPOSSIBLE in Ichor's 24-var Octagon-only checker:
+//   1. First-class Refinement Types (`type Positive`, `type Percent`)
+//   2. Congruence domain proving `2*k + 1 != 0` even when sign of `k` is unknown!
+//   3. Congruence-proved exact division (`if (x & 1) == 0 { x / 2 }`)
+//   4. Kleene Widening/Narrowing fixpoint loop bounds proof
+//   5. Integer overflow-free arithmetic proof on bounded ranges
+
+type Positive = { x: i64 | x > 0 }
+type Percent  = { p: i64 | 0 <= p && p <= 100 }
+
+fn scale_percent(val: i64, p: Percent) -> i64 requires val >= 0, val <= 1000000 {
+    // Overflow statically eliminated (1000000 * 100 <= i64::MAX) AND div0 eliminated (100 != 0)!
+    (val * p) / 100
+}
+
+fn exact_half(x: i64) -> i64 {
+    if (x & 1) == 0 {
+        // Congruence domain proves x ∈ 2Z -> exact division by 2!
+        return x / 2
+    }
+    (x - 1) / 2
+}
+
+fn div_odd(num: i64, k: i64) -> i64 {
+    // Sign of `k` is unknown, yet Congruence proves `2*k + 1 ∈ 2Z+1` -> NEVER zero!
+    let d = 2 * k + 1
+    num / d
+}
+
+fn sum_bounded(n: Positive) -> i64 requires n <= 10000 {
+    var v: Vec[i64] = Vec.with_capacity(n)
+    var i: i64 = 0
+    while i < n {
+        v.push(i + 1)
+        i += 1
+    }
+    var acc: i64 = 0
+    for j in 0..v.len() {
+        acc += v[j]
+    }
+    acc
+}
+
+pub fn main() -> i64 {
+    assert scale_percent(500, 25) == 125
+    assert exact_half(42) == 21
+    assert exact_half(43) == 21
+    assert div_odd(105, 7) == 7
+    assert div_odd(-105, -8) == 7
+    assert sum_bounded(100) == 5050
+    println("verify_showcase: ALL PROOFS & ASSERTIONS PASSED!")
+    0
+}

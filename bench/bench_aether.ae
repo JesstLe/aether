@@ -1,0 +1,163 @@
+// bench/bench_aether.ae — Zero-Cheat Pure Scalar Benchmark Suite (Identical Algorithms vs C, Rust, Go)
+// Kernels: mandelbrot (2000x2000 f64), collatz (1..2M), sieve (50M Bytes),
+//          quicksort (2M i64), tail_lcg (50M become), nbody (5M f64 orbital steps)
+
+fn bench_mandelbrot() -> i64 {
+    let size: i64 = 2000
+    let max_iter: i64 = 200
+    let inv: f64 = 1.0 / (size as f64)
+    var total: i64 = 0
+    for py in 0..size {
+        let cy = (py as f64) * inv * 2.4 - 1.2
+        for px in 0..size {
+            let cx = (px as f64) * inv * 3.0 - 2.0
+            var zx: f64 = 0.0
+            var zy: f64 = 0.0
+            var it: i64 = 0
+            while it < max_iter {
+                let zx2 = zx * zx
+                let zy2 = zy * zy
+                if zx2 + zy2 > 4.0 { break }
+                zy = 2.0 * zx * zy + cy
+                zx = zx2 - zy2 + cx
+                it += 1
+            }
+            total += it
+        }
+    }
+    total
+}
+
+fn bench_collatz() -> i64 {
+    var total: i64 = 0
+    for start in 1..=2000000 {
+        var n = start
+        var steps: i64 = 0
+        while n > 1 {
+            if (n & 1) == 0 {
+                n = n >> 1
+            } else {
+                n = 3 * n + 1
+            }
+            steps += 1
+        }
+        total += steps
+    }
+    total
+}
+
+fn bench_sieve() -> i64 {
+    let limit: i64 = 50000000
+    var flags: Bytes = Bytes.zeroed(limit + 1)
+    var i: i64 = 2
+    while i * i <= limit {
+        if flags[i] == 0 {
+            var m = i * i
+            while m <= limit {
+                flags[m] = 1
+                m += i
+            }
+        }
+        i += 1
+    }
+    var count: i64 = 0
+    for k in 2..=limit {
+        if flags[k] == 0 {
+            count += 1
+        }
+    }
+    count
+}
+
+fn qsort_rec(mut a: Vec[i64], lo: i64, hi: i64) {
+    if lo >= hi { return }
+    let pivot = a[(lo + hi) >> 1]
+    var i = lo
+    var j = hi
+    while i <= j {
+        while a[i] < pivot { i += 1 }
+        while a[j] > pivot { j -= 1 }
+        if i <= j {
+            let t = a[i]
+            a[i] = a[j]
+            a[j] = t
+            i += 1
+            j -= 1
+        }
+    }
+    if lo < j { qsort_rec(a, lo, j) }
+    if i < hi { qsort_rec(a, i, hi) }
+}
+
+fn bench_quicksort() -> i64 {
+    let n: i64 = 2000000
+    var a: Vec[i64] = Vec.with_capacity(n)
+    var s: i64 = 123456789
+    for _ in 0..n {
+        s = (s * 1664525 + 1013904223) & 2147483647
+        a.push(s)
+    }
+    qsort_rec(a, 0, n - 1)
+    var chk: i64 = 0
+    for i in 0..1000 {
+        chk = (chk + a[i * 1999]) & 2147483647
+    }
+    chk
+}
+
+fn tail_lcg_step(s: i64, n: i64) -> i64 {
+    if n <= 0 { return s }
+    become tail_lcg_step((s * 1664525 + 1013904223) & 2147483647, n - 1)
+}
+
+fn bench_tail_lcg() -> i64 {
+    tail_lcg_step(12345, 50000000)
+}
+
+fn bench_nbody() -> i64 {
+    var x0: f64 = 0.0; var y0: f64 = 0.0; var vx0: f64 = 0.0; var vy0: f64 = 0.0; let m0: f64 = 39.47841760435743
+    var x1: f64 = 4.8414314424647209; var y1: f64 = -1.1603200440274284; var vx1: f64 = 0.606326392995832; var vy1: f64 = 2.81198684491626; let m1: f64 = 0.03769367487038949
+    var x2: f64 = 8.3433667182445799; var y2: f64 = 4.1247985641243048; var vx2: f64 = -1.010530334365222; var vy2: f64 = 1.825662371230412; let m2: f64 = 0.011286326131968767
+    let dt: f64 = 0.01
+    for _ in 0..5000000 {
+        let dx01 = x0 - x1; let dy01 = y0 - y1
+        let d2_01 = dx01 * dx01 + dy01 * dy01
+        let mag01 = dt / (d2_01 * math.sqrt(d2_01))
+        vx0 -= dx01 * m1 * mag01; vy0 -= dy01 * m1 * mag01
+        vx1 += dx01 * m0 * mag01; vy1 += dy01 * m0 * mag01
+
+        let dx02 = x0 - x2; let dy02 = y0 - y2
+        let d2_02 = dx02 * dx02 + dy02 * dy02
+        let mag02 = dt / (d2_02 * math.sqrt(d2_02))
+        vx0 -= dx02 * m2 * mag02; vy0 -= dy02 * m2 * mag02
+        vx2 += dx02 * m0 * mag02; vy2 += dy02 * m0 * mag02
+
+        let dx12 = x1 - x2; let dy12 = y1 - y2
+        let d2_12 = dx12 * dx12 + dy12 * dy12
+        let mag12 = dt / (d2_12 * math.sqrt(d2_12))
+        vx1 -= dx12 * m2 * mag12; vy1 -= dy12 * m2 * mag12
+        vx2 += dx12 * m1 * mag12; vy2 += dy12 * m1 * mag12
+
+        x0 += dt * vx0; y0 += dt * vy0
+        x1 += dt * vx1; y1 += dt * vy1
+        x2 += dt * vx2; y2 += dt * vy2
+    }
+    ((x0 + y0 + x1 + y1 + x2 + y2) * 1000000.0) as i64
+}
+
+pub fn main() -> i64 {
+    let which = sys.arg(1)
+    let t0 = time.now_ns()
+    var res: i64 = 0
+    if str.eq(which, "mandelbrot") { res = bench_mandelbrot() }
+    else if str.eq(which, "collatz") { res = bench_collatz() }
+    else if str.eq(which, "sieve") { res = bench_sieve() }
+    else if str.eq(which, "quicksort") { res = bench_quicksort() }
+    else if str.eq(which, "tail_lcg") { res = bench_tail_lcg() }
+    else if str.eq(which, "nbody") { res = bench_nbody() }
+    let elapsed_us = (time.now_ns() - t0) / 1000
+    print(res)
+    print(" ")
+    println(elapsed_us)
+    0
+}

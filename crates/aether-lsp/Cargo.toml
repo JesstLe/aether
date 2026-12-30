@@ -1,0 +1,10 @@
+[package]
+name = "aether-lsp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aether-diag = { path = "../aether-diag" }
+aether-syntax = { path = "../aether-syntax" }
+aether-types = { path = "../aether-types" }
+aether-verify = { path = "../aether-verify" }

@@ -1,0 +1,64 @@
+// examples/wasm_compute.ae — Direct Zero-Dep Wasm32 Island (Structs, Loops, f64, Linear Memory)
+// Compiles directly to standalone `.wasm` via `aether build --backend=wasm32` (ZERO clang, ZERO wasm-ld!)
+
+pub struct Vec2 {
+    x: i64,
+    y: i64,
+}
+
+pub fn dot_product(ax: i64, ay: i64, bx: i64, by: i64) -> i64 {
+    let a = Vec2 { x: ax, y: ay }
+    let b = Vec2 { x: bx, y: by }
+    a.x * b.x + a.y * b.y
+}
+
+pub fn collatz_steps(n_in: i64) -> i64 {
+    var n = n_in
+    var steps: i64 = 0
+    while n > 1 {
+        if (n & 1) == 0 {
+            n = n / 2
+        } else {
+            n = 3 * n + 1
+        }
+        steps += 1
+    }
+    steps
+}
+
+pub fn fib_iter(n: i64) -> i64 {
+    var a: i64 = 0
+    var b: i64 = 1
+    for _ in 0..n {
+        let t = a + b
+        a = b
+        b = t
+    }
+    a
+}
+
+pub fn mandelbrot_checksum(size: i64, max_iter: i64) -> i64 {
+    var total: i64 = 0
+    let inv = 1.0 / (size as f64)
+    for py in 0..size {
+        let cy = (py as f64) * inv * 2.4 - 1.2
+        for px in 0..size {
+            let cx = (px as f64) * inv * 3.0 - 2.0
+            var zx: f64 = 0.0
+            var zy: f64 = 0.0
+            var it: i64 = 0
+            while it < max_iter {
+                let zx2 = zx * zx
+                let zy2 = zy * zy
+                if zx2 + zy2 > 4.0 {
+                    break
+                }
+                zy = 2.0 * zx * zy + cy
+                zx = zx2 - zy2 + cx
+                it += 1
+            }
+            total += it
+        }
+    }
+    total
+}

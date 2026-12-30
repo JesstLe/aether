@@ -47,7 +47,10 @@ pub fn imp_name(idx: i64) -> str {
     if idx == 26 { return "InitializeConditionVariable" }
     if idx == 27 { return "SleepConditionVariableCS" }
     if idx == 28 { return "WakeConditionVariable" }
-    "WakeAllConditionVariable"
+    if idx == 29 { return "WakeAllConditionVariable" }
+    if idx == 30 { return "Sleep" }
+    if idx == 31 { return "LoadLibraryA" }
+    "GetProcAddress"
 }
 
 pub fn pe_write_shdr(mut out: Bytes, at: i64, name: str, vsize: i64, rva: i64, rsize: i64, rptr: i64, chars: i64) {
@@ -88,10 +91,15 @@ pub fn emit_pe64_bytes() -> Bytes {
         fi += 1
     }
 
+    // Multi-DLL Import Directory: Descriptor 0 = KERNEL32.dll, Descriptors 1..N = user `extern "dll"`!
+    let extra_dlls = g_ext_dll_off.len()
+    let total_dlls = 1 + extra_dlls
+    let id_size = (total_dlls + 1) * 20
     let id_off = rdata.len()
     let id_rva = rdata_rva + id_off
     var z: i64 = 0
-    while z < 40 { rdata.push(0); z += 1 }
+    while z < id_size { rdata.push(0); z += 1 }
+    while (rdata.len() & 7) != 0 { rdata.push(0) }
 
     let tbl_bytes = (IMP_COUNT + 1) * 8
     let ilt_off = rdata.len()
@@ -126,6 +134,54 @@ pub fn emit_pe64_bytes() -> Bytes {
     bytes_patch_u32(rdata, id_off, ilt_rva)
     bytes_patch_u32(rdata, id_off + 12, dll_rva)
     bytes_patch_u32(rdata, id_off + 16, iat_rva)
+
+    // Emit Import Directory, ILT, IAT & Hint/Names for each user `extern "<dll>"`!
+    var ext_iat_rvas: Vec[i64] = Vec.new()
+    var exi: i64 = 0
+    while exi < g_ext_fn_off.len() { ext_iat_rvas.push(0); exi += 1 }
+    var d: i64 = 0
+    while d < extra_dlls {
+        var fns: Vec[i64] = Vec.new()
+        var ei: i64 = 0
+        while ei < g_ext_fn_off.len() {
+            if g_ext_dll_idx[ei] == d { fns.push(ei) }
+            ei += 1
+        }
+        if fns.len() > 0 {
+            while (rdata.len() & 7) != 0 { rdata.push(0) }
+            let dtbl = (fns.len() + 1) * 8
+            let d_ilt_off = rdata.len()
+            let d_ilt_rva = rdata_rva + d_ilt_off
+            z = 0
+            while z < dtbl { rdata.push(0); z += 1 }
+            let d_iat_off = rdata.len()
+            let d_iat_rva = rdata_rva + d_iat_off
+            z = 0
+            while z < dtbl { rdata.push(0); z += 1 }
+            let d_name_rva = rdata_rva + rdata.len()
+            bytes_push_slice(rdata, g_ext_dll_off[d], g_ext_dll_len[d])
+            rdata.push(0)
+            if (rdata.len() & 1) != 0 { rdata.push(0) }
+            var fk: i64 = 0
+            while fk < fns.len() {
+                let fid = fns[fk]
+                if (rdata.len() & 1) != 0 { rdata.push(0) }
+                let hn = rdata_rva + rdata.len()
+                bytes_push_u16(rdata, 0)
+                bytes_push_slice(rdata, g_ext_sym_off[fid], g_ext_sym_len[fid])
+                rdata.push(0)
+                bytes_patch_u64(rdata, d_ilt_off + fk * 8, hn)
+                bytes_patch_u64(rdata, d_iat_off + fk * 8, hn)
+                ext_iat_rvas[fid] = d_iat_rva + fk * 8
+                fk += 1
+            }
+            let desc_at = id_off + (d + 1) * 20
+            bytes_patch_u32(rdata, desc_at, d_ilt_rva)
+            bytes_patch_u32(rdata, desc_at + 12, d_name_rva)
+            bytes_patch_u32(rdata, desc_at + 16, d_iat_rva)
+        }
+        d += 1
+    }
 
     let rdata_vsize = rdata.len()
     let rdata_rsize = align_up(rdata_vsize, 512)
@@ -172,6 +228,8 @@ pub fn emit_pe64_bytes() -> Bytes {
             target_rva = text_rva + sp
         } else if rk == RK_IAT {
             target_rva = iat_rvas[idx]
+        } else if rk == RK_EXT_IAT {
+            target_rva = ext_iat_rvas[idx]
         } else if rk == RK_STR {
             target_rva = g_lit_rva[idx]
         } else if rk == RK_GLOB {
@@ -231,7 +289,7 @@ pub fn emit_pe64_bytes() -> Bytes {
     // Data Directories at opt + 112
     let dd = opt + 112
     bytes_patch_u32(out, dd + 8, id_rva)
-    bytes_patch_u32(out, dd + 12, 40)
+    bytes_patch_u32(out, dd + 12, id_size)
     bytes_patch_u32(out, dd + 96, iat_rva)
     bytes_patch_u32(out, dd + 100, tbl_bytes)
 

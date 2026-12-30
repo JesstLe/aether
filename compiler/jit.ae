@@ -6,13 +6,26 @@ pub fn run_native_jit(entry_sym_name: str) -> i64 {
     let text_len = g_code.len()
     let rdata_off = align_up(text_len + 16, 16)
 
-    // 1. Build live IAT table (30 * 8 bytes) + string literals inside JIT image
+    // 1. Build live IAT table (kernel32 + user extern DLLs!) + string literals inside JIT image
     var rdata = Bytes.with_capacity(2048)
     let iat_rel = 0
     var ii: i64 = 0
     while ii < IMP_COUNT {
         bytes_push_u64(rdata, sys.get_iat(ii))
         ii += 1
+    }
+    let ext_iat_rel = rdata.len()
+    var ei: i64 = 0
+    while ei < g_ext_fn_off.len() {
+        let di = g_ext_dll_idx[ei]
+        let dcopy = sbuf_push_slice(g_ext_dll_off[di], g_ext_dll_len[di])
+        g_sbuf.push(0)
+        let scopy = sbuf_push_slice(g_ext_sym_off[ei], g_ext_sym_len[ei])
+        g_sbuf.push(0)
+        let hmod = sys.load_dll(g_sbuf.data() + dcopy)
+        let fptr = if hmod != 0 { sys.get_proc(hmod, g_sbuf.data() + scopy) } else { 0 }
+        bytes_push_u64(rdata, fptr)
+        ei += 1
     }
     var li: i64 = 0
     while li < g_lit_off.len() {
@@ -61,6 +74,8 @@ pub fn run_native_jit(entry_sym_name: str) -> i64 {
             tgt = g_sym_pos[idx]
         } else if rk == RK_IAT {
             tgt = rdata_off + iat_rel + idx * 8
+        } else if rk == RK_EXT_IAT {
+            tgt = rdata_off + ext_iat_rel + idx * 8
         } else if rk == RK_STR {
             tgt = g_lit_rva[idx]
         } else if rk == RK_GLOB {

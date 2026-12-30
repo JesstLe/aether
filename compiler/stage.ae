@@ -1,0 +1,455 @@
+// compiler/stage.ae — Purity-Fused Compile-Time Staging Engine (`stage` / `stage assert` / pure `const`)
+// 100% Pure Aether:
+//   - Evaluates `const NAME = <pure expr / pure fn call>` at compile time!
+//   - Evaluates `stage expr` & `stage { ... }` at compile time and replaces AST nodes BEFORE `verify.ae`
+//     so computed constants feed directly into Octagon×Congruence proofs (zero runtime cost)!
+//   - Evaluates concrete `stage assert cond` at compile time (`E0601` on failure) and hands symbolic
+//     `stage assert cond` directly to Octagon×Congruence for universal mathematical proof (`V0005`)!
+//   - Statically enforces purity: calling any non-`with pure` function inside `stage` fails with `E0602`!
+
+const STAGE_MAX_STEPS: i64 = 500000
+
+static mut g_st_voff: Vec[i64] = 0
+static mut g_st_vlen: Vec[i64] = 0
+static mut g_st_vval: Vec[i64] = 0
+static mut g_st_vty: Vec[i64] = 0
+static mut g_st_steps: i64 = 0
+static mut g_st_ok: i64 = 0
+static mut g_st_ret: i64 = 0
+static mut g_st_brk: i64 = 0
+static mut g_st_cont: i64 = 0
+static mut g_st_rval: i64 = 0
+static mut g_st_rty: i64 = 0
+static mut g_st_impure_err: i64 = 0
+static mut g_st_strict: i64 = 0
+
+pub fn st_find_var(off: i64, len: i64, frame_base: i64) -> i64 {
+    var i = g_st_voff.len() - 1
+    while i >= frame_base {
+        if slice_eq(g_st_voff[i], g_st_vlen[i], off, len) != 0 { return i }
+        i -= 1
+    }
+    -1
+}
+
+pub fn st_push_var(off: i64, len: i64, val: i64, ty: i64) {
+    g_st_voff.push(off); g_st_vlen.push(len)
+    g_st_vval.push(val); g_st_vty.push(ty)
+}
+
+pub fn st_pop_vars(mark: i64) {
+    while g_st_voff.len() > mark {
+        let _ = g_st_voff.pop(); let _ = g_st_vlen.pop()
+        let _ = g_st_vval.pop(); let _ = g_st_vty.pop()
+    }
+}
+
+pub fn st_eval(node: i64, frame_base: i64) -> i64 {
+    if g_st_ok == 0 || node <= 0 { g_st_rty = TY_I64; return 0 }
+    g_st_steps += 1
+    if g_st_steps > STAGE_MAX_STEPS { g_st_ok = 0; return 0 }
+    let k = g_nk[node]
+
+    if k == NK_INT { g_st_rty = TY_I64; return g_na[node] }
+    if k == NK_BOOL { g_st_rty = TY_BOOL; return g_na[node] }
+    if k == NK_FLOAT { g_st_rty = TY_F64; return g_na[node] }
+
+    if k == NK_IDENT {
+        let vi = st_find_var(g_na[node], g_nb[node], frame_base)
+        if vi >= 0 { g_st_rty = g_st_vty[vi]; return g_st_vval[vi] }
+        let cid = find_const(g_na[node], g_nb[node])
+        if cid >= 0 { g_st_rty = g_const_ty[cid]; return g_const_val[cid] }
+        g_st_ok = 0
+        return 0
+    }
+
+    if k == NK_UNARY {
+        let op = g_na[node]
+        let v = st_eval(g_nb[node], frame_base)
+        if g_st_ok == 0 { return 0 }
+        if op == UN_NEG {
+            if g_st_rty == TY_F64 {
+                return v ^ (-9223372036854775807 - 1)
+            }
+            return 0 - v
+        }
+        if op == UN_NOT { g_st_rty = TY_BOOL; return if v == 0 { 1 } else { 0 } }
+        if op == UN_BITNOT { g_st_rty = TY_I64; return -1 - v }
+        g_st_ok = 0
+        return 0
+    }
+
+    if k == NK_CAST {
+        let v = st_eval(g_na[node], frame_base)
+        if g_st_ok == 0 { return 0 }
+        let dst = g_nb[node]
+        if dst == TY_F64 && g_st_rty != TY_F64 {
+            g_st_rty = TY_F64
+            return sys.f64_to_bits(v as f64)
+        }
+        if dst == TY_I64 && g_st_rty == TY_F64 {
+            g_st_rty = TY_I64
+            let fv: f64 = sys.bits_to_f64(v)
+            return fv as i64
+        }
+        g_st_rty = dst
+        return v
+    }
+
+    if k == NK_BIN {
+        let op = g_na[node]
+        if op == TK_ANDAND {
+            let lv = st_eval(g_nb[node], frame_base)
+            if g_st_ok == 0 { return 0 }
+            if lv == 0 { g_st_rty = TY_BOOL; return 0 }
+            let rv = st_eval(g_nc[node], frame_base)
+            g_st_rty = TY_BOOL
+            return if rv != 0 { 1 } else { 0 }
+        }
+        if op == TK_OROR {
+            let lv = st_eval(g_nb[node], frame_base)
+            if g_st_ok == 0 { return 0 }
+            if lv != 0 { g_st_rty = TY_BOOL; return 1 }
+            let rv = st_eval(g_nc[node], frame_base)
+            g_st_rty = TY_BOOL
+            return if rv != 0 { 1 } else { 0 }
+        }
+        let lv = st_eval(g_nb[node], frame_base)
+        let lty = g_st_rty
+        if g_st_ok == 0 { return 0 }
+        let rv = st_eval(g_nc[node], frame_base)
+        let rty = g_st_rty
+        if g_st_ok == 0 { return 0 }
+        if lty == TY_F64 || rty == TY_F64 {
+            let a: f64 = sys.bits_to_f64(lv); let b: f64 = sys.bits_to_f64(rv)
+            if op == TK_PLUS  { g_st_rty = TY_F64; return sys.f64_to_bits(a + b) }
+            if op == TK_MINUS { g_st_rty = TY_F64; return sys.f64_to_bits(a - b) }
+            if op == TK_STAR  { g_st_rty = TY_F64; return sys.f64_to_bits(a * b) }
+            if op == TK_SLASH { g_st_rty = TY_F64; return sys.f64_to_bits(a / b) }
+            g_st_rty = TY_BOOL
+            if op == TK_LT { return if a < b { 1 } else { 0 } }
+            if op == TK_LE { return if a <= b { 1 } else { 0 } }
+            if op == TK_GT { return if a > b { 1 } else { 0 } }
+            if op == TK_GE { return if a >= b { 1 } else { 0 } }
+            if op == TK_EQEQ { return if a == b { 1 } else { 0 } }
+            if op == TK_NEQ { return if a != b { 1 } else { 0 } }
+            g_st_ok = 0; return 0
+        }
+        if op == TK_PLUS  { g_st_rty = TY_I64; return lv + rv }
+        if op == TK_MINUS { g_st_rty = TY_I64; return lv - rv }
+        if op == TK_STAR  { g_st_rty = TY_I64; return lv * rv }
+        if op == TK_SLASH { if rv == 0 { g_st_ok = 0; return 0 }; g_st_rty = TY_I64; return lv / rv }
+        if op == TK_PCT   { if rv == 0 { g_st_ok = 0; return 0 }; g_st_rty = TY_I64; return lv % rv }
+        if op == TK_AMP   { g_st_rty = TY_I64; return lv & rv }
+        if op == TK_PIPE  { g_st_rty = TY_I64; return lv | rv }
+        if op == TK_CARET { g_st_rty = TY_I64; return lv ^ rv }
+        if op == TK_SHL   { g_st_rty = TY_I64; return lv << rv }
+        if op == TK_SHR   { g_st_rty = TY_I64; return lv >> rv }
+        g_st_rty = TY_BOOL
+        if op == TK_EQEQ { return if lv == rv { 1 } else { 0 } }
+        if op == TK_NEQ  { return if lv != rv { 1 } else { 0 } }
+        if op == TK_LT   { return if lv < rv { 1 } else { 0 } }
+        if op == TK_LE   { return if lv <= rv { 1 } else { 0 } }
+        if op == TK_GT   { return if lv > rv { 1 } else { 0 } }
+        if op == TK_GE   { return if lv >= rv { 1 } else { 0 } }
+        g_st_ok = 0; return 0
+    }
+
+    if k == NK_ASSIGN {
+        let op = g_na[node]; let lhs = g_nb[node]; let rhs = g_nc[node]
+        if g_nk[lhs] != NK_IDENT { g_st_ok = 0; return 0 }
+        let vi = st_find_var(g_na[lhs], g_nb[lhs], frame_base)
+        if vi < 0 { g_st_ok = 0; return 0 }
+        let rv = st_eval(rhs, frame_base)
+        if g_st_ok == 0 { return 0 }
+        let old = g_st_vval[vi]
+        if op == TK_EQ { g_st_vval[vi] = rv }
+        else if op == TK_PLUSEQ  { g_st_vval[vi] = old + rv }
+        else if op == TK_MINUSEQ { g_st_vval[vi] = old - rv }
+        else if op == TK_STAREQ  { g_st_vval[vi] = old * rv }
+        else if op == TK_AMPEQ   { g_st_vval[vi] = old & rv }
+        else if op == TK_PIPEEQ  { g_st_vval[vi] = old | rv }
+        else if op == TK_CARETEQ { g_st_vval[vi] = old ^ rv }
+        else if op == TK_SHLEQ   { g_st_vval[vi] = old << rv }
+        else if op == TK_SHREQ   { g_st_vval[vi] = old >> rv }
+        else { g_st_ok = 0 }
+        g_st_rty = TY_UNIT
+        return 0
+    }
+
+    if k == NK_BLOCK {
+        let mark = g_st_voff.len()
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl && g_st_ok != 0 && g_st_ret == 0 && g_st_brk == 0 && g_st_cont == 0 {
+            let st = g_ch[co + i]
+            let sk = g_nk[st]
+            if sk == NK_LET {
+                let pat = g_na[st]
+                if g_nk[pat] != NK_PAT_IDENT { g_st_ok = 0; break }
+                let iv = st_eval(g_nd[st], frame_base)
+                if g_st_ok == 0 { break }
+                st_push_var(g_na[pat], g_nb[pat], iv, g_st_rty)
+            } else if sk == NK_EXPR_STMT {
+                let _ = st_eval(g_na[st], frame_base)
+            } else if sk == NK_ASSERT {
+                let cv = st_eval(g_na[st], frame_base)
+                if g_st_ok != 0 && cv == 0 { g_st_ok = 0; break }
+            } else {
+                g_st_ok = 0; break
+            }
+            i += 1
+        }
+        var res: i64 = 0
+        if g_st_ok != 0 && g_st_ret == 0 && g_st_brk == 0 && g_st_cont == 0 && g_na[node] > 0 {
+            res = st_eval(g_na[node], frame_base)
+        }
+        st_pop_vars(mark)
+        return res
+    }
+
+    if k == NK_IF {
+        let cv = st_eval(g_na[node], frame_base)
+        if g_st_ok == 0 { return 0 }
+        if cv != 0 { return st_eval(g_nb[node], frame_base) }
+        if g_nc[node] > 0 { return st_eval(g_nc[node], frame_base) }
+        g_st_rty = TY_UNIT
+        return 0
+    }
+
+    if k == NK_WHILE {
+        while g_st_ok != 0 && g_st_ret == 0 {
+            let cv = st_eval(g_na[node], frame_base)
+            if g_st_ok == 0 || cv == 0 { break }
+            let _ = st_eval(g_nb[node], frame_base)
+            if g_st_brk != 0 { g_st_brk = 0; break }
+            if g_st_cont != 0 { g_st_cont = 0 }
+        }
+        g_st_rty = TY_UNIT
+        return 0
+    }
+
+    if k == NK_FOR {
+        let lo = st_eval(g_nc[node], frame_base)
+        let hi = st_eval(g_nd[node], frame_base)
+        if g_st_ok == 0 { return 0 }
+        let incl = g_ne[node]
+        let mark = g_st_voff.len()
+        st_push_var(g_na[node], g_nb[node], lo, TY_I64)
+        let vi = mark
+        let body = if g_ch_len[node] > 0 { g_ch[g_ch_off[node]] } else { 0 }
+        while g_st_ok != 0 && g_st_ret == 0 {
+            let cur = g_st_vval[vi]
+            if (incl != 0 && cur > hi) || (incl == 0 && cur >= hi) { break }
+            let _ = st_eval(body, frame_base)
+            if g_st_brk != 0 { g_st_brk = 0; break }
+            if g_st_cont != 0 { g_st_cont = 0 }
+            g_st_vval[vi] = g_st_vval[vi] + 1
+        }
+        st_pop_vars(mark)
+        g_st_rty = TY_UNIT
+        return 0
+    }
+
+    if k == NK_RETURN {
+        let rv = if g_na[node] > 0 { st_eval(g_na[node], frame_base) } else { 0 }
+        g_st_rval = rv
+        g_st_ret = 1
+        return rv
+    }
+
+    if k == NK_BREAK { g_st_brk = 1; return 0 }
+    if k == NK_CONT  { g_st_cont = 1; return 0 }
+
+    if k == NK_CALL {
+        let callee = g_na[node]
+        if g_nk[callee] != NK_IDENT { g_st_ok = 0; return 0 }
+        let fi = find_fn(g_na[callee], g_nb[callee])
+        if fi < 0 {
+            if g_st_strict != 0 {
+                emit_diag("E0602", "compile-time `stage` can only call user `with pure` functions", g_nspan[node], g_na[callee], g_nb[callee], 0, 0)
+                g_st_impure_err = 1
+            }
+            g_st_ok = 0; return 0
+        }
+        if g_fn_is_pure[fi] == 0 {
+            if g_st_strict != 0 {
+                emit_diag("E0602", "compile-time `stage` cannot call impure function (mark callee `with pure`)", g_nspan[node], g_fn_off[fi], g_fn_len[fi], 0, 0)
+                g_st_impure_err = 1
+            }
+            g_st_ok = 0; return 0
+        }
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var avals: Vec[i64] = Vec.new()
+        var atys: Vec[i64] = Vec.new()
+        var i: i64 = 0
+        while i < cl {
+            let av = st_eval(g_ch[co + i], frame_base)
+            if g_st_ok == 0 { return 0 }
+            avals.push(av); atys.push(g_st_rty)
+            i += 1
+        }
+        let new_base = g_st_voff.len()
+        let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+        i = 0
+        while i < pc && i < avals.len() {
+            st_push_var(g_fnp_off[ps + i], g_fnp_len[ps + i], avals[i], atys[i])
+            i += 1
+        }
+        let saved_ret = g_st_ret; let saved_brk = g_st_brk; let saved_cont = g_st_cont
+        g_st_ret = 0; g_st_brk = 0; g_st_cont = 0
+        var res = st_eval(g_fn_body[fi], new_base)
+        if g_st_ret != 0 { res = g_st_rval }
+        g_st_ret = saved_ret; g_st_brk = saved_brk; g_st_cont = saved_cont
+        st_pop_vars(new_base)
+        if g_fn_ret[fi] == TY_F64 { g_st_rty = TY_F64 }
+        else if g_fn_ret[fi] == TY_BOOL { g_st_rty = TY_BOOL }
+        else { g_st_rty = TY_I64 }
+        return res
+    }
+
+    if k == NK_STAGE {
+        return st_eval(g_na[node], frame_base)
+    }
+
+    g_st_ok = 0
+    0
+}
+
+pub fn st_run_expr(expr: i64, strict: i64) -> i64 {
+    g_st_voff = Vec.new(); g_st_vlen = Vec.new()
+    g_st_vval = Vec.new(); g_st_vty = Vec.new()
+    g_st_steps = 0; g_st_ok = 1
+    g_st_ret = 0; g_st_brk = 0; g_st_cont = 0
+    g_st_rval = 0; g_st_rty = TY_I64
+    g_st_impure_err = 0; g_st_strict = strict
+    st_eval(expr, 0)
+}
+
+pub fn stage_walk_node(node: i64) {
+    if node <= 0 { return }
+    let k = g_nk[node]
+    if k == NK_STAGE {
+        let is_assert = g_nb[node]
+        if is_assert != 0 {
+            // `stage assert cond`: try concrete pure compile-time eval first; if symbolic, hand off to Octagon×Congruence!
+            let val = st_run_expr(g_na[node], 0)
+            if g_st_ok != 0 {
+                if val == 0 {
+                    emit_diag("E0601", "compile-time `stage assert` evaluated to `false`", g_nspan[node], 0, 0, 0, 0)
+                } else {
+                    g_nb[node] = 2 // proved concretely at compile time -> 0 runtime code!
+                    g_stat_staged += 1
+                }
+            }
+            return
+        }
+        // `stage expr` / `stage { ... }`: MUST evaluate purely at compile time!
+        let val = st_run_expr(g_na[node], 1)
+        if g_st_ok != 0 {
+            if g_st_rty == TY_F64 { g_nk[node] = NK_FLOAT; g_nty[node] = TY_F64 }
+            else if g_st_rty == TY_BOOL { g_nk[node] = NK_BOOL; g_nty[node] = TY_BOOL }
+            else { g_nk[node] = NK_INT; g_nty[node] = TY_I64 }
+            g_na[node] = val; g_nb[node] = 0; g_nc[node] = 0; g_nd[node] = 0
+            g_stat_staged += 1
+        } else if g_st_impure_err == 0 {
+            emit_diag("E0601", "compile-time `stage` expression could not be evaluated statically", g_nspan[node], 0, 0, 0, 0)
+        }
+        return
+    }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { stage_walk_node(g_ch[co + i]); i += 1 }
+        stage_walk_node(g_na[node])
+        return
+    }
+    if k == NK_LET { stage_walk_node(g_nd[node]); return }
+    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_BECOME || k == NK_TAKE || k == NK_TRY || k == NK_RESUME || k == NK_LOOP || k == NK_SPAWN || k == NK_DEFER {
+        stage_walk_node(g_na[node]); return
+    }
+    if k == NK_ASSERT || k == NK_INDEX {
+        stage_walk_node(g_na[node]); stage_walk_node(g_nb[node]); return
+    }
+    if k == NK_UNARY { stage_walk_node(g_nb[node]); return }
+    if k == NK_BIN || k == NK_ASSIGN {
+        stage_walk_node(g_nb[node]); stage_walk_node(g_nc[node]); return
+    }
+    if k == NK_CAST || k == NK_FIELD || k == NK_TUP_IDX { stage_walk_node(g_na[node]); return }
+    if k == NK_IF {
+        stage_walk_node(g_na[node]); stage_walk_node(g_nb[node]); stage_walk_node(g_nc[node]); return
+    }
+    if k == NK_WHILE {
+        stage_walk_node(g_na[node]); stage_walk_node(g_nb[node]); return
+    }
+    if k == NK_FOR || k == NK_PARFOR {
+        stage_walk_node(g_nc[node]); stage_walk_node(g_nd[node])
+        if g_ch_len[node] > 0 { stage_walk_node(g_ch[g_ch_off[node]]) }
+        return
+    }
+    if k == NK_CALL || k == NK_MCALL {
+        stage_walk_node(g_na[node])
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { stage_walk_node(g_ch[co + i]); i += 1 }
+        return
+    }
+    if k == NK_MATCH {
+        stage_walk_node(g_na[node])
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            stage_walk_node(g_nb[arm]); stage_walk_node(g_nc[arm])
+            i += 1
+        }
+        return
+    }
+    if k == NK_SELECT {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            stage_walk_node(g_nd[arm]); stage_walk_node(g_ne[arm])
+            i += 1
+        }
+        return
+    }
+    if k == NK_HANDLE {
+        stage_walk_node(g_na[node])
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { stage_walk_node(g_ne[g_ch[co + i]]); i += 1 }
+        return
+    }
+    if k == NK_TUPLE || k == NK_ARRAY || k == NK_PERFORM {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { stage_walk_node(g_ch[co + i]); i += 1 }
+    }
+}
+
+pub fn stage_all_program() {
+    // 1. Evaluate non-literal `const` expressions using pure compile-time staging!
+    var ci: i64 = 0
+    while ci < g_const_expr.len() {
+        let ex = g_const_expr[ci]
+        if ex > 0 {
+            let ek = g_nk[ex]
+            if ek != NK_INT && ek != NK_FLOAT && ek != NK_BOOL {
+                let v = st_run_expr(ex, 0)
+                if g_st_ok != 0 {
+                    g_const_val[ci] = v
+                    g_stat_staged += 1
+                }
+            }
+        }
+        ci += 1
+    }
+    // 2. Walk every function body and collapse `stage expr` + concrete `stage assert` BEFORE Octagon verification!
+    var fi: i64 = 0
+    while fi < g_fn_nodes.len() {
+        stage_walk_node(g_fn_body[fi])
+        fi += 1
+    }
+}

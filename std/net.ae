@@ -1,0 +1,109 @@
+// std/net.ae — 100% Pure-Aether Zero-C Native TCP Networking Library
+// Dogfoods Aether v1.3.0 Capability-Typed Multi-DLL `extern "ws2_32.dll"` + Zero-Leak RAII `Bytes`!
+// ZERO C compiler, ZERO `.lib` files, ZERO external linker!
+
+extern "ws2_32.dll" {
+    fn WSAStartup(ver: i64, data: Ptr) -> i64 with net
+    fn WSACleanup() -> i64 with net
+    fn socket(af: i64, typ: i64, proto: i64) -> i64 with net
+    fn setsockopt(s: i64, level: i64, optname: i64, optval: Ptr, optlen: i64) -> i64 with net
+    fn bind(s: i64, addr: Ptr, namelen: i64) -> i64 with net
+    fn listen(s: i64, backlog: i64) -> i64 with net
+    fn accept(s: i64, addr: Ptr, addrlen: Ptr) -> i64 with net
+    fn connect(s: i64, addr: Ptr, namelen: i64) -> i64 with net
+    fn send(s: i64, buf: Ptr, len: i64, flags: i64) -> i64 with net
+    fn recv(s: i64, buf: Ptr, len: i64, flags: i64) -> i64 with net
+    fn closesocket(s: i64) -> i64 with net
+}
+
+static mut g_wsa_inited: i64 = 0
+
+pub fn net_i32_sext(v: i64) -> i64 {
+    let x = v & 4294967295
+    if (x & 2147483648) != 0 { return x - 4294967296 }
+    x
+}
+
+pub fn net_init() -> i64 {
+    if g_wsa_inited != 0 { return 0 }
+    var wsa = Bytes.zeroed(416)
+    let rc = net_i32_sext(WSAStartup(514, wsa.data()))
+    if rc == 0 { g_wsa_inited = 1 }
+    rc
+}
+
+pub fn net_fill_sockaddr_ipv4(mut sa: Bytes, a: i64, b: i64, c: i64, d: i64, port: i64) {
+    sa[0] = 2 // AF_INET
+    sa[1] = 0
+    sa[2] = (port >> 8) & 255
+    sa[3] = port & 255
+    sa[4] = a & 255
+    sa[5] = b & 255
+    sa[6] = c & 255
+    sa[7] = d & 255
+}
+
+pub fn tcp_listen_loopback(port: i64) -> i64 {
+    if net_init() != 0 { return -1 }
+    let s = socket(2, 1, 6)
+    if s == -1 { return -1 }
+    var opt = Bytes.zeroed(8)
+    opt[0] = 1
+    let _ = setsockopt(s, 65535, 4, opt.data(), 4)
+    var sa = Bytes.zeroed(16)
+    net_fill_sockaddr_ipv4(sa, 127, 0, 0, 1, port)
+    if net_i32_sext(bind(s, sa.data(), 16)) != 0 {
+        let _ = closesocket(s)
+        return -1
+    }
+    if net_i32_sext(listen(s, 16)) != 0 {
+        let _ = closesocket(s)
+        return -1
+    }
+    s
+}
+
+pub fn tcp_accept(listener: i64) -> i64 {
+    accept(listener, 0, 0)
+}
+
+pub fn tcp_connect_loopback(port: i64) -> i64 {
+    if net_init() != 0 { return -1 }
+    let s = socket(2, 1, 6)
+    if s == -1 { return -1 }
+    var sa = Bytes.zeroed(16)
+    net_fill_sockaddr_ipv4(sa, 127, 0, 0, 1, port)
+    if net_i32_sext(connect(s, sa.data(), 16)) != 0 {
+        let _ = closesocket(s)
+        return -1
+    }
+    s
+}
+
+pub fn tcp_send_str(sock: i64, msg: str) -> i64 {
+    let n = str.len(msg)
+    if n <= 0 { return 0 }
+    var buf = Bytes.with_capacity(n)
+    var i: i64 = 0
+    while i < n {
+        buf.push(str.byte_at(msg, i))
+        i += 1
+    }
+    net_i32_sext(send(sock, buf.data(), n, 0))
+}
+
+pub fn tcp_recv_bytes(sock: i64, max_len: i64) -> Bytes {
+    var buf = Bytes.zeroed(max_len)
+    let got = net_i32_sext(recv(sock, buf.data(), max_len, 0))
+    var out = Bytes.with_capacity(if got > 0 { got } else { 1 })
+    var i: i64 = 0
+    while i < got {
+        out.push(buf[i])
+        i += 1
+    }
+    out
+}
+
+pub fn tcp_close(sock: i64) {
+    if sock >= 0 { let _ = closesocket(sock) }
+}

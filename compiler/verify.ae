@@ -785,6 +785,16 @@ pub fn ver_proves_pred(pred: i64) -> i64 {
             }
         }
         if op == TK_NEQ && ver_eval_const(rhs) != 0 && g_cg_r == 0 { return ver_proves_nonzero(lhs) }
+        // Congruence proof: `(e % m) == r` via Granger Congruence (aZ + b)!
+        if op == TK_EQEQ && g_nk[lhs] == NK_BIN && g_na[lhs] == TK_PCT && ver_eval_const(g_nc[lhs]) != 0 {
+            let mv = g_cg_r
+            if mv > 0 && ver_eval_const(rhs) != 0 {
+                let rv = norm_rem(mv, g_cg_r)
+                ver_eval_cong(g_nb[lhs])
+                if g_cg_m == 0 && norm_rem(mv, g_cg_r) == rv { return 1 }
+                if g_cg_m > 0 && (g_cg_m % mv) == 0 && norm_rem(mv, g_cg_r) == rv { return 1 }
+            }
+        }
         let va = ver_expr_oct_var(lhs)
         let vb = ver_expr_oct_var(rhs)
         if va >= 0 && vb >= 0 {
@@ -884,8 +894,122 @@ pub fn ver_check_obligation(pred: i64, sp: i64, code: str, headline: str, focus_
     emit_diag(code, headline, sp, cx_off, cx_len, 1, cx_val)
 }
 
+pub fn ver_pat_covers_int(pat: i64, val: i64) -> i64 {
+    if pat <= 0 { return 0 }
+    let pk = g_nk[pat]
+    if pk == NK_PAT_WILD || pk == NK_PAT_IDENT { return 1 }
+    if pk == NK_PAT_INT { return if g_na[pat] == val { 1 } else { 0 } }
+    if pk == NK_PAT_RANGE {
+        let lo = g_na[pat]; let hi = g_nb[pat]; let incl = g_nc[pat]
+        if val >= lo && (if incl != 0 { val <= hi } else { val < hi }) { return 1 }
+        return 0
+    }
+    if pk == NK_PAT_OR {
+        let co = g_ch_off[pat]; let cl = g_ch_len[pat]
+        var i: i64 = 0
+        while i < cl {
+            if ver_pat_covers_int(g_ch[co + i], val) != 0 { return 1 }
+            i += 1
+        }
+    }
+    0
+}
+
+pub fn ver_unwrap_single(node: i64) -> i64 {
+    if node > 0 && g_nk[node] == NK_BLOCK && g_ch_len[node] == 0 && g_na[node] > 0 { return g_na[node] }
+    node
+}
+
+// Sound lower-bound evaluator for linear affine expressions (c*x + b, 0 - x, etc.)
+static mut g_ver_lo_val: i64 = 0
+pub fn ver_eval_lo(node: i64) -> i64 {
+    if node <= 0 { return 0 }
+    if ver_eval_const(node) != 0 { g_ver_lo_val = g_cg_r; return 1 }
+    let k = g_nk[node]
+    if k == NK_IDENT {
+        let vid = oct_find_var(g_na[node], g_nb[node])
+        if vid >= 0 && oct_has_lo(vid) != 0 { g_ver_lo_val = oct_get_lo(vid); return 1 }
+        return 0
+    }
+    if k == NK_BIN {
+        let op = g_na[node]; let l = g_nb[node]; let r = g_nc[node]
+        if op == TK_PLUS {
+            if ver_eval_lo(l) != 0 {
+                let a = g_ver_lo_val
+                if ver_eval_lo(r) != 0 {
+                    let b = g_ver_lo_val
+                    if iabs(a) <= 1000000000000 && iabs(b) <= 1000000000000 { g_ver_lo_val = a + b; return 1 }
+                }
+            }
+        } else if op == TK_MINUS {
+            if ver_eval_const(l) != 0 && g_nk[r] == NK_IDENT {
+                let c = g_cg_r
+                let rv = oct_find_var(g_na[r], g_nb[r])
+                if rv >= 0 && oct_has_hi(rv) != 0 && iabs(c) <= 1000000000000 && iabs(oct_get_hi(rv)) <= 1000000000000 {
+                    g_ver_lo_val = c - oct_get_hi(rv); return 1
+                }
+            } else if ver_eval_lo(l) != 0 {
+                let a = g_ver_lo_val
+                if ver_eval_const(r) != 0 && iabs(a) <= 1000000000000 && iabs(g_cg_r) <= 1000000000000 {
+                    g_ver_lo_val = a - g_cg_r; return 1
+                }
+            }
+        } else if op == TK_STAR {
+            if ver_eval_const(l) != 0 && g_cg_r > 0 && g_cg_r <= 1000000 {
+                let c = g_cg_r
+                if ver_eval_lo(r) != 0 && iabs(g_ver_lo_val) <= 1000000000000 {
+                    g_ver_lo_val = c * g_ver_lo_val; return 1
+                }
+            } else if ver_eval_const(r) != 0 && g_cg_r > 0 && g_cg_r <= 1000000 {
+                let c = g_cg_r
+                if ver_eval_lo(l) != 0 && iabs(g_ver_lo_val) <= 1000000000000 {
+                    g_ver_lo_val = c * g_ver_lo_val; return 1
+                }
+            }
+        }
+    }
+    0
+}
+
 pub fn ver_assign_var(voff: i64, vlen: i64, rhs: i64) {
     let v = oct_var_id(voff, vlen)
+    // Branch-joined Octagon assignment for `let x = if cond { e1 } else { e2 }` (e.g. `abs(k)`)!
+    if g_nk[rhs] == NK_IF && g_nc[rhs] > 0 {
+        let pre = oct_snap()
+        ver_assume_cond(g_na[rhs], 1)
+        ver_assign_var(voff, vlen, ver_unwrap_single(g_nb[rhs]))
+        let t_st = oct_snap()
+        oct_restore(pre)
+        ver_assume_cond(g_na[rhs], 0)
+        ver_assign_var(voff, vlen, ver_unwrap_single(g_nc[rhs]))
+        oct_join_with(t_st)
+        return
+    }
+    // Inter-Procedural Contract Summary Propagation: instantiate callee's verified `ensures` into caller!
+    if g_nk[rhs] == NK_CALL && g_nk[g_na[rhs]] == NK_IDENT {
+        let cfi = find_fn(g_na[g_na[rhs]], g_nb[g_na[rhs]])
+        if cfi >= 0 && g_fn_ens_count[cfi] > 0 {
+            oct_forget(v)
+            let es = g_fn_ens_start[cfi]; let ec = g_fn_ens_count[cfi]
+            let ps = g_fn_pstart[cfi]; let pc = g_fn_pcount[cfi]
+            let co = g_ch_off[rhs]; let cl = g_ch_len[rhs]
+            let vnode = new_node(NK_IDENT, voff, vlen, 0, 0, g_nspan[rhs])
+            let roff = sbuf_push_cstr("result")
+            var ei: i64 = 0
+            while ei < ec {
+                var pred = subst_ast(g_fn_contracts[es + ei], roff, 6, vnode)
+                var pi: i64 = 0
+                while pi < pc && pi < cl {
+                    pred = subst_ast(pred, g_fnp_off[ps + pi], g_fnp_len[ps + pi], g_ch[co + pi])
+                    pi += 1
+                }
+                ver_assume_cond(pred, 1)
+                g_stat_contracts += 1
+                ei += 1
+            }
+            return
+        }
+    }
     // Track Bytes.zeroed(n) / Vec.with_capacity(n) length relation!
     if g_nk[rhs] == NK_MCALL {
         let recv = g_na[rhs]
@@ -941,10 +1065,13 @@ pub fn ver_assign_var(voff: i64, vlen: i64, rhs: i64) {
             }
         }
     }
-    // General expression: preserve exact Granger Congruence even when Octagon bounds are Top!
+    // General expression: preserve exact Granger Congruence AND sound affine lower bound!
     ver_eval_cong(rhs)
     let cm = g_cg_m; let cr = g_cg_r
+    let has_lo = ver_eval_lo(rhs)
+    let lo_v = g_ver_lo_val
     oct_forget(v)
+    if has_lo != 0 { oct_add_ge(v, lo_v) }
     g_oct_cmod[v] = cm
     g_oct_crem[v] = cr
 }
@@ -1069,12 +1196,25 @@ pub fn ver_expr(node: i64) {
             } else if sk == NK_ASSERT {
                 ver_expr(g_na[st])
                 ver_assume_cond(g_na[st], 1)
+            } else if sk == NK_STAGE {
+                if g_nb[st] == 1 {
+                    ver_expr(g_na[st])
+                    ver_check_obligation(g_na[st], g_nspan[st], "V0005", "symbolic `stage assert` cannot be proven statically", 0, 0)
+                    ver_assume_cond(g_na[st], 1)
+                }
+            } else if sk == NK_DEFER {
+                ver_expr(g_na[st])
             } else if sk == NK_EXPR_STMT {
                 ver_expr(g_na[st])
             }
             i += 1
         }
-        if g_na[node] > 0 { ver_expr(g_na[node]) }
+        if g_na[node] > 0 {
+            ver_expr(g_na[node])
+            if node == g_fn_body[g_ver_cur_fn] {
+                ver_check_ensures(g_na[node], g_nspan[g_na[node]])
+            }
+        }
         // Exact Octagon existential projection of dead block-local variables (prevents O(N^3) bloat!)
         oct_shrink(vmark)
         return
@@ -1295,13 +1435,63 @@ pub fn ver_expr(node: i64) {
     if k == NK_MATCH {
         ver_expr(g_na[node])
         let co = g_ch_off[node]; let cl = g_ch_len[node]
+        // Octagon-Proven Numeric Exhaustive `match` Check!
+        if (g_nflags[node] & PF_MATCH_NEEDS_OCT) != 0 {
+            let sv = ver_expr_oct_var(g_na[node])
+            var proved_exh: i64 = 0
+            if sv >= 0 && oct_has_lo(sv) != 0 && oct_has_hi(sv) != 0 {
+                let lo = oct_get_lo(sv); let hi = oct_get_hi(sv)
+                if lo <= hi && (hi - lo) <= 256 {
+                    var all_cov: i64 = 1
+                    var missing_v: i64 = lo
+                    var val = lo
+                    while val <= hi {
+                        var hit: i64 = 0
+                        var ai: i64 = 0
+                        while ai < cl {
+                            let arm = g_ch[co + ai]
+                            if g_nb[arm] == 0 && ver_pat_covers_int(g_na[arm], val) != 0 {
+                                hit = 1; break
+                            }
+                            ai += 1
+                        }
+                        if hit == 0 { all_cov = 0; missing_v = val; break }
+                        val += 1
+                    }
+                    if all_cov != 0 {
+                        proved_exh = 1
+                        g_stat_contracts += 1
+                    } else {
+                        emit_diag("E0501", "non-exhaustive match on bounded `i64`: missing arm for value in proved domain", sp, 0, 0, 1, missing_v)
+                        proved_exh = 1
+                    }
+                }
+            }
+            if proved_exh == 0 {
+                emit_diag("E0501", "non-exhaustive match on `i64`: add a wildcard `_` arm or prove finite bounds", sp, 0, 0, 0, 0)
+            }
+        }
         var i: i64 = 0
         while i < cl {
             let arm = g_ch[co + i]
             ver_expr(g_nb[arm]); ver_expr(g_nc[arm])
             i += 1
         }
+        return
     }
+
+    if k == NK_SELECT {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            ver_expr(g_nd[arm]); ver_expr(g_ne[arm])
+            i += 1
+        }
+        return
+    }
+
+    if k == NK_DEFER { ver_expr(g_na[node]); return }
 }
 
 // Sound fast-skip predicate: returns 1 iff `node` can possibly trigger any verification obligation
@@ -1310,6 +1500,18 @@ pub fn ver_ast_needs_oct(node: i64) -> i64 {
     if node <= 0 { return 0 }
     let k = g_nk[node]
     if k == NK_BECOME { return 1 }
+    if k == NK_STAGE && g_nb[node] == 1 { return 1 }
+    if k == NK_DEFER { return ver_ast_needs_oct(g_na[node]) }
+    if k == NK_SELECT {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            if ver_ast_needs_oct(g_nd[arm]) != 0 || ver_ast_needs_oct(g_ne[arm]) != 0 { return 1 }
+            i += 1
+        }
+        return 0
+    }
     if k == NK_BIN {
         if g_na[node] == TK_SLASH || g_na[node] == TK_PCT { return 1 }
         if ver_ast_needs_oct(g_nb[node]) != 0 { return 1 }
@@ -1335,7 +1537,7 @@ pub fn ver_ast_needs_oct(node: i64) -> i64 {
         if g_nk[callee] == NK_IDENT {
             let cfi = find_fn(g_na[callee], g_nb[callee])
             if cfi >= 0 {
-                if g_fn_req_count[cfi] > 0 { return 1 }
+                if g_fn_req_count[cfi] > 0 || g_fn_ens_count[cfi] > 0 { return 1 }
                 let ps = g_fn_pstart[cfi]; let pc = g_fn_pcount[cfi]
                 var pi: i64 = 0
                 while pi < pc {
@@ -1384,6 +1586,7 @@ pub fn ver_ast_needs_oct(node: i64) -> i64 {
     }
     if k == NK_FIELD || k == NK_CAST || k == NK_TUP_IDX { return ver_ast_needs_oct(g_na[node]) }
     if k == NK_MATCH {
+        if (g_nflags[node] & PF_MATCH_NEEDS_OCT) != 0 { return 1 }
         if ver_ast_needs_oct(g_na[node]) != 0 { return 1 }
         let co = g_ch_off[node]; let cl = g_ch_len[node]
         var i: i64 = 0
@@ -1441,10 +1644,6 @@ pub fn verify_all_functions() {
         while ri < rc { ver_assume_cond(g_fn_contracts[rs + ri], 1); ri += 1 }
         let body = g_fn_body[fi]
         ver_expr(body)
-        // Check `ensures` on function tail expression!
-        if g_na[body] > 0 {
-            ver_check_ensures(g_na[body], g_nspan[g_na[body]])
-        }
         fi += 1
     }
 }
@@ -1463,6 +1662,8 @@ pub fn verify_emit_json() -> Bytes {
     bytes_push_i64(out, g_stat_contracts)
     bytes_push_str(out, ",\n  \"tailcalls_verified\": ")
     bytes_push_i64(out, g_stat_tailcalls)
+    bytes_push_str(out, ",\n  \"staged_folded\": ")
+    bytes_push_i64(out, g_stat_staged)
     bytes_push_str(out, ",\n  \"certificates_count\": ")
     bytes_push_i64(out, g_cert_kind.len())
     bytes_push_str(out, "\n}\n")

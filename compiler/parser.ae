@@ -182,6 +182,7 @@ pub fn parse_type() -> i64 {
             return TY_I64
         }
         if slice_eq_str(off, len, "f64") != 0 || slice_eq_str(off, len, "f32") != 0 { return TY_F64 }
+        if slice_eq_str(off, len, "f64x4") != 0 { return TY_F64X4 }
         if slice_eq_str(off, len, "bool") != 0 { return TY_BOOL }
         if slice_eq_str(off, len, "str") != 0 { return TY_STR }
         if slice_eq_str(off, len, "String") != 0 { return TY_OWNSTR }
@@ -374,6 +375,21 @@ pub fn parse_block() -> i64 {
             if tk_eat(TK_COMMA) != 0 { msg = parse_expr() }
             let _ = tk_eat(TK_SEMI)
             stmts.push(new_node(NK_ASSERT, cond, msg, 0, 0, asp))
+            continue
+        }
+        if tk_eat_kw("defer") != 0 {
+            let dsp = tk_off()
+            let body = if tk_k() == TK_LBRACE { parse_block() } else { parse_expr() }
+            let _ = tk_eat(TK_SEMI)
+            stmts.push(new_node(NK_DEFER, body, 0, 0, 0, dsp))
+            continue
+        }
+        if tk_is_kw("stage") != 0 && tk_peek_k(1) == TK_IDENT && slice_eq_str(g_tk_off[g_tpos + 1], g_tk_len[g_tpos + 1], "assert") != 0 {
+            let ssp = tk_off()
+            g_tpos += 2
+            let cond = parse_expr()
+            let _ = tk_eat(TK_SEMI)
+            stmts.push(new_node(NK_STAGE, cond, 1, 0, 0, ssp))
             continue
         }
         let expr = parse_expr()
@@ -881,6 +897,59 @@ pub fn parse_primary() -> i64 {
     // `spawn { ... }`
     if tk_eat_kw("spawn") != 0 { return new_node(NK_SPAWN, parse_block(), 0, 0, 0, sp) }
 
+    // `stage { ... }` / `stage expr` (compile-time pure evaluation fused with Octagon proof!)
+    if tk_eat_kw("stage") != 0 {
+        let body = if tk_k() == TK_LBRACE { parse_block() } else { parse_expr() }
+        return new_node(NK_STAGE, body, 0, 0, 0, sp)
+    }
+
+    // `select { v = ch.recv() => body, timeout(ms) => body, default => body }`
+    if tk_eat_kw("select") != 0 {
+        tk_expect(TK_LBRACE, "expected `{` in select")
+        var arms: Vec[i64] = Vec.new()
+        while tk_k() != TK_RBRACE && tk_k() != TK_EOF {
+            let asp = tk_off()
+            if tk_eat_kw("default") != 0 {
+                tk_expect(TK_FATARROW, "expected `=>` in select default arm")
+                let abody = parse_expr()
+                let _ = tk_eat(TK_COMMA)
+                let arm = new_node(NK_SELECT_ARM, 2, 0, 0, 0, asp)
+                g_ne[arm] = abody
+                arms.push(arm)
+                continue
+            }
+            if tk_eat_kw("timeout") != 0 {
+                tk_expect(TK_LPAREN, "expected `(` in select timeout(ms)")
+                let ms_e = parse_expr()
+                tk_expect(TK_RPAREN, "expected `)` in select timeout(ms)")
+                tk_expect(TK_FATARROW, "expected `=>` in select timeout arm")
+                let abody = parse_expr()
+                let _ = tk_eat(TK_COMMA)
+                let arm = new_node(NK_SELECT_ARM, 1, 0, 0, ms_e, asp)
+                g_ne[arm] = abody
+                arms.push(arm)
+                continue
+            }
+            // `v = ch.recv() => body` (optional `let`)
+            let _ = tk_eat_kw("let")
+            let voff = tk_off(); let vlen = tk_len()
+            if tk_k() == TK_IDENT { g_tpos += 1 }
+            tk_expect(TK_EQ, "expected `=` in select recv arm")
+            let recv_e = parse_expr()
+            let ch_e = if g_nk[recv_e] == NK_MCALL { g_na[recv_e] } else { recv_e }
+            tk_expect(TK_FATARROW, "expected `=>` in select arm")
+            let abody = parse_expr()
+            let _ = tk_eat(TK_COMMA)
+            let arm = new_node(NK_SELECT_ARM, 0, voff, vlen, ch_e, asp)
+            g_ne[arm] = abody
+            arms.push(arm)
+        }
+        tk_expect(TK_RBRACE, "expected `}` closing select")
+        let n = new_node(NK_SELECT, 0, 0, 0, 0, sp)
+        set_children(n, arms)
+        return n
+    }
+
     // `parallel_for i in lo..hi { ... }`
     if tk_eat_kw("parallel_for") != 0 {
         let voff = tk_off(); let vlen = tk_len()
@@ -1157,7 +1226,77 @@ pub fn parse_program_tokens() {
             }
             let _ = tk_eat(TK_SEMI)
             g_const_off.push(off); g_const_len.push(len)
-            g_const_val.push(val); g_const_ty.push(cty)
+            g_const_val.push(val); g_const_ty.push(cty); g_const_expr.push(expr)
+            continue
+        }
+
+        // Capability-Typed Native Multi-DLL Externs:
+        //   `extern "ws2_32.dll" { fn WSAStartup(ver: i64, data: Ptr) -> i64 with net; ... }`
+        //   `extern "kernel32.dll" fn GetTickCount64() -> i64 with io`
+        if tk_eat_kw("extern") != 0 {
+            var dll_off: i64 = 0; var dll_len: i64 = 0
+            if tk_k() == TK_STR {
+                dll_off = tk_off(); dll_len = tk_len()
+                g_tpos += 1
+            }
+            let dll_idx = add_or_find_ext_dll(dll_off, dll_len)
+            let in_block = tk_eat(TK_LBRACE)
+            while tk_k() != TK_EOF {
+                if in_block != 0 && tk_k() == TK_RBRACE { break }
+                let _ = tk_eat_kw("pub")
+                if tk_eat_kw("fn") == 0 {
+                    if in_block != 0 { g_tpos += 1; continue }
+                    break
+                }
+                let esp = tk_off()
+                let foff = tk_off(); let flen = tk_len()
+                if tk_k() == TK_IDENT { g_tpos += 1 }
+                let pstart = g_ext_pty.len()
+                var pcount: i64 = 0
+                tk_expect(TK_LPAREN, "expected `(` in extern fn")
+                while tk_k() != TK_RPAREN && tk_k() != TK_EOF {
+                    if tk_k() == TK_IDENT && tk_peek_k(1) == TK_COLON {
+                        g_tpos += 2
+                    }
+                    let pty = parse_type()
+                    g_ext_pty.push(pty)
+                    pcount += 1
+                    if tk_eat(TK_COMMA) == 0 { break }
+                }
+                tk_expect(TK_RPAREN, "expected `)` in extern fn")
+                var rty: i64 = TY_UNIT
+                if tk_eat(TK_ARROW) != 0 { rty = parse_type() }
+                var soff = foff; var slen = flen
+                if tk_eat_kw("as") != 0 && tk_k() == TK_STR {
+                    soff = tk_off(); slen = tk_len()
+                    g_tpos += 1
+                }
+                var epure: i64 = 0
+                let estart = g_fn_eff_off.len()
+                var ecount: i64 = 0
+                if tk_eat_kw("with") != 0 {
+                    while tk_k() == TK_IDENT {
+                        let eo = tk_off(); let el = tk_len()
+                        g_tpos += 1
+                        if slice_eq_str(eo, el, "pure") != 0 { epure = 1 }
+                        else {
+                            g_fn_eff_off.push(eo); g_fn_eff_len.push(el)
+                            ecount += 1
+                        }
+                        if tk_eat(TK_COMMA) == 0 { break }
+                    }
+                }
+                let _ = tk_eat(TK_SEMI)
+                g_ext_fn_off.push(foff); g_ext_fn_len.push(flen)
+                g_ext_sym_off.push(soff); g_ext_sym_len.push(slen)
+                g_ext_dll_idx.push(dll_idx)
+                g_ext_pstart.push(pstart); g_ext_pcount.push(pcount)
+                g_ext_ret.push(rty); g_ext_is_pure.push(epure)
+                g_ext_eff_start.push(estart); g_ext_eff_count.push(ecount)
+                g_ext_span.push(esp)
+                if in_block == 0 { break }
+            }
+            if in_block != 0 { tk_expect(TK_RBRACE, "expected `}` closing extern block") }
             continue
         }
 

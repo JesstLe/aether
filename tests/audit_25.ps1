@@ -11,10 +11,10 @@ $script:fail = 0
 function Check($num, $name, [scriptblock]$body) {
     try {
         & $body
-        Write-Host ("  [PASS {0:D2}/25] {1}" -f $num, $name) -ForegroundColor Green
+        Write-Host ("  [PASS {0:D2}/32] {1}" -f $num, $name) -ForegroundColor Green
         $script:pass++
     } catch {
-        Write-Host ("  [FAIL {0:D2}/25] {1}: {2}" -f $num, $name, $_.Exception.Message) -ForegroundColor Red
+        Write-Host ("  [FAIL {0:D2}/32] {1}: {2}" -f $num, $name, $_.Exception.Message) -ForegroundColor Red
         $script:fail++
     }
 }
@@ -29,7 +29,7 @@ function Expect-CompileFail($code, $expectedToken) {
     }
 }
 
-Write-Host "=== AETHER 1.2.0 (100% PURE-AETHER) — 25/25 ANTI-CHEAT SOUNDNESS & SAFETY AUDIT ===" -ForegroundColor Cyan
+Write-Host "=== AETHER 1.3.0 (100% PURE-AETHER) — 32/32 ANTI-CHEAT SOUNDNESS, ARCHITECTURE & SAFETY AUDIT ===" -ForegroundColor Cyan
 
 # 1. Anti-cheat mutation: modulus change
 Check 1 "Anti-cheat mutation (modulus % 997 -> % 991)" {
@@ -363,6 +363,79 @@ Check 25 "Full Pure-Aether Self-Hosted Compiler PE64 Fixed Point (SHA-256 Stage-
     if ($to -notmatch "primes\(<=10000\)=1229") { throw "Stage-3 target output mismatch: $to" }
 }
 
+# 26. Unified v1.3.0 PE64 Showcase: Multi-DLL FFI TCP (ws2_32.dll), Effect-Unified defer, select, stage, inter-proc ensures, Octagon match, AVX2 f64x4 (0 leaks!)
+Check 26 "v1.3.0 PE64 Showcase: Multi-DLL TCP + Unified defer/effects + select + stage + interproc + Octagon match + f64x4 (0 leaks)" {
+    & $ae build examples/v13_showcase.ae -o "$tmp\v13_show.exe" --check-leaks | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "v13_showcase PE64 build failed" }
+    $o = (& "$tmp\v13_show.exe" 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o -notmatch "FACT10=3628800" -or $o -notmatch "tcp_bytes=30" -or $o -notmatch "simd_f64x4=156" -or $o -notmatch "0 leaked allocations") {
+        throw "v13_showcase PE64 mismatch: $o"
+    }
+}
+
+# 27. Unified v1.3.0 Live Native JIT Showcase (dynamic LoadLibraryA/GetProcAddress ws2_32.dll + 0 leaks!)
+Check 27 "v1.3.0 Native JIT Showcase resolves multi-DLL extern live via LoadLibraryA/GetProcAddress (0 leaks)" {
+    $o = (& $ae run --jit --check-leaks examples/v13_showcase.ae 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o -notmatch "tcp_bytes=30" -or $o -notmatch "simd_f64x4=156" -or $o -notmatch "0 leaked allocations") {
+        throw "v13_showcase JIT mismatch: $o"
+    }
+}
+
+# 28. Capability-Typed FFI: `with pure` MUST reject calling impure `extern "dll"` (E0402)
+Check 28 "Capability-typed FFI rejects 'with pure' calling impure 'extern' DLL function (E0402)" {
+    Expect-CompileFail @'
+extern "kernel32.dll" fn GetTickCount64() -> i64 with io
+fn bad_pure() -> i64 with pure {
+    GetTickCount64()
+}
+'@ "E0402"
+}
+
+# 29. Compile-Time Staging: false concrete `stage assert` MUST fail compilation (E0601)
+Check 29 "Compile-time staging rejects false concrete 'stage assert' (E0601)" {
+    Expect-CompileFail @'
+fn sq(x: i64) -> i64 with pure { x * x }
+pub fn main() -> i64 {
+    stage assert sq(5) == 999
+    0
+}
+'@ "E0601"
+}
+
+# 30. Compile-Time Staging: `stage` MUST reject calling non-`with pure` function (E0602)
+Check 30 "Compile-time staging rejects impure function call inside 'stage' (E0602)" {
+    Expect-CompileFail @'
+fn impure_fn(x: i64) -> i64 { x + 1 }
+pub fn main() -> i64 {
+    let v = stage impure_fn(5)
+    v
+}
+'@ "E0602"
+}
+
+# 31. Symbolic `stage assert`: unprovable symbolic assertion MUST fail with V0005 counterexample
+Check 31 "Symbolic 'stage assert' rejects unprovable assertion on unbounded variable (V0005)" {
+    Expect-CompileFail @'
+fn bad_sym(x: i64) -> i64 {
+    stage assert x > 0
+    x
+}
+'@ "V0005"
+}
+
+# 32. Octagon-Proven Bounded Exhaustive Match: missing value in Refinement Type domain MUST fail with E0501
+Check 32 "Octagon-proven bounded match rejects missing value in Refinement Type domain (E0501)" {
+    Expect-CompileFail @'
+type Tri = { x: i64 | 0 <= x && x <= 2 }
+fn bad_tri(t: Tri) -> i64 {
+    match t {
+        0 => 10,
+        1 => 20
+    }
+}
+'@ "E0501"
+}
+
 Write-Host ""
-Write-Host ("=== AUDIT SUMMARY: {0}/25 PASSED, {1} FAILED ===" -f $script:pass, $script:fail) -ForegroundColor $(if ($script:fail -eq 0) { "Green" } else { "Red" })
+Write-Host ("=== AUDIT SUMMARY: {0}/32 PASSED, {1} FAILED ===" -f $script:pass, $script:fail) -ForegroundColor $(if ($script:fail -eq 0) { "Green" } else { "Red" })
 if ($script:fail -gt 0) { exit 1 }

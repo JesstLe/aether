@@ -81,6 +81,9 @@ pub fn lex_range(src_start: i64, src_end: i64) {
     g_tpos = g_tk_k.len()
 
     var i = src_start
+    if i + 2 < src_end && g_sbuf[i] == 239 && g_sbuf[i + 1] == 187 && g_sbuf[i + 2] == 191 {
+        i += 3
+    }
     var saw_nl: i64 = 0
     while i < src_end {
         let c = g_sbuf[i]

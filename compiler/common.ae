@@ -111,6 +111,9 @@ const NK_TRY: i64        = 43
 const NK_TUP_IDX: i64    = 44
 const NK_PATH: i64       = 45
 const NK_FSTR: i64       = 46
+const NK_DEFER: i64      = 47
+const NK_STAGE: i64      = 48
+const NK_SELECT: i64     = 49
 
 // Pattern Node Kinds
 const NK_PAT_WILD: i64   = 50
@@ -122,6 +125,7 @@ const NK_PAT_OR: i64     = 55
 const NK_PAT_TUPLE: i64  = 56
 const NK_PAT_ENUM: i64   = 57
 const NK_PAT_STRUCT: i64 = 58
+const NK_SELECT_ARM: i64 = 59
 
 // Unary Ops
 const UN_NEG: i64    = 1
@@ -156,6 +160,7 @@ const TY_FN: i64      = 18
 const TY_SLICE: i64   = 19
 const TY_ARRAY: i64   = 20
 const TY_TUPLE: i64   = 21
+const TY_F64X4: i64   = 22
 // Composite IDs:
 //   TY_STRUCT_BASE + sid (1000..1999)
 //   TY_ENUM_BASE + eid   (2000..2999)
@@ -171,6 +176,7 @@ const PF_BOUNDS_ELIDED: i64   = 1
 const PF_DIV0_ELIDED: i64     = 2
 const PF_OVERFLOW_ELIDED: i64 = 4
 const PF_EXACT_DIV: i64       = 8
+const PF_MATCH_NEEDS_OCT: i64 = 16
 
 // ===========================================================================
 // 4. x86_64 Register Numbers, Condition Codes & Relocations
@@ -210,6 +216,7 @@ const RK_GLOB: i64   = 4
 const RK_DATA: i64   = 5
 const RK_FNADDR: i64 = 6
 const RK_F64: i64    = 7
+const RK_EXT_IAT: i64 = 8
 
 const HT_SIZE: i64   = 8192
 const HT_MASK: i64   = 8191
@@ -245,7 +252,10 @@ const IMP_INIT_CV: i64            = 26
 const IMP_SLEEP_CV: i64           = 27
 const IMP_WAKE_CV: i64            = 28
 const IMP_WAKE_ALL_CV: i64        = 29
-const IMP_COUNT: i64              = 30
+const IMP_SLEEP: i64              = 30
+const IMP_LOAD_LIBRARY_A: i64     = 31
+const IMP_GET_PROC_ADDR: i64      = 32
+const IMP_COUNT: i64              = 33
 
 // ===========================================================================
 // 5. Global Compiler Arenas (Reset cleanly per compilation unit!)
@@ -286,6 +296,24 @@ static mut g_const_off: Vec[i64] = 0
 static mut g_const_len: Vec[i64] = 0
 static mut g_const_val: Vec[i64] = 0
 static mut g_const_ty: Vec[i64] = 0
+static mut g_const_expr: Vec[i64] = 0
+
+// Capability-Typed Native Multi-DLL Externs (`extern "ws2_32.dll" { fn ... with net }`)
+static mut g_ext_dll_off: Vec[i64] = 0
+static mut g_ext_dll_len: Vec[i64] = 0
+static mut g_ext_fn_off: Vec[i64] = 0
+static mut g_ext_fn_len: Vec[i64] = 0
+static mut g_ext_sym_off: Vec[i64] = 0
+static mut g_ext_sym_len: Vec[i64] = 0
+static mut g_ext_dll_idx: Vec[i64] = 0
+static mut g_ext_pstart: Vec[i64] = 0
+static mut g_ext_pcount: Vec[i64] = 0
+static mut g_ext_pty: Vec[i64] = 0
+static mut g_ext_ret: Vec[i64] = 0
+static mut g_ext_is_pure: Vec[i64] = 0
+static mut g_ext_eff_start: Vec[i64] = 0
+static mut g_ext_eff_count: Vec[i64] = 0
+static mut g_ext_span: Vec[i64] = 0
 
 static mut g_glob_off: Vec[i64] = 0
 static mut g_glob_len: Vec[i64] = 0
@@ -390,6 +418,7 @@ static mut g_stat_exact_div: i64 = 0
 static mut g_stat_contracts: i64 = 0
 static mut g_stat_tailcalls: i64 = 0
 static mut g_stat_raii_drops: i64 = 0
+static mut g_stat_staged: i64 = 0
 
 static mut g_cert_kind: Vec[i64] = 0
 static mut g_cert_fn_off: Vec[i64] = 0
@@ -477,7 +506,13 @@ pub fn compiler_reset() {
     g_nk.push(0); g_na.push(0); g_nb.push(0); g_nc.push(0); g_nd.push(0); g_ne.push(0)
     g_nspan.push(0); g_nty.push(0); g_nflags.push(0); g_ch_off.push(0); g_ch_len.push(0)
 
-    g_const_off = Vec.new(); g_const_len = Vec.new(); g_const_val = Vec.new(); g_const_ty = Vec.new()
+    g_const_off = Vec.new(); g_const_len = Vec.new(); g_const_val = Vec.new(); g_const_ty = Vec.new(); g_const_expr = Vec.new()
+    g_ext_dll_off = Vec.new(); g_ext_dll_len = Vec.new()
+    g_ext_fn_off = Vec.new(); g_ext_fn_len = Vec.new()
+    g_ext_sym_off = Vec.new(); g_ext_sym_len = Vec.new()
+    g_ext_dll_idx = Vec.new(); g_ext_pstart = Vec.new(); g_ext_pcount = Vec.new(); g_ext_pty = Vec.new()
+    g_ext_ret = Vec.new(); g_ext_is_pure = Vec.new()
+    g_ext_eff_start = Vec.new(); g_ext_eff_count = Vec.new(); g_ext_span = Vec.new()
     g_glob_off = Vec.new(); g_glob_len = Vec.new(); g_glob_init = Vec.new(); g_glob_ty = Vec.new()
     g_glob_rva = Vec.new(); g_glob_is_str = Vec.new()
 
@@ -512,7 +547,7 @@ pub fn compiler_reset() {
     g_fn_contracts = Vec.new(); g_fn_eff_off = Vec.new(); g_fn_eff_len = Vec.new()
 
     g_stat_bounds = 0; g_stat_div0 = 0; g_stat_overflow = 0; g_stat_exact_div = 0
-    g_stat_contracts = 0; g_stat_tailcalls = 0; g_stat_raii_drops = 0
+    g_stat_contracts = 0; g_stat_tailcalls = 0; g_stat_raii_drops = 0; g_stat_staged = 0
     g_cert_kind = Vec.new(); g_cert_fn_off = Vec.new(); g_cert_fn_len = Vec.new(); g_cert_span = Vec.new()
     g_hover_voff = Vec.new(); g_hover_vlen = Vec.new(); g_hover_line = Vec.new()
     g_hover_lo = Vec.new(); g_hover_hi = Vec.new(); g_hover_has_lo = Vec.new(); g_hover_has_hi = Vec.new()
@@ -945,6 +980,26 @@ pub fn find_effect(off: i64, len: i64) -> i64 {
     var i: i64 = 0
     while i < g_ef_off.len() {
         if slice_eq(g_ef_off[i], g_ef_len[i], off, len) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn add_or_find_ext_dll(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_ext_dll_off.len() {
+        if slice_eq(g_ext_dll_off[i], g_ext_dll_len[i], off, len) != 0 { return i }
+        i += 1
+    }
+    let idx = g_ext_dll_off.len()
+    g_ext_dll_off.push(off); g_ext_dll_len.push(len)
+    idx
+}
+
+pub fn find_extern(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_ext_fn_off.len() {
+        if slice_eq(g_ext_fn_off[i], g_ext_fn_len[i], off, len) != 0 { return i }
         i += 1
     }
     -1

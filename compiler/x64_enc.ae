@@ -162,6 +162,11 @@ pub fn x_cmp_m8_sib_imm8(base: i64, idx: i64, imm8: i64) {
     e8(128); x_sib_base_idx(7, base, idx, 0); e8(imm8 & 255)
 }
 
+// `cmp qword ptr [base + idx * scale], reg` (REX.W 39 /r [SIB]) — 1-instruction `a[i] < pivot`!
+pub fn x_cmp_m64_sib_r(base: i64, idx: i64, scale_bits: i64, reg: i64) {
+    rex(1, reg, idx, base); e8(57); x_sib_base_idx(reg, base, idx, scale_bits)
+}
+
 // Align hot loop header to 16-byte DSB/uop-cache boundary using multi-byte NOPs!
 pub fn x_align16() {
     while (cpos() & 15) != 0 { x_nop() }
@@ -238,6 +243,7 @@ pub fn x_call_r(r: i64) { if r >= 8 { e8(65) }; e8(255); modrm_reg(2, r) }
 
 pub fn x_call_sym(sym_idx: i64) { e8(232); let p = cpos(); e32(0); add_reloc(p, RK_CALL, sym_idx) }
 pub fn x_call_iat(imp_idx: i64) { e8(255); e8(21); let p = cpos(); e32(0); add_reloc(p, RK_IAT, imp_idx) }
+pub fn x_call_ext_iat(ext_idx: i64) { e8(255); e8(21); let p = cpos(); e32(0); add_reloc(p, RK_EXT_IAT, ext_idx) }
 pub fn x_lea_iat(dst: i64, imp_idx: i64) { rex(1, dst, 0, 0); e8(141); e8(((dst & 7) << 3) | 5); let p = cpos(); e32(0); add_reloc(p, RK_IAT, imp_idx) }
 pub fn x_lea_str(dst: i64, lit_idx: i64) { rex(1, dst, 0, 0); e8(141); e8(((dst & 7) << 3) | 5); let p = cpos(); e32(0); add_reloc(p, RK_STR, lit_idx) }
 pub fn x_lea_glob(dst: i64, g_idx: i64)  { rex(1, dst, 0, 0); e8(141); e8(((dst & 7) << 3) | 5); let p = cpos(); e32(0); add_reloc(p, RK_GLOB, g_idx) }
@@ -318,6 +324,110 @@ pub fn x_cvtsi2sd_xg(xmm: i64, gpr: i64) {
 // `cvttsd2si gpr64, xmm` (F2 REX.W 0F 2C /r)
 pub fn x_cvttsd2si_gx(gpr: i64, xmm: i64) {
     e8(242); rex(1, gpr, 0, xmm); e8(15); e8(44); modrm_reg(gpr, xmm)
+}
+
+// ===========================================================================
+// 3. Direct 256-Bit AVX2 + FMA3 VEX Machine-Code Encoder (`YMM0..YMM15`)
+//    100% Pure Aether — ZERO LLVM, ZERO External Assembler!
+// ===========================================================================
+// 3-byte VEX prefix: C4 [~R ~X ~B mmmmm] [W ~vvvv L pp]
+pub fn vex3(r: i64, x: i64, b: i64, m: i64, w: i64, vvvv: i64, l: i64, pp: i64) {
+    e8(196) // 0xC4
+    var b1 = m & 31
+    if r < 8 { b1 = b1 | 128 }
+    if x < 8 { b1 = b1 | 64 }
+    if b < 8 { b1 = b1 | 32 }
+    e8(b1)
+    let b2 = ((w & 1) << 7) | (((15 - (vvvv & 15)) & 15) << 3) | ((l & 1) << 2) | (pp & 3)
+    e8(b2)
+}
+
+// `vzeroupper` (C5 F8 77) — eliminates ALL AVX<->SSE transition penalties on ABI boundaries!
+pub fn x_vzeroupper() { e8(197); e8(248); e8(119) }
+
+// 256-bit YMM packed f64x4 load/store/broadcast
+pub fn x_vmovapd_yy(dst: i64, src: i64) {
+    if dst == src { return }
+    vex3(dst, 0, src, 1, 0, 0, 1, 1); e8(40); modrm_reg(dst, src)
+}
+pub fn x_vmovupd_ym(dst: i64, base: i64, disp: i64) {
+    vex3(dst, 0, base, 1, 0, 0, 1, 1); e8(16); modrm_disp(dst, base, disp)
+}
+pub fn x_vmovupd_my(base: i64, disp: i64, src: i64) {
+    vex3(src, 0, base, 1, 0, 0, 1, 1); e8(17); modrm_disp(src, base, disp)
+}
+pub fn x_vbroadcastsd_yx(dst: i64, src_xmm: i64) {
+    vex3(dst, 0, src_xmm, 2, 0, 0, 1, 1); e8(25); modrm_reg(dst, src_xmm)
+}
+pub fn x_vbroadcastsd_ym(dst: i64, base: i64, disp: i64) {
+    vex3(dst, 0, base, 2, 0, 0, 1, 1); e8(25); modrm_disp(dst, base, disp)
+}
+pub fn x_vbroadcastsd_yrip(dst: i64, f64_idx: i64) {
+    vex3(dst, 0, 0, 2, 0, 0, 1, 1); e8(25); e8(((dst & 7) << 3) | 5)
+    let p = cpos(); e32(0); add_reloc(p, RK_F64, f64_idx)
+}
+
+// 256-bit YMM 3-operand IEEE-754 packed f64x4 arithmetic & FMA3
+pub fn x_vaddpd_yyy(d: i64, s1: i64, s2: i64) { vex3(d, 0, s2, 1, 0, s1, 1, 1); e8(88); modrm_reg(d, s2) }
+pub fn x_vsubpd_yyy(d: i64, s1: i64, s2: i64) { vex3(d, 0, s2, 1, 0, s1, 1, 1); e8(92); modrm_reg(d, s2) }
+pub fn x_vmulpd_yyy(d: i64, s1: i64, s2: i64) { vex3(d, 0, s2, 1, 0, s1, 1, 1); e8(89); modrm_reg(d, s2) }
+pub fn x_vdivpd_yyy(d: i64, s1: i64, s2: i64) { vex3(d, 0, s2, 1, 0, s1, 1, 1); e8(94); modrm_reg(d, s2) }
+pub fn x_vsqrtpd_yy(d: i64, s: i64)           { vex3(d, 0, s,  1, 0, 0,  1, 1); e8(81); modrm_reg(d, s) }
+pub fn x_vandpd_yyy(d: i64, s1: i64, s2: i64) { vex3(d, 0, s2, 1, 0, s1, 1, 1); e8(84); modrm_reg(d, s2) }
+pub fn x_vxorpd_yyy(d: i64, s1: i64, s2: i64) { vex3(d, 0, s2, 1, 0, s1, 1, 1); e8(87); modrm_reg(d, s2) }
+pub fn x_vhaddpd_yyy(d: i64, s1: i64, s2: i64){ vex3(d, 0, s2, 1, 0, s1, 1, 1); e8(124); modrm_reg(d, s2) }
+// Hardware FMA3: `d = s1 * s2 + d` (`vfmadd231pd`, W=1, m=2=0F38, L=1, pp=1=66, op=0xB8)
+pub fn x_vfmadd231pd_yyy(d: i64, s1: i64, s2: i64) {
+    vex3(d, 0, s2, 2, 1, s1, 1, 1); e8(184); modrm_reg(d, s2)
+}
+// `vcmppd d, s1, s2, imm8` (imm8: 0=EQ_OQ, 1=LT_OS, 2=LE_OS, 14=GT_OS)
+pub fn x_vcmppd_yyyi(d: i64, s1: i64, s2: i64, imm8: i64) {
+    vex3(d, 0, s2, 1, 0, s1, 1, 1); e8(194); modrm_reg(d, s2); e8(imm8 & 255)
+}
+// `vmovmskpd gpr_d, ymm_s` (extracts 4 f64 sign bits into gpr_d[3:0])
+pub fn x_vmovmskpd_gy(gpr_d: i64, ymm_s: i64) {
+    vex3(gpr_d, 0, ymm_s, 1, 0, 0, 1, 1); e8(80); modrm_reg(gpr_d, ymm_s)
+}
+// `vextractf128 xmm_d, ymm_s, imm8` (m=3=0F3A, L=1, pp=1=66, op=0x19; modrm_reg(ymm_s, xmm_d)!)
+pub fn x_vextractf128_xyi(xmm_d: i64, ymm_s: i64, imm8: i64) {
+    vex3(ymm_s, 0, xmm_d, 3, 0, 0, 1, 1); e8(25); modrm_reg(ymm_s, xmm_d); e8(imm8 & 255)
+}
+// `vaddsd xmm_d, xmm_s1, xmm_s2` (128-bit VEX scalar double)
+pub fn x_vaddsd_xxx(d: i64, s1: i64, s2: i64) {
+    vex3(d, 0, s2, 1, 0, s1, 0, 3); e8(88); modrm_reg(d, s2)
+}
+// `vsubsd` / `vmulsd` / `vdivsd` / `vsqrtsd` (3-operand non-destructive AVX scalar!)
+pub fn x_vsubsd_xxx(d: i64, s1: i64, s2: i64) { vex3(d, 0, s2, 1, 0, s1, 0, 3); e8(92); modrm_reg(d, s2) }
+pub fn x_vmulsd_xxx(d: i64, s1: i64, s2: i64) { vex3(d, 0, s2, 1, 0, s1, 0, 3); e8(89); modrm_reg(d, s2) }
+pub fn x_vdivsd_xxx(d: i64, s1: i64, s2: i64) { vex3(d, 0, s2, 1, 0, s1, 0, 3); e8(94); modrm_reg(d, s2) }
+// `vmovq gpr, xmm` / `vmovq xmm, gpr`
+pub fn x_vcvtsi2sd_xxg(d: i64, s1: i64, gpr: i64) { vex3(d, 0, gpr, 1, 1, s1, 0, 3); e8(42); modrm_reg(d, gpr) }
+pub fn x_vcvttsd2si_gx(gpr: i64, xmm: i64) { vex3(gpr, 0, xmm, 1, 1, 0, 0, 3); e8(44); modrm_reg(gpr, xmm) }
+pub fn x_vmovsd_mx(base: i64, disp: i64, src: i64) { vex3(src, 0, base, 1, 0, 0, 0, 3); e8(17); modrm_disp(src, base, disp) }
+pub fn x_vmovq_xg(xmm: i64, gpr: i64) { vex3(xmm, 0, gpr, 1, 1, 0, 0, 1); e8(110); modrm_reg(xmm, gpr) }
+// `movzx edx, dl` / `sete` for branchless byte counting
+pub fn x_sete_r8(d: i64) {
+    if d >= 4 { rex(0, 0, 0, d) }
+    e8(15); e8(148); modrm_reg(0, d)
+    rex(1, d, 0, d); e8(15); e8(182); modrm_reg(d, d)
+}
+// `cmp byte ptr [base + idx + disp8], imm8` (80 /7 [SIB + disp8] imm8) for 4× unrolled branchless counting!
+pub fn x_cmp_m8_sib_d8_imm8(base: i64, idx: i64, d8: i64, imm8: i64) {
+    if idx >= 8 || base >= 8 { rex(0, 0, idx, base) }
+    e8(128)
+    e8(64 | (7 << 3) | 4)
+    e8(((idx & 7) << 3) | (base & 7))
+    e8(d8 & 255)
+    e8(imm8 & 255)
+}
+// `mov byte ptr [base + idx + disp8], imm8` (C6 /0 [SIB + disp8] imm8)
+pub fn x_mov_mr8_sib_d8_imm8(base: i64, idx: i64, d8: i64, imm8: i64) {
+    if idx >= 8 || base >= 8 { rex(0, 0, idx, base) }
+    e8(198)
+    e8(64 | 4)
+    e8(((idx & 7) << 3) | (base & 7))
+    e8(d8 & 255)
+    e8(imm8 & 255)
 }
 
 // O(1) Hash-Indexed Symbol Table Helpers for Codegen

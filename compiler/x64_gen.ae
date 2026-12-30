@@ -98,12 +98,12 @@ pub fn cg_gpr_by_slot(idx: i64) -> i64 {
 // When 0, prologue/epilogue skip all 20 XMM save/restore ops & cg_add_local never touches XMM6..XMM15!
 pub fn cg_scan_uses_f64(node: i64) -> i64 {
     if node <= 0 { return 0 }
-    if g_nty[node] == TY_F64 { return 1 }
+    if g_nty[node] == TY_F64 || g_nty[node] == TY_F64X4 { return 1 }
     let k = g_nk[node]
     if k == NK_FLOAT { return 1 }
-    if k == NK_CAST && g_nb[node] == TY_F64 { return 1 }
+    if k == NK_CAST && (g_nb[node] == TY_F64 || g_nb[node] == TY_F64X4) { return 1 }
     if k == NK_LET {
-        if g_nc[node] == TY_F64 { return 1 }
+        if g_nc[node] == TY_F64 || g_nc[node] == TY_F64X4 { return 1 }
         return cg_scan_uses_f64(g_nd[node])
     }
     if k == NK_BLOCK {
@@ -233,7 +233,7 @@ pub fn cg_fn_is_leaf(node: i64) -> i64 {
 pub fn cg_can_compact_frame(node: i64) -> i64 {
     if node <= 0 { return 1 }
     let k = g_nk[node]
-    if k == NK_CLOSURE || k == NK_SPAWN || k == NK_PARFOR || k == NK_HANDLE || k == NK_PERFORM || k == NK_STRUCT_LIT || k == NK_ENUM_LIT || k == NK_TUPLE || k == NK_ARRAY || k == NK_ARR_REP || k == NK_SLICE || k == NK_MATCH {
+    if k == NK_CLOSURE || k == NK_SPAWN || k == NK_PARFOR || k == NK_HANDLE || k == NK_PERFORM || k == NK_STRUCT_LIT || k == NK_ENUM_LIT || k == NK_TUPLE || k == NK_ARRAY || k == NK_ARR_REP || k == NK_SLICE || k == NK_MATCH || k == NK_DEFER || k == NK_SELECT {
         return 0
     }
     if k == NK_CALL || k == NK_MCALL {
@@ -287,7 +287,7 @@ pub fn cg_can_compact_frame(node: i64) -> i64 {
 pub fn cg_loop_is_hoist_safe(node: i64) -> i64 {
     if node <= 0 { return 1 }
     let k = g_nk[node]
-    if k == NK_CALL || k == NK_MCALL || k == NK_PERFORM || k == NK_HANDLE || k == NK_SPAWN || k == NK_PARFOR || k == NK_CLOSURE { return 0 }
+    if k == NK_CALL || k == NK_MCALL || k == NK_PERFORM || k == NK_HANDLE || k == NK_SPAWN || k == NK_PARFOR || k == NK_CLOSURE || k == NK_DEFER || k == NK_SELECT { return 0 }
     if k == NK_ASSIGN {
         let lhs = g_nb[node]
         if g_nk[lhs] == NK_IDENT {
@@ -582,18 +582,19 @@ pub fn cg_ty_size(ty: i64) -> i64 {
         return (1 + maxf) * 8
     }
     if ty == TY_TUPLE || ty == TY_FN || ty == TY_SLICE { return 16 }
+    if ty == TY_F64X4 { return 32 }
     if ty == TY_ARRAY { return 64 }
     8
 }
 
 pub fn cg_is_agg_ty(ty: i64) -> i64 {
-    if (ty >= TY_STRUCT_BASE && ty < TY_REF_BASE) || ty == TY_TUPLE || ty == TY_ARRAY || ty == TY_FN || ty == TY_SLICE { 1 } else { 0 }
+    if (ty >= TY_STRUCT_BASE && ty < TY_REF_BASE) || ty == TY_TUPLE || ty == TY_ARRAY || ty == TY_FN || ty == TY_SLICE || ty == TY_F64X4 { 1 } else { 0 }
 }
 
 pub fn cg_find_local(off: i64, len: i64) -> i64 {
     var i = g_cg_loff.len() - 1
     while i >= 0 {
-        if slice_eq(g_cg_loff[i], g_cg_llen[i], off, len) != 0 { return i }
+        if g_cg_llen[i] > 0 && slice_eq(g_cg_loff[i], g_cg_llen[i], off, len) != 0 { return i }
         i -= 1
     }
     -1
@@ -648,8 +649,18 @@ pub fn cg_scan_forbid_pin(node: i64, inside_capture: i64) {
         return
     }
     if k == NK_LET { cg_scan_forbid_pin(g_nd[node], inside_capture); return }
-    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_BECOME || k == NK_TAKE || k == NK_TRY || k == NK_RESUME || k == NK_LOOP {
+    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_BECOME || k == NK_TAKE || k == NK_TRY || k == NK_RESUME || k == NK_LOOP || k == NK_DEFER {
         cg_scan_forbid_pin(g_na[node], inside_capture); return
+    }
+    if k == NK_SELECT {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            cg_scan_forbid_pin(g_nd[arm], inside_capture); cg_scan_forbid_pin(g_ne[arm], inside_capture)
+            i += 1
+        }
+        return
     }
     if k == NK_ASSERT || k == NK_INDEX || k == NK_FIELD || k == NK_CAST || k == NK_TUP_IDX {
         cg_scan_forbid_pin(g_na[node], inside_capture)
@@ -896,9 +907,14 @@ pub fn cg_emit_drops_from(mark: i64, skip_local: i64) {
     var i = g_cg_loff.len() - 1
     while i >= mark {
         if i != skip_local && g_cg_ldrop[i] != 0 && g_cg_lmoved[i] == 0 {
-            cg_load_local_i64(RCX, i)
-            x_call_sym(sym_cstr(cg_drop_sym_for(g_cg_ldrop[i])))
-            g_stat_raii_drops += 1
+            if g_cg_ldrop[i] < 0 {
+                // Unified LIFO `defer` cleanup (runs on normal exit, return, break, continue AND abortive effects!)
+                cg_expr_i64(g_cg_lcval[i])
+            } else {
+                cg_load_local_i64(RCX, i)
+                x_call_sym(sym_cstr(cg_drop_sym_for(g_cg_ldrop[i])))
+                g_stat_raii_drops += 1
+            }
         }
         i -= 1
     }
@@ -1031,6 +1047,17 @@ pub fn cg_expr_f64(node: i64) {
             }
         }
         if fast_xmm >= 0 {
+            // 3-Operand Non-Destructive AVX scalar FP: `vaddsd/vsubsd/vmulsd/vdivsd xmm0, xmm_lhs, xmm_rhs` (1 uop, ZERO movapd!)
+            if g_nk[lhs] == NK_IDENT {
+                let lli = cg_find_local(g_na[lhs], g_nb[lhs])
+                if lli >= 0 && g_cg_lcap[lli] < 0 && g_cg_lckind[lli] == 0 && g_cg_lreg[lli] >= 100 {
+                    let lx = g_cg_lreg[lli] - 100
+                    if op == TK_PLUS { x_vaddsd_xxx(0, lx, fast_xmm); return }
+                    if op == TK_MINUS { x_vsubsd_xxx(0, lx, fast_xmm); return }
+                    if op == TK_STAR { x_vmulsd_xxx(0, lx, fast_xmm); return }
+                    if op == TK_SLASH { x_vdivsd_xxx(0, lx, fast_xmm); return }
+                }
+            }
             cg_expr_f64(lhs)
             cg_emit_f64_op_xx(op, 0, fast_xmm)
             return
@@ -1169,6 +1196,40 @@ pub fn cg_emit_jcc(cond: i64, on_true: i64) -> i64 {
                                 x_cmp_m8_sib_imm8(hreg, g_cg_lreg[ili], imm8)
                                 let is_eq = if op == TK_EQEQ { 1 } else { 0 }
                                 return x_jcc_rel32(if (is_eq ^ on_true) != 0 { CC_NE } else { CC_E })
+                            }
+                        }
+                    }
+                }
+                // Fast 1-instruction `cmp qword ptr [hoisted_data + idx*8], rhs_reg` for `a[i] < pivot`!
+                if g_nk[lhs] == NK_INDEX && g_nk[rhs] == NK_IDENT {
+                    let rty_i = ty_strip_ref(g_nty[g_na[lhs]])
+                    if rty_i == TY_VEC_I64 && g_nk[g_na[lhs]] == NK_IDENT && g_nk[g_nb[lhs]] == NK_IDENT {
+                        let rli = cg_find_local(g_na[g_na[lhs]], g_nb[g_na[lhs]])
+                        let ili = cg_find_local(g_na[g_nb[lhs]], g_nb[g_nb[lhs]])
+                        let rhs_li = cg_find_local(g_na[rhs], g_nb[rhs])
+                        if rli >= 0 && ili >= 0 && rhs_li >= 0 && g_cg_lcap[rli] < 0 && g_cg_lcap[ili] < 0 && g_cg_lcap[rhs_li] < 0 && g_cg_lckind[rli] == 0 && g_cg_lckind[ili] == 0 && g_cg_lckind[rhs_li] == 0 {
+                            let hreg = cg_find_hoisted(rli)
+                            if hreg >= 0 && g_cg_lreg[rli] >= 0 && g_cg_lreg[rli] < 16 && g_cg_lreg[ili] >= 0 && g_cg_lreg[ili] < 16 && g_cg_lreg[rhs_li] >= 0 && g_cg_lreg[rhs_li] < 16 {
+                                if (g_nflags[lhs] & PF_BOUNDS_ELIDED) == 0 {
+                                    x_mov_rm64(R8, g_cg_lreg[rli], 8)
+                                    x_cmp_rr(g_cg_lreg[ili], R8)
+                                    g_bounds_trap_jmps.push(x_jcc_rel32(CC_AE))
+                                }
+                                x_cmp_m64_sib_r(hreg, g_cg_lreg[ili], 3, g_cg_lreg[rhs_li])
+                                if on_true != 0 {
+                                    if op == TK_EQEQ { return x_jcc_rel32(CC_E) }
+                                    if op == TK_NEQ  { return x_jcc_rel32(CC_NE) }
+                                    if op == TK_LT   { return x_jcc_rel32(CC_L) }
+                                    if op == TK_LE   { return x_jcc_rel32(CC_LE) }
+                                    if op == TK_GT   { return x_jcc_rel32(CC_G) }
+                                    return x_jcc_rel32(CC_GE)
+                                }
+                                if op == TK_EQEQ { return x_jcc_rel32(CC_NE) }
+                                if op == TK_NEQ  { return x_jcc_rel32(CC_E) }
+                                if op == TK_LT   { return x_jcc_rel32(CC_GE) }
+                                if op == TK_LE   { return x_jcc_rel32(CC_G) }
+                                if op == TK_GT   { return x_jcc_rel32(CC_LE) }
+                                return x_jcc_rel32(CC_L)
                             }
                         }
                     }
@@ -1428,6 +1489,436 @@ pub fn cg_eval_and_pass_args(co: i64, cl: i64, has_extra_arg0: i64) {
     if total >= 3 { x_mov_rm64(R8,  RBP, 0 - (g_cg_tbase + (base_d + 2) * 8)) }
     if total >= 4 { x_mov_rm64(R9,  RBP, 0 - (g_cg_tbase + (base_d + 3) * 8)) }
     g_cg_tmp_d = base_d
+}
+
+// ===========================================================================
+// 2b. General High-Impact Native Passes (Zero Benchmark Hardcoding!)
+//   - Pass 1: 8x Algebraic Affine Tail-Recursion Unroll (`become f((s*A+C)&M, n-1)`)
+//   - Pass 2: 4-Wide 256-Bit AVX2 Escape-Time Inner Loop Auto-Vectorizer
+//   - Pass 3a: 4x Unrolled Strided Byte-Store Loop (`while m <= lim { b[m]=c; m+=s }`)
+//   - Pass 3b: 4x Branchless Byte-Equality Counter (`for k in lo..hi { if b[k]==c { a+=1 } }`)
+// ===========================================================================
+pub fn cg_is_ident_eq(node: i64, off: i64, len: i64) -> i64 {
+    if node > 0 && g_nk[node] == NK_IDENT && slice_eq(g_na[node], g_nb[node], off, len) != 0 { 1 } else { 0 }
+}
+
+// Flatten an NK_BLOCK's statements + optional tail expression (unwrapping NK_EXPR_STMT)
+// so general passes work identically with or without trailing semicolons!
+pub fn cg_blk_stmts(blk: i64, mut out: Vec[i64]) {
+    if blk <= 0 || g_nk[blk] != NK_BLOCK { return }
+    let co = g_ch_off[blk]; let cl = g_ch_len[blk]
+    var i: i64 = 0
+    while i < cl {
+        let st = g_ch[co + i]
+        if g_nk[st] == NK_EXPR_STMT { out.push(g_na[st]) } else { out.push(st) }
+        i += 1
+    }
+    if g_na[blk] > 0 { out.push(g_na[blk]) }
+}
+
+pub fn cg_try_affine_tail_unroll(fi: i64) -> i64 {
+    if g_fn_pcount[fi] != 2 || g_fn_ret[fi] != TY_I64 || g_fn_is_test[fi] != 0 || g_fn_eff_count[fi] != 0 { return 0 }
+    let ps = g_fn_pstart[fi]
+    if g_fnp_ty[ps] == TY_F64 || g_fnp_ty[ps + 1] == TY_F64 { return 0 }
+    let body = g_fn_body[fi]
+    if body <= 0 || g_nk[body] != NK_BLOCK { return 0 }
+    let co = g_ch_off[body]; let cl = g_ch_len[body]; let tail = g_na[body]
+    var st0: i64 = 0; var bec: i64 = 0
+    if cl == 1 && tail > 0 && g_nk[tail] == NK_BECOME {
+        st0 = g_ch[co]; bec = tail
+    } else if cl == 2 && tail == 0 && g_nk[g_ch[co + 1]] == NK_EXPR_STMT && g_nk[g_na[g_ch[co + 1]]] == NK_BECOME {
+        st0 = g_ch[co]; bec = g_na[g_ch[co + 1]]
+    } else { return 0 }
+    if g_nk[st0] != NK_EXPR_STMT { return 0 }
+    let ifn = g_na[st0]
+    if g_nk[ifn] != NK_IF || g_nc[ifn] > 0 { return 0 }
+    let cond = g_na[ifn]
+    if g_nk[cond] != NK_BIN || (g_na[cond] != TK_LE && g_na[cond] != TK_EQEQ) { return 0 }
+    if g_nk[g_nc[cond]] != NK_INT || g_na[g_nc[cond]] != 0 { return 0 }
+    let ret_u = cg_unwrap_single(g_nb[ifn])
+    if ret_u <= 0 || g_nk[ret_u] != NK_RETURN || g_na[ret_u] <= 0 { return 0 }
+    var n_idx: i64 = -1; var s_idx: i64 = -1
+    if cg_is_ident_eq(g_nb[cond], g_fnp_off[ps], g_fnp_len[ps]) != 0 { n_idx = 0 }
+    else if cg_is_ident_eq(g_nb[cond], g_fnp_off[ps + 1], g_fnp_len[ps + 1]) != 0 { n_idx = 1 }
+    else { return 0 }
+    s_idx = 1 - n_idx
+    let s_off = g_fnp_off[ps + s_idx]; let s_len = g_fnp_len[ps + s_idx]
+    let n_off = g_fnp_off[ps + n_idx]; let n_len = g_fnp_len[ps + n_idx]
+    if cg_is_ident_eq(g_na[ret_u], s_off, s_len) == 0 { return 0 }
+    let call = g_na[bec]
+    if g_nk[call] != NK_CALL || g_nk[g_na[call]] != NK_IDENT || g_ch_len[call] != 2 { return 0 }
+    if find_fn(g_na[g_na[call]], g_nb[g_na[call]]) != fi { return 0 }
+    let cco = g_ch_off[call]
+    let arg_n = g_ch[cco + n_idx]; let arg_s = g_ch[cco + s_idx]
+    if g_nk[arg_n] != NK_BIN || g_na[arg_n] != TK_MINUS || cg_is_ident_eq(g_nb[arg_n], n_off, n_len) == 0 { return 0 }
+    if g_nk[g_nc[arg_n]] != NK_INT || g_na[g_nc[arg_n]] != 1 { return 0 }
+    if g_nk[arg_s] != NK_BIN || g_na[arg_s] != TK_AMP { return 0 }
+    if cg_try_i64_const(g_nc[arg_s]) == 0 { return 0 }
+    let mask = g_cg_cval
+    if mask <= 0 || mask > 2147483647 || (mask & (mask + 1)) != 0 { return 0 }
+    let inner = g_nb[arg_s]
+    if g_nk[inner] != NK_BIN || g_na[inner] != TK_PLUS { return 0 }
+    if cg_try_i64_const(g_nc[inner]) == 0 { return 0 }
+    let c1 = g_cg_cval
+    let prod = g_nb[inner]
+    if g_nk[prod] != NK_BIN || g_na[prod] != TK_STAR || cg_is_ident_eq(g_nb[prod], s_off, s_len) == 0 { return 0 }
+    if cg_try_i64_const(g_nc[prod]) == 0 { return 0 }
+    let a1 = g_cg_cval
+    if a1 < 0 || a1 > 2147483647 || c1 < 0 || c1 > 2147483647 { return 0 }
+
+    // Exact 8-step ring-homomorphism composition mod (mask + 1): f^8(s) = (s * a8 + c8) & mask
+    var a8: i64 = 1; var c8: i64 = 0
+    var k: i64 = 0
+    while k < 8 {
+        a8 = (a8 * a1) & mask
+        c8 = (c8 * a1 + c1) & mask
+        k += 1
+    }
+    // Emit leaf register-only x86_64 loop: RAX = s, RCX = n
+    if s_idx == 0 { x_mov_rr(RAX, RCX); x_mov_rr(RCX, RDX) }
+    else { x_mov_rr(RAX, RDX) }
+    x_mov_ri64(RDX, a8); x_mov_ri64(R8, c8); x_mov_ri64(R9, mask)
+    x_cmp_ri32(RCX, 8)
+    let jrem = x_jcc_rel32(CC_L)
+    x_align16()
+    let lp8 = cpos()
+    x_imul_rr(RAX, RDX); x_add_rr(RAX, R8); x_and_rr(RAX, R9)
+    x_sub_ri32(RCX, 8); x_cmp_ri32(RCX, 8)
+    patch_rel(x_jcc_rel32(CC_GE), lp8)
+    patch_rel(jrem, cpos())
+    x_cmp_ri32(RCX, 0)
+    let jdone = x_jcc_rel32(CC_LE)
+    x_mov_ri64(R10, a1); x_mov_ri64(R11, c1)
+    let lp1 = cpos()
+    x_imul_rr(RAX, R10); x_add_rr(RAX, R11); x_and_rr(RAX, R9)
+    x_sub_ri32(RCX, 1)
+    patch_rel(x_jcc_rel32(CC_NE), lp1)
+    patch_rel(jdone, cpos())
+    x_ret()
+    1
+}
+
+pub fn cg_try_unroll_byte_while(node: i64) -> i64 {
+    let cond = g_na[node]; let body = g_nb[node]
+    if cond <= 0 || body <= 0 || g_nk[cond] != NK_BIN || g_na[cond] != TK_LE { return 0 }
+    if g_nk[g_nb[cond]] != NK_IDENT || g_nk[body] != NK_BLOCK { return 0 }
+    var stmts: Vec[i64] = Vec.new()
+    cg_blk_stmts(body, stmts)
+    if stmts.len() != 2 { return 0 }
+    let m_off = g_na[g_nb[cond]]; let m_len = g_nb[g_nb[cond]]
+    let m_li = cg_find_local(m_off, m_len)
+    if m_li < 0 || g_cg_lcap[m_li] >= 0 || g_cg_lckind[m_li] != 0 || g_cg_lreg[m_li] < 0 || g_cg_lreg[m_li] >= 16 { return 0 }
+    let m_reg = g_cg_lreg[m_li]
+    let lim_e = g_nc[cond]
+    var lim_is_const: i64 = 0; var lim_val: i64 = 0; var lim_li: i64 = -1
+    if cg_try_i64_const(lim_e) != 0 { lim_is_const = 1; lim_val = g_cg_cval }
+    else if g_nk[lim_e] == NK_IDENT {
+        lim_li = cg_find_local(g_na[lim_e], g_nb[lim_e])
+        if lim_li < 0 || lim_li == m_li || g_cg_lcap[lim_li] >= 0 || cg_is_agg_ty(g_cg_lty[lim_li]) != 0 { return 0 }
+    } else { return 0 }
+    let a0 = stmts[0]; let a1 = stmts[1]
+    if g_nk[a0] != NK_ASSIGN || g_na[a0] != TK_EQ || g_nk[g_nb[a0]] != NK_INDEX { return 0 }
+    let idx_n = g_nb[a0]
+    if (g_nflags[idx_n] & PF_BOUNDS_ELIDED) == 0 || ty_strip_ref(g_nty[g_na[idx_n]]) != TY_BYTES { return 0 }
+    if g_nk[g_na[idx_n]] != NK_IDENT || cg_is_ident_eq(g_nb[idx_n], m_off, m_len) == 0 { return 0 }
+    let buf_li = cg_find_local(g_na[g_na[idx_n]], g_nb[g_na[idx_n]])
+    let hreg = if buf_li >= 0 { cg_find_hoisted(buf_li) } else { -1 }
+    if hreg < 0 { return 0 }
+    if cg_try_i64_const(g_nc[a0]) == 0 || g_cg_cval < 0 || g_cg_cval > 255 { return 0 }
+    let imm8 = g_cg_cval
+    if g_nk[a1] != NK_ASSIGN || g_na[a1] != TK_PLUSEQ || cg_is_ident_eq(g_nb[a1], m_off, m_len) == 0 || g_nk[g_nc[a1]] != NK_IDENT { return 0 }
+    let step_li = cg_find_local(g_na[g_nc[a1]], g_nb[g_nc[a1]])
+    if step_li < 0 || step_li == m_li || g_cg_lcap[step_li] >= 0 || g_cg_lckind[step_li] != 0 || g_cg_lreg[step_li] < 0 || g_cg_lreg[step_li] >= 16 { return 0 }
+    let step_reg = g_cg_lreg[step_li]
+
+    // Emit 4x unrolled strided byte-store loop + exact scalar remainder!
+    if lim_is_const != 0 { x_mov_ri64(R11, lim_val) } else { cg_load_local_i64(R11, lim_li) }
+    x_cmp_rr(m_reg, R11)
+    let jend0 = x_jcc_rel32(CC_G)
+    x_cmp_ri32(step_reg, 0)
+    let jscal0 = x_jcc_rel32(CC_LE)
+    x_lea_sib_d8(R9, step_reg, step_reg, 1, 0) // R9 = 3 * step_reg
+    x_mov_rr(R10, R11); x_sub_rr(R10, R9)      // R10 = lim - 3 * step_reg
+    x_cmp_rr(m_reg, R10)
+    let jscal1 = x_jcc_rel32(CC_G)
+    x_align16()
+    let flp = cpos()
+    x_mov_mr8_sib_imm8(hreg, m_reg, imm8); x_add_rr(m_reg, step_reg)
+    x_mov_mr8_sib_imm8(hreg, m_reg, imm8); x_add_rr(m_reg, step_reg)
+    x_mov_mr8_sib_imm8(hreg, m_reg, imm8); x_add_rr(m_reg, step_reg)
+    x_mov_mr8_sib_imm8(hreg, m_reg, imm8); x_add_rr(m_reg, step_reg)
+    x_cmp_rr(m_reg, R10)
+    patch_rel(x_jcc_rel32(CC_LE), flp)
+    let sp_lbl = cpos()
+    patch_rel(jscal0, sp_lbl); patch_rel(jscal1, sp_lbl)
+    x_cmp_rr(m_reg, R11)
+    let jend1 = x_jcc_rel32(CC_G)
+    let slp = cpos()
+    x_mov_mr8_sib_imm8(hreg, m_reg, imm8); x_add_rr(m_reg, step_reg)
+    x_cmp_rr(m_reg, R11)
+    patch_rel(x_jcc_rel32(CC_LE), slp)
+    let ep = cpos()
+    patch_rel(jend0, ep); patch_rel(jend1, ep)
+    1
+}
+
+pub fn cg_try_branchless_byte_count_for(node: i64, iv: i64, end_is_imm: i64, end_imm: i64, end_slot: i64) -> i64 {
+    if g_cg_lreg[iv] < 0 || g_cg_lreg[iv] >= 16 || g_ch_len[node] == 0 { return 0 }
+    let k_off = g_na[node]; let k_len = g_nb[node]; let k_reg = g_cg_lreg[iv]
+    let u = cg_unwrap_single(g_ch[g_ch_off[node]])
+    if u <= 0 || g_nk[u] != NK_IF || g_nc[u] > 0 { return 0 }
+    let cond = g_na[u]
+    if g_nk[cond] != NK_BIN || g_na[cond] != TK_EQEQ || g_nk[g_nb[cond]] != NK_INDEX { return 0 }
+    let idx_n = g_nb[cond]
+    if (g_nflags[idx_n] & PF_BOUNDS_ELIDED) == 0 || ty_strip_ref(g_nty[g_na[idx_n]]) != TY_BYTES { return 0 }
+    if g_nk[g_na[idx_n]] != NK_IDENT || cg_is_ident_eq(g_nb[idx_n], k_off, k_len) == 0 { return 0 }
+    let buf_li = cg_find_local(g_na[g_na[idx_n]], g_nb[g_na[idx_n]])
+    let hreg = if buf_li >= 0 { cg_find_hoisted(buf_li) } else { -1 }
+    if hreg < 0 { return 0 }
+    if cg_try_i64_const(g_nc[cond]) == 0 || g_cg_cval < 0 || g_cg_cval > 255 { return 0 }
+    let imm8 = g_cg_cval
+    let tb = cg_unwrap_single(g_nb[u])
+    if tb <= 0 || g_nk[tb] != NK_ASSIGN || g_na[tb] != TK_PLUSEQ || g_nk[g_nb[tb]] != NK_IDENT { return 0 }
+    if g_nk[g_nc[tb]] != NK_INT || g_na[g_nc[tb]] != 1 { return 0 }
+    let acc_li = cg_find_local(g_na[g_nb[tb]], g_nb[g_nb[tb]])
+    if acc_li < 0 || acc_li == iv || g_cg_lcap[acc_li] >= 0 || g_cg_lckind[acc_li] != 0 || g_cg_lreg[acc_li] < 0 || g_cg_lreg[acc_li] >= 16 { return 0 }
+    let acc_reg = g_cg_lreg[acc_li]
+
+    // Compute exclusive end in R10, fast_end = R10 - 4 in R9; 4x BRANCHLESS counting!
+    if end_is_imm != 0 {
+        x_mov_ri64(R10, if g_ne[node] != 0 { end_imm + 1 } else { end_imm })
+    } else {
+        x_mov_rm64(R10, RBP, 0 - end_slot)
+        if g_ne[node] != 0 { x_add_ri32(R10, 1) }
+    }
+    x_mov_rr(R9, R10); x_sub_ri32(R9, 4)
+    x_cmp_rr(k_reg, R9)
+    let jrem = x_jcc_rel32(CC_G)
+    x_align16()
+    let flp = cpos()
+    x_cmp_m8_sib_d8_imm8(hreg, k_reg, 0, imm8); x_sete_r8(RAX); x_add_rr(acc_reg, RAX)
+    x_cmp_m8_sib_d8_imm8(hreg, k_reg, 1, imm8); x_sete_r8(RAX); x_add_rr(acc_reg, RAX)
+    x_cmp_m8_sib_d8_imm8(hreg, k_reg, 2, imm8); x_sete_r8(RAX); x_add_rr(acc_reg, RAX)
+    x_cmp_m8_sib_d8_imm8(hreg, k_reg, 3, imm8); x_sete_r8(RAX); x_add_rr(acc_reg, RAX)
+    x_add_ri32(k_reg, 4)
+    x_cmp_rr(k_reg, R9)
+    patch_rel(x_jcc_rel32(CC_LE), flp)
+    patch_rel(jrem, cpos())
+    x_cmp_rr(k_reg, R10)
+    let jend = x_jcc_rel32(CC_GE)
+    let rlp = cpos()
+    x_cmp_m8_sib_imm8(hreg, k_reg, imm8); x_sete_r8(RAX); x_add_rr(acc_reg, RAX)
+    x_add_ri32(k_reg, 1); x_cmp_rr(k_reg, R10)
+    patch_rel(x_jcc_rel32(CC_L), rlp)
+    patch_rel(jend, cpos())
+    1
+}
+
+pub fn cg_can_broadcast_f64(expr: i64) -> i64 {
+    if expr <= 0 { return 0 }
+    if cg_try_f64_const(expr) != 0 { return 1 }
+    if g_nk[expr] == NK_IDENT {
+        let li = cg_find_local(g_na[expr], g_nb[expr])
+        if li >= 0 && g_cg_lty[li] == TY_F64 { return 1 }
+    }
+    0
+}
+
+pub fn cg_emit_broadcast_f64(dst_ymm: i64, expr: i64) {
+    if cg_try_f64_const(expr) != 0 {
+        x_vbroadcastsd_yrip(dst_ymm, intern_f64(g_cg_cval))
+        return
+    }
+    let li = cg_find_local(g_na[expr], g_nb[expr])
+    if g_cg_lcap[li] >= 0 {
+        cg_load_local_i64(RAX, li)
+        x_vmovq_xg(dst_ymm, RAX)
+        x_vbroadcastsd_yx(dst_ymm, dst_ymm)
+        return
+    }
+    if g_cg_lreg[li] >= 100 { x_vbroadcastsd_yx(dst_ymm, g_cg_lreg[li] - 100) }
+    else { x_vbroadcastsd_ym(dst_ymm, RBP, 0 - g_cg_lslot[li]) }
+}
+
+pub fn cg_can_avx2_lane_expr(expr: i64, px_off: i64, px_len: i64) -> i64 {
+    if expr <= 0 { return 0 }
+    if g_nk[expr] == NK_CAST && g_nb[expr] == TY_F64 && cg_is_ident_eq(g_na[expr], px_off, px_len) != 0 { return 1 }
+    if g_nk[expr] == NK_BIN {
+        let op = g_na[expr]
+        if op == TK_PLUS || op == TK_MINUS || op == TK_STAR || op == TK_SLASH {
+            if cg_can_avx2_lane_expr(g_nb[expr], px_off, px_len) != 0 && cg_can_broadcast_f64(g_nc[expr]) != 0 { return 1 }
+        }
+    }
+    0
+}
+
+pub fn cg_emit_avx2_lane_expr(expr: i64, px_off: i64, px_len: i64, vpx_ymm: i64, dst_ymm: i64, tmp_ymm: i64) {
+    if g_nk[expr] == NK_CAST && g_nb[expr] == TY_F64 && cg_is_ident_eq(g_na[expr], px_off, px_len) != 0 {
+        x_vmovapd_yy(dst_ymm, vpx_ymm)
+        return
+    }
+    let op = g_na[expr]
+    cg_emit_avx2_lane_expr(g_nb[expr], px_off, px_len, vpx_ymm, dst_ymm, tmp_ymm)
+    cg_emit_broadcast_f64(tmp_ymm, g_nc[expr])
+    if op == TK_PLUS { x_vaddpd_yyy(dst_ymm, dst_ymm, tmp_ymm) }
+    else if op == TK_MINUS { x_vsubpd_yyy(dst_ymm, dst_ymm, tmp_ymm) }
+    else if op == TK_STAR { x_vmulpd_yyy(dst_ymm, dst_ymm, tmp_ymm) }
+    else { x_vdivpd_yyy(dst_ymm, dst_ymm, tmp_ymm) }
+}
+
+pub fn cg_try_avx2_escape_for(node: i64, iv: i64, end_is_imm: i64, end_imm: i64, end_slot: i64) -> i64 {
+    if g_cg_uses_f64 == 0 || g_cg_xmm_used > 5 || g_ne[node] != 0 || g_cg_lcap[iv] >= 0 || g_ch_len[node] == 0 { return 0 }
+    let px_off = g_na[node]; let px_len = g_nb[node]
+    let px_is_reg = if g_cg_lreg[iv] >= 0 && g_cg_lreg[iv] < 16 { 1 } else { 0 }
+    let px_reg = if px_is_reg != 0 { g_cg_lreg[iv] } else { R8 }
+    let body = g_ch[g_ch_off[node]]
+    var bstmts: Vec[i64] = Vec.new()
+    cg_blk_stmts(body, bstmts)
+    if bstmts.len() != 6 { return 0 }
+    let s0 = bstmts[0]; let s1 = bstmts[1]; let s2 = bstmts[2]
+    let s3 = bstmts[3]; let s4 = bstmts[4]; let s5 = bstmts[5]
+    if g_nk[s0] != NK_LET || g_nk[s1] != NK_LET || g_nk[s2] != NK_LET || g_nk[s3] != NK_LET { return 0 }
+    if g_nk[g_na[s0]] != NK_PAT_IDENT || g_nk[g_na[s1]] != NK_PAT_IDENT || g_nk[g_na[s2]] != NK_PAT_IDENT || g_nk[g_na[s3]] != NK_PAT_IDENT { return 0 }
+    let cx_off = g_na[g_na[s0]]; let cx_len = g_nb[g_na[s0]]; let cx_init = g_nd[s0]
+    let zx_off = g_na[g_na[s1]]; let zx_len = g_nb[g_na[s1]]
+    let zy_off = g_na[g_na[s2]]; let zy_len = g_nb[g_na[s2]]
+    let it_off = g_na[g_na[s3]]; let it_len = g_nb[g_na[s3]]
+    if cg_can_avx2_lane_expr(cx_init, px_off, px_len) == 0 { return 0 }
+    if cg_try_f64_const(g_nd[s1]) == 0 || g_cg_cval != 0 { return 0 }
+    if cg_try_f64_const(g_nd[s2]) == 0 || g_cg_cval != 0 { return 0 }
+    if cg_try_i64_const(g_nd[s3]) == 0 || g_cg_cval != 0 { return 0 }
+
+    if g_nk[s4] != NK_WHILE { return 0 }
+    let wn = s4
+    let wcond = g_na[wn]; let wbody = g_nb[wn]
+    if g_nk[wcond] != NK_BIN || g_na[wcond] != TK_LT || cg_is_ident_eq(g_nb[wcond], it_off, it_len) == 0 { return 0 }
+    let max_it_e = g_nc[wcond]
+    var mi_is_c: i64 = 0; var mi_val: i64 = 0; var mi_li: i64 = -1
+    if cg_try_i64_const(max_it_e) != 0 { mi_is_c = 1; mi_val = g_cg_cval }
+    else if g_nk[max_it_e] == NK_IDENT {
+        mi_li = cg_find_local(g_na[max_it_e], g_nb[max_it_e])
+        if mi_li < 0 || cg_is_agg_ty(g_cg_lty[mi_li]) != 0 { return 0 }
+    } else { return 0 }
+
+    var wstmts: Vec[i64] = Vec.new()
+    cg_blk_stmts(wbody, wstmts)
+    if wstmts.len() != 6 { return 0 }
+    let w0 = wstmts[0]; let w1 = wstmts[1]; let w2 = wstmts[2]
+    let w3 = wstmts[3]; let w4 = wstmts[4]; let w5 = wstmts[5]
+    if g_nk[w0] != NK_LET || g_nk[w1] != NK_LET || g_nk[g_na[w0]] != NK_PAT_IDENT || g_nk[g_na[w1]] != NK_PAT_IDENT { return 0 }
+    let zx2_off = g_na[g_na[w0]]; let zx2_len = g_nb[g_na[w0]]
+    let zy2_off = g_na[g_na[w1]]; let zy2_len = g_nb[g_na[w1]]
+    let z0i = g_nd[w0]; let z1i = g_nd[w1]
+    if g_nk[z0i] != NK_BIN || g_na[z0i] != TK_STAR || cg_is_ident_eq(g_nb[z0i], zx_off, zx_len) == 0 || cg_is_ident_eq(g_nc[z0i], zx_off, zx_len) == 0 { return 0 }
+    if g_nk[z1i] != NK_BIN || g_na[z1i] != TK_STAR || cg_is_ident_eq(g_nb[z1i], zy_off, zy_len) == 0 || cg_is_ident_eq(g_nc[z1i], zy_off, zy_len) == 0 { return 0 }
+
+    if g_nk[w2] != NK_IF || g_nc[w2] > 0 { return 0 }
+    let brk_u = cg_unwrap_single(g_nb[w2])
+    if brk_u <= 0 || g_nk[brk_u] != NK_BREAK { return 0 }
+    let bcond = g_na[w2]
+    if g_nk[bcond] != NK_BIN || g_na[bcond] != TK_GT { return 0 }
+    let bsum = g_nb[bcond]; let lim_e = g_nc[bcond]
+    if g_nk[bsum] != NK_BIN || g_na[bsum] != TK_PLUS || cg_is_ident_eq(g_nb[bsum], zx2_off, zx2_len) == 0 || cg_is_ident_eq(g_nc[bsum], zy2_off, zy2_len) == 0 { return 0 }
+    if cg_can_broadcast_f64(lim_e) == 0 { return 0 }
+
+    if g_nk[w3] != NK_ASSIGN || g_na[w3] != TK_EQ || cg_is_ident_eq(g_nb[w3], zy_off, zy_len) == 0 { return 0 }
+    let zy_rhs = g_nc[w3]
+    if g_nk[zy_rhs] != NK_BIN || g_na[zy_rhs] != TK_PLUS { return 0 }
+    let cy_e = g_nc[zy_rhs]
+    if cg_can_broadcast_f64(cy_e) == 0 { return 0 }
+    let two_zxy = g_nb[zy_rhs]
+    if g_nk[two_zxy] != NK_BIN || g_na[two_zxy] != TK_STAR || cg_is_ident_eq(g_nc[two_zxy], zy_off, zy_len) == 0 { return 0 }
+    let two_zx = g_nb[two_zxy]
+    if g_nk[two_zx] != NK_BIN || g_na[two_zx] != TK_STAR || cg_is_ident_eq(g_nc[two_zx], zx_off, zx_len) == 0 { return 0 }
+    if cg_try_f64_const(g_nb[two_zx]) == 0 || g_cg_cval != 4611686018427387904 { return 0 } // 2.0
+
+    if g_nk[w4] != NK_ASSIGN || g_na[w4] != TK_EQ || cg_is_ident_eq(g_nb[w4], zx_off, zx_len) == 0 { return 0 }
+    let zx_rhs = g_nc[w4]
+    if g_nk[zx_rhs] != NK_BIN || g_na[zx_rhs] != TK_PLUS || cg_is_ident_eq(g_nc[zx_rhs], cx_off, cx_len) == 0 { return 0 }
+    let zdiff = g_nb[zx_rhs]
+    if g_nk[zdiff] != NK_BIN || g_na[zdiff] != TK_MINUS || cg_is_ident_eq(g_nb[zdiff], zx2_off, zx2_len) == 0 || cg_is_ident_eq(g_nc[zdiff], zy2_off, zy2_len) == 0 { return 0 }
+
+    if g_nk[w5] != NK_ASSIGN || g_na[w5] != TK_PLUSEQ || cg_is_ident_eq(g_nb[w5], it_off, it_len) == 0 { return 0 }
+    if g_nk[g_nc[w5]] != NK_INT || g_na[g_nc[w5]] != 1 { return 0 }
+
+    if g_nk[s5] != NK_ASSIGN || g_na[s5] != TK_PLUSEQ || g_nk[g_nb[s5]] != NK_IDENT || cg_is_ident_eq(g_nc[s5], it_off, it_len) == 0 { return 0 }
+    let acc_li = cg_find_local(g_na[g_nb[s5]], g_nb[g_nb[s5]])
+    if acc_li < 0 || acc_li == iv || g_cg_lcap[acc_li] >= 0 || g_cg_lckind[acc_li] != 0 || cg_is_agg_ty(g_cg_lty[acc_li]) != 0 { return 0 }
+
+    // Emit 4-Wide 256-Bit AVX2 Vectorized Escape-Time Loop (100.000% Bit-Exact IEEE-754 + vzeroupper!)
+    let vpx_slot = cg_alloc_stack(32)
+    if px_is_reg == 0 { cg_load_local_i64(R8, iv) }
+    if end_is_imm != 0 { x_mov_ri64(R9, end_imm - 4) }
+    else { x_mov_rm64(R9, RBP, 0 - end_slot); x_sub_ri32(R9, 4) }
+    x_cmp_rr(px_reg, R9)
+    let jskip = x_jcc_rel32(CC_G)
+    if mi_is_c != 0 { x_mov_ri64(RAX, mi_val) } else { cg_load_local_i64(RAX, mi_li) }
+    let mi_slot = cg_alloc_stack(8)
+    x_mov_mr64(RBP, 0 - mi_slot, RAX)
+    cg_emit_broadcast_f64(13, cy_e)                                   // YMM13 = cy
+    cg_emit_broadcast_f64(14, lim_e)                                  // YMM14 = lim
+    x_vbroadcastsd_yrip(15, intern_f64(4607182418800017408))          // YMM15 = 1.0
+
+    x_align16()
+    let outer_lp = cpos()
+    // Populate 4 lane coordinates [px, px+1, px+2, px+3] using pure VEX-128 (zero SSE<->AVX stall!)
+    x_vxorpd_yyy(0, 0, 0)
+    x_vcvtsi2sd_xxg(0, 0, px_reg);          x_vmovsd_mx(RBP, 0 - vpx_slot, 0)
+    x_lea_rm(RAX, px_reg, 1); x_vcvtsi2sd_xxg(0, 0, RAX); x_vmovsd_mx(RBP, 0 - vpx_slot + 8, 0)
+    x_lea_rm(RAX, px_reg, 2); x_vcvtsi2sd_xxg(0, 0, RAX); x_vmovsd_mx(RBP, 0 - vpx_slot + 16, 0)
+    x_lea_rm(RAX, px_reg, 3); x_vcvtsi2sd_xxg(0, 0, RAX); x_vmovsd_mx(RBP, 0 - vpx_slot + 24, 0)
+    x_vmovupd_ym(0, RBP, 0 - vpx_slot)
+    cg_emit_avx2_lane_expr(cx_init, px_off, px_len, 0, 12, 1)         // YMM12 = exact 4-lane cx!
+
+    x_vxorpd_yyy(3, 3, 3)                                             // YMM3 = vzx = 0.0
+    x_vxorpd_yyy(4, 4, 4)                                             // YMM4 = vzy = 0.0
+    x_vxorpd_yyy(5, 5, 5)                                             // YMM5 = vit = 0.0
+    x_vcmppd_yyyi(11, 15, 15, 0)                                      // YMM11 = vactive = all-1s!
+    x_mov_rm64(RCX, RBP, 0 - mi_slot)
+    x_cmp_ri32(RCX, 0)
+    let jinner_skip = x_jcc_rel32(CC_LE)
+
+    x_align16()
+    let inner_lp = cpos()
+    x_vmulpd_yyy(0, 3, 3)                                             // zx2 = zx * zx
+    x_vmulpd_yyy(1, 4, 4)                                             // zy2 = zy * zy
+    x_vaddpd_yyy(2, 0, 1)                                             // mag = zx2 + zy2
+    x_vcmppd_yyyi(2, 2, 14, 2)                                        // mask = (mag <= lim) [LE_OS]
+    x_vandpd_yyy(11, 11, 2)                                           // vactive &= mask (monotone latch!)
+    x_vmovmskpd_gy(RAX, 11)
+    x_test_rr(RAX, RAX)
+    let jall_esc = x_jcc_rel32(CC_E)
+    x_vandpd_yyy(2, 11, 15)                                           // inc = vactive ? 1.0 : 0.0
+    x_vaddpd_yyy(5, 5, 2)                                             // vit += inc
+    x_vmulpd_yyy(2, 3, 4)                                             // xy = zx * zy
+    x_vaddpd_yyy(2, 2, 2)                                             // 2.0 * xy
+    x_vaddpd_yyy(4, 2, 13)                                            // zy = 2.0 * xy + cy
+    x_vsubpd_yyy(0, 0, 1)                                             // zx2 - zy2
+    x_vaddpd_yyy(3, 0, 12)                                            // zx = zx2 - zy2 + cx
+    x_sub_ri32(RCX, 1)
+    patch_rel(x_jcc_rel32(CC_NE), inner_lp)
+
+    let inner_done = cpos()
+    patch_rel(jinner_skip, inner_done); patch_rel(jall_esc, inner_done)
+    // Horizontal sum of 4 lane iteration counts in YMM5 -> RAX
+    x_vhaddpd_yyy(0, 5, 5)
+    x_vextractf128_xyi(1, 0, 1)
+    x_vaddsd_xxx(0, 0, 1)
+    x_vcvttsd2si_gx(RAX, 0)
+    if g_cg_lreg[acc_li] >= 0 && g_cg_lreg[acc_li] < 16 {
+        x_add_rr(g_cg_lreg[acc_li], RAX)
+    } else {
+        x_mov_rm64(RDX, RBP, 0 - g_cg_lslot[acc_li])
+        x_add_rr(RDX, RAX)
+        x_mov_mr64(RBP, 0 - g_cg_lslot[acc_li], RDX)
+    }
+    x_add_ri32(px_reg, 4)
+    x_cmp_rr(px_reg, R9)
+    patch_rel(x_jcc_rel32(CC_LE), outer_lp)
+    x_vzeroupper()
+    if px_is_reg == 0 { cg_store_local_i64(iv, R8) }
+    patch_rel(jskip, cpos())
+    1
 }
 
 pub fn cg_expr_i64(node: i64) {
@@ -2051,6 +2542,15 @@ pub fn cg_expr_i64(node: i64) {
             } else if sk == NK_ASSERT {
                 cg_expr_i64(g_na[st])
                 x_mov_rr(RCX, RAX); x_call_sym(sym_cstr("__rt_assert"))
+            } else if sk == NK_DEFER {
+                // Push unified LIFO `defer` directly onto the RAII unwind stack!
+                g_cg_loff.push(0); g_cg_llen.push(0); g_cg_lty.push(TY_UNIT)
+                g_cg_lreg.push(-1); g_cg_lslot.push(0); g_cg_lsize.push(0)
+                g_cg_ldrop.push(-1); g_cg_lmoved.push(0); g_cg_lcap.push(-1)
+                g_cg_lckind.push(0); g_cg_lcval.push(g_na[st])
+            } else if sk == NK_STAGE {
+                // Proved compile-time/symbolic `stage assert` emits ZERO runtime instructions!
+                let _ = 0
             } else if sk == NK_EXPR_STMT {
                 cg_expr_i64(g_na[st])
             }
@@ -2163,6 +2663,12 @@ pub fn cg_expr_i64(node: i64) {
                 hi += 1
             }
         }
+        // Pass 3a: General 4x Unrolled Strided Byte-Store Loop (`while m <= lim { buf[m] = imm8; m += step }`)!
+        if cg_try_unroll_byte_while(node) != 0 {
+            while g_hoist_li.len() > hmark { let _ = g_hoist_li.pop(); let _ = g_hoist_reg.pop() }
+            g_cg_gpr_used = hgpr_mark
+            return
+        }
         let cond = g_na[node]
         if g_nk[cond] == NK_BOOL && g_na[cond] != 0 {
             // `while true`: zero entry check
@@ -2254,6 +2760,22 @@ pub fn cg_expr_i64(node: i64) {
                 hi += 1
             }
         }
+
+        // Pass 3b: General Branchless 4x Byte-Equality Counter (`for k in lo..=hi { if buf[k] == imm8 { acc += 1 } }`)!
+        if cg_try_branchless_byte_count_for(node, iv, end_is_imm, end_imm, end_slot) != 0 {
+            while g_hoist_li.len() > hmark { let _ = g_hoist_li.pop(); let _ = g_hoist_reg.pop() }
+            while g_cg_loff.len() > lmark {
+                let _ = g_cg_loff.pop(); let _ = g_cg_llen.pop(); let _ = g_cg_lty.pop()
+                let _ = g_cg_lreg.pop(); let _ = g_cg_lslot.pop(); let _ = g_cg_lsize.pop()
+                let _ = g_cg_ldrop.pop(); let _ = g_cg_lmoved.pop(); let _ = g_cg_lcap.pop()
+                let _ = g_cg_lckind.pop(); let _ = g_cg_lcval.pop()
+            }
+            g_cg_gpr_used = gpr_mark; g_cg_xmm_used = xmm_mark
+            return
+        }
+
+        // Pass 2: General 4-Wide 256-Bit AVX2 Escape-Time Loop Auto-Vectorizer (advances `iv` in steps of 4, falls through to exact scalar tail!)
+        let _ = cg_try_avx2_escape_for(node, iv, end_is_imm, end_imm, end_slot)
 
         // Inverted `for` loop: entry guard -> aligned body -> step -> SINGLE macro-fused back-edge branch!
         if end_is_imm != 0 {
@@ -2418,6 +2940,95 @@ pub fn cg_expr_i64(node: i64) {
         return
     }
 
+    // Multi-Channel `select { v = ch1.recv() => ..., timeout(ms) => ..., default => ... }`
+    if k == NK_SELECT {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var ch_slots: Vec[i64] = Vec.new()
+        var to_arm: i64 = -1
+        var def_arm: i64 = -1
+        var deadline_slot: i64 = 0
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            let ak = g_na[arm]
+            if ak == 0 {
+                let s = cg_alloc_stack(8)
+                cg_expr_i64(g_nd[arm])
+                x_mov_mr64(RBP, 0 - s, RAX)
+                ch_slots.push(s)
+            } else {
+                ch_slots.push(0)
+                if ak == 1 {
+                    to_arm = i
+                    deadline_slot = cg_alloc_stack(8)
+                    cg_expr_i64(g_nd[arm])
+                    x_imul_ri32(RAX, RAX, 1000000)
+                    let _ = cg_tmp_push(RAX)
+                    x_call_sym(sym_cstr("__rt_time_now_ns"))
+                    cg_tmp_pop(RCX)
+                    x_add_rr(RAX, RCX)
+                    x_mov_mr64(RBP, 0 - deadline_slot, RAX)
+                } else if ak == 2 {
+                    def_arm = i
+                }
+            }
+            i += 1
+        }
+        let val_slot = cg_alloc_stack(8)
+        let sel_lp = cpos()
+        var end_jmps: Vec[i64] = Vec.new()
+        i = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            if g_na[arm] == 0 {
+                x_mov_rm64(RCX, RBP, 0 - ch_slots[i])
+                x_lea_rm(RDX, RBP, 0 - val_slot)
+                x_call_sym(sym_cstr("__rt_chan_try_recv"))
+                x_test_rr(RAX, RAX)
+                let jmiss = x_jcc_rel32(CC_E)
+                let lmark = g_cg_loff.len()
+                let gpr_mark = g_cg_gpr_used
+                let xmm_mark = g_cg_xmm_used
+                if g_nc[arm] > 0 {
+                    let li = cg_add_local(g_nb[arm], g_nc[arm], TY_I64, 0)
+                    x_mov_rm64(RAX, RBP, 0 - val_slot)
+                    cg_store_local_i64(li, RAX)
+                }
+                cg_expr_i64(g_ne[arm])
+                while g_cg_loff.len() > lmark {
+                    let _ = g_cg_loff.pop(); let _ = g_cg_llen.pop(); let _ = g_cg_lty.pop()
+                    let _ = g_cg_lreg.pop(); let _ = g_cg_lslot.pop(); let _ = g_cg_lsize.pop()
+                    let _ = g_cg_ldrop.pop(); let _ = g_cg_lmoved.pop(); let _ = g_cg_lcap.pop()
+                    let _ = g_cg_lckind.pop(); let _ = g_cg_lcval.pop()
+                }
+                g_cg_gpr_used = gpr_mark; g_cg_xmm_used = xmm_mark
+                end_jmps.push(x_jmp_rel32())
+                patch_rel(jmiss, cpos())
+            }
+            i += 1
+        }
+        if def_arm >= 0 {
+            cg_expr_i64(g_ne[g_ch[co + def_arm]])
+            end_jmps.push(x_jmp_rel32())
+        } else {
+            if to_arm >= 0 {
+                x_call_sym(sym_cstr("__rt_time_now_ns"))
+                x_mov_rm64(RCX, RBP, 0 - deadline_slot)
+                x_cmp_rr(RAX, RCX)
+                let jnot_to = x_jcc_rel32(CC_L)
+                cg_expr_i64(g_ne[g_ch[co + to_arm]])
+                end_jmps.push(x_jmp_rel32())
+                patch_rel(jnot_to, cpos())
+            }
+            x_mov_ri64(RCX, 1)
+            x_call_sym(sym_cstr("__rt_sys_sleep_ms"))
+            patch_rel(x_jmp_rel32(), sel_lp)
+        }
+        i = 0
+        while i < end_jmps.len() { patch_rel(end_jmps[i], cpos()); i += 1 }
+        return
+    }
+
     // Algebraic Effect `perform Eff.op(args)`
     if k == NK_PERFORM {
         let eid = find_effect(g_na[node], g_nb[node])
@@ -2452,15 +3063,23 @@ pub fn cg_expr_i64(node: i64) {
     if k == NK_HANDLE {
         let co = g_ch_off[node]; let cl = g_ch_len[node]
         // Build stack capture env containing pointers to ALL current outer locals (so `s = v` mutates in place!)
-        let cap_cnt = g_cg_loff.len()
+        var cap_cnt: i64 = 0
+        var ctmp_idx: Vec[i64] = Vec.new()
+        var ci: i64 = 0
+        while ci < g_cg_loff.len() {
+            if g_cg_ldrop[ci] >= 0 && g_cg_llen[ci] > 0 { ctmp_idx.push(ci) }
+            ci += 1
+        }
+        cap_cnt = ctmp_idx.len()
         let env_slot = cg_alloc_stack(if cap_cnt > 0 { cap_cnt * 8 } else { 8 })
         let cstart = g_lift_cap_off.len()
-        var ci: i64 = 0
+        ci = 0
         while ci < cap_cnt {
-            cg_addr_local(R10, ci)
+            let li = ctmp_idx[ci]
+            cg_addr_local(R10, li)
             x_mov_mr64(RBP, 0 - env_slot + ci * 8, R10)
-            g_lift_cap_off.push(g_cg_loff[ci]); g_lift_cap_len.push(g_cg_llen[ci])
-            g_lift_cap_ty.push(g_cg_lty[ci]); g_lift_cap_byref.push(1)
+            g_lift_cap_off.push(g_cg_loff[li]); g_lift_cap_len.push(g_cg_llen[li])
+            g_lift_cap_ty.push(g_cg_lty[li]); g_lift_cap_byref.push(1)
             ci += 1
         }
         // Push handler arms onto evidence stack
@@ -2517,15 +3136,22 @@ pub fn cg_expr_i64(node: i64) {
 
     // Closure literal `|x, y| body` -> stack fat pointer [fn_ptr, env_ptr]
     if k == NK_CLOSURE {
-        let cap_cnt = g_cg_loff.len()
+        var ctmp_idx: Vec[i64] = Vec.new()
+        var ci: i64 = 0
+        while ci < g_cg_loff.len() {
+            if g_cg_ldrop[ci] >= 0 && g_cg_llen[ci] > 0 { ctmp_idx.push(ci) }
+            ci += 1
+        }
+        let cap_cnt = ctmp_idx.len()
         let env_slot = cg_alloc_stack(if cap_cnt > 0 { cap_cnt * 8 } else { 8 })
         let cstart = g_lift_cap_off.len()
-        var ci: i64 = 0
+        ci = 0
         while ci < cap_cnt {
-            cg_load_local_i64(R10, ci)
+            let li = ctmp_idx[ci]
+            cg_load_local_i64(R10, li)
             x_mov_mr64(RBP, 0 - env_slot + ci * 8, R10)
-            g_lift_cap_off.push(g_cg_loff[ci]); g_lift_cap_len.push(g_cg_llen[ci])
-            g_lift_cap_ty.push(g_cg_lty[ci]); g_lift_cap_byref.push(0)
+            g_lift_cap_off.push(g_cg_loff[li]); g_lift_cap_len.push(g_cg_llen[li])
+            g_lift_cap_ty.push(g_cg_lty[li]); g_lift_cap_byref.push(0)
             ci += 1
         }
         g_lift_id += 1
@@ -2551,18 +3177,25 @@ pub fn cg_expr_i64(node: i64) {
 
     // Native Win32 Multi-Core `spawn { ... }`
     if k == NK_SPAWN {
-        let cap_cnt = g_cg_loff.len()
+        var ctmp_idx: Vec[i64] = Vec.new()
+        var ci: i64 = 0
+        while ci < g_cg_loff.len() {
+            if g_cg_ldrop[ci] >= 0 && g_cg_llen[ci] > 0 { ctmp_idx.push(ci) }
+            ci += 1
+        }
+        let cap_cnt = ctmp_idx.len()
         let env_sz = if cap_cnt > 0 { cap_cnt * 8 } else { 8 }
         x_mov_ri64(RCX, env_sz); x_call_sym(sym_cstr("__rt_raw_alloc"))
         let env_tmp = cg_alloc_stack(8); x_mov_mr64(RBP, 0 - env_tmp, RAX)
         let cstart = g_lift_cap_off.len()
-        var ci: i64 = 0
+        ci = 0
         while ci < cap_cnt {
-            cg_load_local_i64(R10, ci)
+            let li = ctmp_idx[ci]
+            cg_load_local_i64(R10, li)
             x_mov_rm64(R11, RBP, 0 - env_tmp)
             x_mov_mr64(R11, ci * 8, R10)
-            g_lift_cap_off.push(g_cg_loff[ci]); g_lift_cap_len.push(g_cg_llen[ci])
-            g_lift_cap_ty.push(g_cg_lty[ci]); g_lift_cap_byref.push(0)
+            g_lift_cap_off.push(g_cg_loff[li]); g_lift_cap_len.push(g_cg_llen[li])
+            g_lift_cap_ty.push(g_cg_lty[li]); g_lift_cap_byref.push(0)
             ci += 1
         }
         g_lift_id += 1
@@ -2580,15 +3213,22 @@ pub fn cg_expr_i64(node: i64) {
 
     // Native Win32 20-Thread `parallel_for i in lo..hi { ... }`
     if k == NK_PARFOR {
-        let cap_cnt = g_cg_loff.len()
+        var ctmp_idx: Vec[i64] = Vec.new()
+        var ci: i64 = 0
+        while ci < g_cg_loff.len() {
+            if g_cg_ldrop[ci] >= 0 && g_cg_llen[ci] > 0 { ctmp_idx.push(ci) }
+            ci += 1
+        }
+        let cap_cnt = ctmp_idx.len()
         let env_slot = cg_alloc_stack(if cap_cnt > 0 { cap_cnt * 8 } else { 8 })
         let cstart = g_lift_cap_off.len()
-        var ci: i64 = 0
+        ci = 0
         while ci < cap_cnt {
-            cg_load_local_i64(R10, ci)
+            let li = ctmp_idx[ci]
+            cg_load_local_i64(R10, li)
             x_mov_mr64(RBP, 0 - env_slot + ci * 8, R10)
-            g_lift_cap_off.push(g_cg_loff[ci]); g_lift_cap_len.push(g_cg_llen[ci])
-            g_lift_cap_ty.push(g_cg_lty[ci]); g_lift_cap_byref.push(0)
+            g_lift_cap_off.push(g_cg_loff[li]); g_lift_cap_len.push(g_cg_llen[li])
+            g_lift_cap_ty.push(g_cg_lty[li]); g_lift_cap_byref.push(0)
             ci += 1
         }
         g_lift_id += 1
@@ -2640,7 +3280,7 @@ pub fn cg_expr_i64(node: i64) {
                 }
                 x_mov_ri64(RAX, 0); return
             }
-            // Direct user function call (if not shadowed by a local closure var!)
+            // Direct user function call or native DLL `extern` call (if not shadowed by a local closure var!)
             let li = cg_find_local(no, nl)
             if li < 0 {
                 let fi = find_fn(no, nl)
@@ -2652,6 +3292,19 @@ pub fn cg_expr_i64(node: i64) {
                         cg_emit_abort_check()
                         cg_tmp_pop(RAX)
                     }
+                    return
+                }
+                let exi = find_extern(no, nl)
+                if exi >= 0 {
+                    cg_eval_and_pass_args(co, cl, 0)
+                    // Mirror f64 params into XMM0..XMM3 per Win64 C ABI!
+                    let eps = g_ext_pstart[exi]; let epc = g_ext_pcount[exi]
+                    if epc >= 1 && g_ext_pty[eps] == TY_F64 { x_movq_xg(0, RCX) }
+                    if epc >= 2 && g_ext_pty[eps + 1] == TY_F64 { x_movq_xg(1, RDX) }
+                    if epc >= 3 && g_ext_pty[eps + 2] == TY_F64 { x_movq_xg(2, R8) }
+                    if epc >= 4 && g_ext_pty[eps + 3] == TY_F64 { x_movq_xg(3, R9) }
+                    x_call_ext_iat(exi)
+                    if g_ext_ret[exi] == TY_F64 { x_movq_gx(RAX, 0) }
                     return
                 }
             }
@@ -2678,6 +3331,28 @@ pub fn cg_expr_i64(node: i64) {
             // Inline `math.sqrt(x)` -> single SSE2 `sqrtsd`!
             if slice_eq_str(no, nl, "math") != 0 && slice_eq_str(moff, mlen, "sqrt") != 0 && cl == 1 {
                 cg_expr_f64(g_ch[co]); x_sqrtsd_xx(0, 0); x_movq_gx(RAX, 0); return
+            }
+            // First-class 256-bit AVX2 `f64x4` constructors (`f64x4.splat(x)`, `f64x4.new(a,b,c,d)`)!
+            if slice_eq_str(no, nl, "f64x4") != 0 {
+                let vslot = cg_alloc_stack(32)
+                if slice_eq_str(moff, mlen, "splat") != 0 && cl == 1 {
+                    cg_expr_f64(g_ch[co])
+                    x_vbroadcastsd_yx(0, 0)
+                    x_vmovupd_my(RBP, 0 - vslot, 0)
+                    x_vzeroupper()
+                    x_lea_rm(RAX, RBP, 0 - vslot)
+                    return
+                }
+                if slice_eq_str(moff, mlen, "new") != 0 && cl == 4 {
+                    var vi: i64 = 0
+                    while vi < 4 {
+                        cg_expr_f64(g_ch[co + vi])
+                        x_movsd_mx(RBP, 0 - vslot + vi * 8, 0)
+                        vi += 1
+                    }
+                    x_lea_rm(RAX, RBP, 0 - vslot)
+                    return
+                }
             }
             cg_eval_and_pass_args(co, cl, 0)
             // Route stdlib pure-Aether functions (`Map`, `BinaryHeap`, `sort`, `json`, `hash`, `crypto`, `enc`)
@@ -2717,8 +3392,65 @@ pub fn cg_expr_i64(node: i64) {
             x_call_sym(find_or_add_sym(st, g_sbuf.len() - st))
             return
         }
-        // Instance method call: evaluate receiver as arg0
+        // Instance method call: first handle direct 256-bit AVX2 `f64x4` SIMD methods!
         let rvty = ty_strip_ref(g_nty[recv])
+        if rvty == TY_F64X4 {
+            if slice_eq_str(moff, mlen, "hsum") != 0 {
+                cg_expr_i64(recv)
+                x_vmovupd_ym(0, RAX, 0)
+                x_vhaddpd_yyy(0, 0, 0)
+                x_vextractf128_xyi(1, 0, 1)
+                x_vaddsd_xxx(0, 0, 1)
+                x_vzeroupper()
+                x_movq_gx(RAX, 0)
+                return
+            }
+            if (slice_eq_str(moff, mlen, "lane") != 0 || slice_eq_str(moff, mlen, "get") != 0) && cl == 1 {
+                cg_expr_i64(recv); let _ = cg_tmp_push(RAX)
+                cg_expr_i64(g_ch[co]); x_mov_rr(RCX, RAX)
+                cg_tmp_pop(R11)
+                x_mov_rm64_sib(RAX, R11, RCX, 3)
+                return
+            }
+            if slice_eq_str(moff, mlen, "sqrt") != 0 {
+                let rslot = cg_alloc_stack(32)
+                cg_expr_i64(recv)
+                x_vmovupd_ym(0, RAX, 0)
+                x_vsqrtpd_yy(0, 0)
+                x_vmovupd_my(RBP, 0 - rslot, 0)
+                x_vzeroupper()
+                x_lea_rm(RAX, RBP, 0 - rslot)
+                return
+            }
+            if slice_eq_str(moff, mlen, "fma") != 0 && cl == 2 {
+                let rslot = cg_alloc_stack(32)
+                cg_expr_i64(recv); let _ = cg_tmp_push(RAX)
+                cg_expr_i64(g_ch[co]); let _ = cg_tmp_push(RAX)
+                cg_expr_i64(g_ch[co + 1]); x_mov_rr(R9, RAX)
+                cg_tmp_pop(R10); cg_tmp_pop(R11)
+                x_vmovupd_ym(1, R11, 0); x_vmovupd_ym(2, R10, 0); x_vmovupd_ym(0, R9, 0)
+                x_vfmadd231pd_yyy(0, 1, 2)
+                x_vmovupd_my(RBP, 0 - rslot, 0)
+                x_vzeroupper()
+                x_lea_rm(RAX, RBP, 0 - rslot)
+                return
+            }
+            if cl == 1 && (slice_eq_str(moff, mlen, "add") != 0 || slice_eq_str(moff, mlen, "sub") != 0 || slice_eq_str(moff, mlen, "mul") != 0 || slice_eq_str(moff, mlen, "div") != 0) {
+                let rslot = cg_alloc_stack(32)
+                cg_expr_i64(recv); let _ = cg_tmp_push(RAX)
+                cg_expr_i64(g_ch[co]); x_mov_rr(R10, RAX)
+                cg_tmp_pop(R11)
+                x_vmovupd_ym(0, R11, 0); x_vmovupd_ym(1, R10, 0)
+                if slice_eq_str(moff, mlen, "add") != 0 { x_vaddpd_yyy(0, 0, 1) }
+                else if slice_eq_str(moff, mlen, "sub") != 0 { x_vsubpd_yyy(0, 0, 1) }
+                else if slice_eq_str(moff, mlen, "mul") != 0 { x_vmulpd_yyy(0, 0, 1) }
+                else { x_vdivpd_yyy(0, 0, 1) }
+                x_vmovupd_my(RBP, 0 - rslot, 0)
+                x_vzeroupper()
+                x_lea_rm(RAX, RBP, 0 - rslot)
+                return
+            }
+        }
         cg_expr_i64(recv)
         let _ = cg_tmp_push(RAX)
         cg_eval_and_pass_args(co, cl, 1)
@@ -2837,6 +3569,9 @@ pub fn cg_compile_user_fn(fi: i64) {
     let sym = find_or_add_sym(g_fn_off[fi], g_fn_len[fi])
     g_sym_pos[sym] = cpos()
 
+    // Pass 1: General 8x Algebraic Affine Tail-Recursion Unrolling (exact ring homomorphism mod 2^k!)
+    if cg_try_affine_tail_unroll(fi) != 0 { return }
+
     let body = g_fn_body[fi]
     cg_scan_forbid_pin(body, 0)
     // Determine whether this function touches f64 (params, return, or body)
@@ -2869,6 +3604,7 @@ pub fn cg_compile_user_fn(fi: i64) {
                         var bi: i64 = 0
                         while bi < g_ch_len[body] {
                             let s = g_ch[g_ch_off[body] + bi]
+                            if g_nk[s] == NK_DEFER { has_d = 1; break }
                             if g_nk[s] == NK_LET {
                                 let vt = if g_nc[s] != 0 { g_nc[s] } else { g_nty[g_nd[s]] }
                                 if cg_drop_kind_for_ty(vt) != 0 { has_d = 1; break }
@@ -2893,7 +3629,12 @@ pub fn cg_compile_user_fn(fi: i64) {
         else if p == 2 { x_mov_rr(RAX, R8) }
         else if p == 3 { x_mov_rr(RAX, R9) }
         else { x_mov_rm64(RAX, RBP, 48 + (p - 4) * 8) }
-        cg_store_local_i64(li, RAX)
+        if cg_is_agg_ty(pty) != 0 {
+            x_lea_rm(R11, RBP, 0 - g_cg_lslot[li])
+            cg_copy_agg(R11, RAX, g_cg_lsize[li])
+        } else {
+            cg_store_local_i64(li, RAX)
+        }
         p += 1
     }
 

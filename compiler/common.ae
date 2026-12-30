@@ -1,5 +1,5 @@
 // compiler/common.ae — Core Constants, Flat Arenas, Byte-Slice Utilities & Diagnostics
-// 100% Pure Aether 2.0 Self-Hosted Compiler — ZERO Rust, ZERO C, ZERO LLVM!
+// 100% Pure Aether 1.0 Self-Hosted Compiler — ZERO Rust, ZERO C, ZERO LLVM!
 
 // ===========================================================================
 // 1. Token Kinds

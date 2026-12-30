@@ -170,11 +170,11 @@ pub fn mount_app() -> i64 {
 
     let badge = ui_el("span")
     ui_class(badge, "badge")
-    ui_text(badge, "AETHER 2.0 · 100% PURE-AETHER SELF-HOSTED (ZERO RUST/C/LLVM) · WASM32 UI")
+    ui_text(badge, "AETHER 1.0.0 · 100% PURE-AETHER SELF-HOSTED (ZERO RUST/C/LLVM) · WASM32 UI")
     ui_append(hero, badge)
 
     let h1 = ui_el("h1")
-    ui_text(h1, "Aether 2.0 — 100% Self-Hosted, Provably Safe, Zero-Dep Systems Language")
+    ui_text(h1, "Aether 1.0 — 100% Self-Hosted, Provably Safe, Zero-Dep Systems Language")
     ui_append(hero, h1)
 
     let sub = ui_el("p")

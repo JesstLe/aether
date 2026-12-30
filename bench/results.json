@@ -1,6 +1,6 @@
 {
   "cpu": "Intel Core i5-14600K (14C/20T)",
-  "compiler": "Aether 2.0 (100% Pure-Aether Self-Hosted Native x86_64+SSE2+Win32-MT, ZERO Rust/C/LLVM/MSVC)",
+  "compiler": "Aether 1.0.0 (100% Pure-Aether Self-Hosted Native x86_64+SSE2+Win32-MT, ZERO Rust/C/LLVM/MSVC)",
   "compile_ms": {
     "msvc_c": 1692.09,
     "rustc": 302.01,

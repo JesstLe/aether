@@ -1,4 +1,4 @@
-// compiler/main.ae — Aether 2.0 100% Pure-Aether Self-Hosted Compiler & Toolchain CLI!
+// compiler/main.ae — Aether 1.0.0 100% Pure-Aether Self-Hosted Compiler & Toolchain CLI!
 // ZERO Rust · ZERO C · ZERO LLVM · ZERO Clang · ZERO MSVC · ZERO External Linker!
 
 use common
@@ -57,7 +57,7 @@ pub fn run_frontend(path: str, auto_std: i64) -> i64 {
 }
 
 pub fn print_help() {
-    println("Aether 2.0.0 (100% Pure-Aether Self-Hosted Native Toolchain — ZERO Rust/C/LLVM!)")
+    println("Aether 1.0.0 (100% Pure-Aether Self-Hosted Native Toolchain — ZERO Rust/C/LLVM!)")
     println("")
     println("USAGE:")
     println("  aether build <file.ae> [-o out] [--backend=x64|wasm32|elf64] [--check-leaks]")
@@ -74,7 +74,7 @@ pub fn print_help() {
 }
 
 pub fn run_repl() {
-    println("Aether 2.0 Pure-Aether Native x86_64 JIT REPL (type :quit to exit)")
+    println("Aether 1.0.0 Pure-Aether Native x86_64 JIT REPL (type :quit to exit)")
     var line = Bytes.with_capacity(512)
     while true {
         print("aether> ")
@@ -119,7 +119,7 @@ pub fn main() -> i64 {
     }
     let cmd = sys.arg(1)
     if str.eq(cmd, "--version") || str.eq(cmd, "-V") || str.eq(cmd, "version") {
-        println("aether 2.0.0 (100% Pure-Aether Self-Hosted · Direct x86_64 PE64/ELF64/JIT + Wasm32 + Octagon×Congruence + Algebraic Effects + Win32 Multi-Core)")
+        println("aether 1.0.0 (100% Pure-Aether Self-Hosted · Direct x86_64 PE64/ELF64/JIT + Wasm32 + Octagon×Congruence + Algebraic Effects + Win32 Multi-Core)")
         return 0
     }
     if str.eq(cmd, "--help") || str.eq(cmd, "-h") || str.eq(cmd, "help") {
@@ -243,7 +243,7 @@ pub fn main() -> i64 {
 
         if str.eq(cmd, "inspect") {
             compile_program_to_x64(0)
-            print("Aether 2.0 Direct x86_64 machine code: ")
+            print("Aether 1.0.0 Direct x86_64 machine code: ")
             print(g_code.len()); print(" bytes, ")
             print(g_fn_nodes.len()); println(" functions")
             return 0

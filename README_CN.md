@@ -9,9 +9,9 @@
 <p>
   <a href="README.md">English</a> ·
   <a href="README_CN.md"><strong>简体中文</strong></a> ·
+  <a href="docs/COMPARISON.md"><strong>全面对比（C/Rust/Go/Zig &amp; Rattle/Blood/Ichor）</strong></a> ·
   <a href="docs/SPEC.md">语言规范</a> ·
   <a href="docs/flywheel/HISTORY.md">飞轮演进记录</a> ·
-  <a href="docs/VS_ICHOR.md">对比 Ichor 0.1.0</a> ·
   <a href="tests/audit_25.ps1">25/25 反作弊审计</a>
 </p>
 
@@ -204,6 +204,36 @@ let r = handle { bump() } with {
 | **纯 Aether `parallel_for`（20 硬件线程）** | **48.30 ms** | **7.59×**（**比单核 MSVC C 快 6.96×、比 Rust 快 6.81×、比 Go 快 7.10×**） | `188259895` |
 
 > 完整代际自优化飞轮演进记录（`v1.0.0` → `v1.1.0`）见 [`docs/flywheel/HISTORY.md`](docs/flywheel/HISTORY.md)。
+
+---
+
+## 横向对比：主流系统语言 & 新兴前沿语言
+
+> 详细技术拆解与选型指南见 **[`docs/COMPARISON.md`](docs/COMPARISON.md)**（以及专题对比 [`docs/VS_ICHOR.md`](docs/VS_ICHOR.md)）。
+
+### 对比主流系统语言（`C/C++`、`Rust`、`Go`、`Zig`）
+
+| 维度 | **Aether `v1.1.0`** | **C / C++** | **Rust** | **Go** | **Zig `0.15`** |
+|---|---|---|---|---|---|
+| **外部后端 / 链接器依赖** | **零依赖**（`573 KB`，仅导入 `kernel32.dll`） | 外部链接器 + MSVC/Clang | **LLVM** + 链接器 | 无 | Release 与 Windows 仍依赖 **LLVM** |
+| **编译速度（基准套）** | **`22.26 ms`**（全编译器自编译 **`204 ms`**） | `1,636 ms`（慢 `73.5×`） | `308 ms`（慢 `13.8×`） | `1,441 ms` | Linux/macOS Debug 快，Release 走 LLVM |
+| **内存安全模型** | **零 GC** NLL 借用检查（`E0301`–`E0306`）+ LIFO RAII | 手动管理（UB/UAF 风险） | **零 GC** NLL 借用检查 | 追踪式 GC | 手动分配器 + 运行期安全检查 |
+| **内置静态形式化验证** | **全自动 `Octagon × 同余`** + 精化类型 + **自动反例** | 无 | 需外部工具（Kani/Verus） | 无 | 无 |
+| **可执行代数效应** | **原生支持**（`effect`/`perform`/`handle`/`resume`） | 无 | 无 | 无 | 无 |
+| **单二进制内置工具链** | PE64/ELF64/JIT + Wasm32 + Spec VM + LSP + REPL + 飞轮 | 分散工具链 | 分散工具链 | `gopls` 独立 | `zls` 独立 |
+| **零 LLVM 标量性能** | **`0.85×` C / `0.93×` Go**（`nbody` **快 Go `1.61×`**） | `1.00×` 基准 | `1.37×` C（LLVM `-O3`） | `0.91×` C | ~`1.0×` C（LLVM Release） |
+
+### 对比新兴系统语言（`Rattle`、`Blood`、`Ichor / ichorc`）
+
+| 维度 | **Aether `v1.1.0`** | **Rattle**（`anthropics/rattle`） | **Blood**（`jkindrix/blood`） | **Ichor / `ichorc`**（`yetone/ichor`） |
+|---|---|---|---|---|
+| **编译器实现** | **15 个纯 Aether 模块（`11,907` LOC）** | 类 Rust 编译器 + **AnTT** 证明助手 + **Lean** `x86-model` | Blood 自举（约 103K LOC） | 单文件 8,227 行（`ichorc.ichor`） |
+| **原生后端与依赖** | **零外部依赖**（直出 x86_64+SSE2 PE64/ELF64/JIT + Wasm32） | 面向 Linux 的验证后端（研究预览版） | 依赖 **LLVM 18** | 打印 LLVM IR 调用外部 **`clang -O3`** + `gzip`（缺 `clang` 报错） |
+| **自举不动点证明** | **原生 PE64 机器码逐位 SHA-256 一致**（`204 ms`） | 研究预览版（后端验证演进中） | 经 **LLVM 18** 三代字节一致 | 对比 **LLVM IR `.ll` 文本** |
+| **形式化验证机制** | **全自动（免手写证明）**：动态任意维度 `Octagon × 同余`、精化类型、**反例合成** | **完整依赖类型** + AnTT 手写/LLM 证明（理论表达力最强，需写证明脚本） | 线性/仿射类型 + 逃逸分析 | Octagon **硬上限 24 变量**，循环清空变量，无同余/精化类型/反例 |
+| **内存安全机制** | **零运行期开销静态 NLL 借用** + 栈上未装箱 + 0 泄漏 | 所有权/借用 + 形式化证明 | **运行期代际引用**（Vale 风格） | 无借用检查；结构体全堆分配；`str.concat` 泄漏 |
+| **代数效应** | **真可执行**原生证据栈 + 0 泄漏中止回退 | 无 | **真可执行**（Koka 风格，支持多恢复） | 仅静态能力检查（**无运行期效应**） |
+| **多核并发与开发体验** | **20 线程 `parallel_for`（`48.3 ms`）** + LSP + REPL + fmt + 飞轮 | 面向 AI 的 `AGENTS.md` 证明技能 | 多重派发 + 内容寻址代码 | 单线程；仅 CLI（无 LSP/REPL/格式化） |
 
 ---
 

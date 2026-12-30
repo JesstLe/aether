@@ -9,9 +9,9 @@
 <p>
   <a href="README.md"><strong>English</strong></a> ·
   <a href="README_CN.md">简体中文</a> ·
+  <a href="docs/COMPARISON.md"><strong>vs C/Rust/Go/Zig &amp; Rattle/Blood/Ichor</strong></a> ·
   <a href="docs/SPEC.md">Language Spec</a> ·
   <a href="docs/flywheel/HISTORY.md">Flywheel Ledger</a> ·
-  <a href="docs/VS_ICHOR.md">vs Ichor 0.1.0</a> ·
   <a href="tests/audit_25.ps1">25/25 Audit</a>
 </p>
 
@@ -241,6 +241,36 @@ Methodology: Identical pure scalar algorithms across all 4 languages, 1 warmup +
 | **Pure-Aether `parallel_for` (20 Win32 threads)** | **48.30 ms** | **7.59×** (**6.96× faster than single-core C**, **6.81× vs Rust**, **7.10× vs Go**) | `188259895` |
 
 > See full generation-over-generation optimization history (`v1.0.0` → `v1.1.0`) in [`docs/flywheel/HISTORY.md`](docs/flywheel/HISTORY.md).
+
+---
+
+## How Aether Compares — Mainstream & Emerging Languages
+
+> Full forensic breakdown & decision guide: **[`docs/COMPARISON.md`](docs/COMPARISON.md)** (plus deep-dive [`docs/VS_ICHOR.md`](docs/VS_ICHOR.md)).
+
+### vs Mainstream Systems Languages (`C/C++`, `Rust`, `Go`, `Zig`)
+
+| Dimension | **Aether `v1.1.0`** | **C / C++** | **Rust** | **Go** | **Zig `0.15`** |
+|---|---|---|---|---|---|
+| **External Backend / Linker** | **ZERO** (`573 KB`, `kernel32.dll` only) | Linker + MSVC/Clang | **LLVM** + linker | None | **LLVM** (Release & Win64) |
+| **Compile Speed (`bench`)** | **`22.26 ms`** (`204 ms` full self-host) | `1,636 ms` (`73.5×` slower) | `308 ms` (`13.8×` slower) | `1,441 ms` | Fast debug (Linux/macOS), LLVM release |
+| **Memory Safety** | **Zero-GC** NLL Borrow (`E0301`–`E0306`) + RAII | Manual (UB/UAF) | **Zero-GC** NLL Borrow | Tracing GC | Manual + runtime safety checks |
+| **Built-in Static Verifier** | **Automatic `Octagon × Congruence`** + Counterexamples | None | External (Kani/Verus) | None | None |
+| **Executable Algebraic Effects** | **Yes** (`effect`/`perform`/`handle`/`resume`) | No | No | No | No |
+| **Built-in Wasm32 + Spec VM + LSP + REPL** | **All in 1 binary (`573 KB`)** | Separate tools | Separate tools | Separate `gopls` | Separate `zls` |
+| **Scalar Perf (Zero LLVM)** | **`0.85×` C / `0.93×` Go** (`1.61×` Go on `nbody`) | `1.00×` baseline | `1.37×` C (LLVM `-O3`) | `0.91×` C | ~`1.0×` C (LLVM Release) |
+
+### vs Emerging Systems Languages (`Rattle`, `Blood`, `Ichor / ichorc`)
+
+| Dimension | **Aether `v1.1.0`** | **Rattle** (`anthropics/rattle`) | **Blood** (`jkindrix/blood`) | **Ichor / `ichorc`** (`yetone/ichor`) |
+|---|---|---|---|---|
+| **Compiler & Size** | **15 pure-Aether modules (`11,907` LOC)** | Rust-like + **AnTT** prover + **Lean** `x86-model` | Self-hosted in Blood (~103K LOC) | Single 8,227-line file (`ichorc.ichor`) |
+| **Native Backend Dependency** | **ZERO** (direct x86_64+SSE2 PE64/ELF64/JIT + Wasm32) | Verified x86-64 Linux backend (research preview) | **LLVM 18** | External **`clang -O3`** + `gzip` (fails without `clang`) |
+| **Self-Host Fixed Point** | **Native PE64 binary SHA-256** (`204 ms`) | Research preview | 3-gen bootstrap **via LLVM 18** | Compares **LLVM IR `.ll` text** |
+| **Verification** | **Automatic** dynamic `Octagon × Congruence`, Refinements, **Counterexamples** (no proof scripts) | **Full dependent types** & manual/LLM AnTT proofs (strongest expressiveness) | Linear/affine types + escape analysis | Octagon **capped at 24 vars**, wipes loop vars, no congruence/counterexamples |
+| **Memory Safety** | **Zero-cost static NLL Borrow** + unboxed stack + 0 leaks | Ownership/borrow + formal proofs | **Runtime generational refs** (Vale-style) | No borrow checker; heap structs; `str.concat` leaks |
+| **Algebraic Effects** | **Executable** native evidence stack + RAII abort | No | **Executable** (Koka-style, multi-shot) | Static capability lint only (**no runtime**) |
+| **Multi-Core & DX** | **20T `parallel_for` (`48.3 ms`)** + LSP + REPL + fmt + Flywheel | LLM Agent Skills (`AGENTS.md`) | Multiple dispatch + content-addressed code | Single-threaded; CLI only (no LSP/REPL/fmt) |
 
 ---
 

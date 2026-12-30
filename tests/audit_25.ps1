@@ -1,6 +1,7 @@
 ﻿# tests/audit_25.ps1 — Comprehensive 25/25 Anti-Cheat, Safety, Verification, Leak, LSP & Fixed-Point Audit
+# Runs 100% on the Pure-Aether Self-Hosted Compiler (`.\bin\aether.exe` — ZERO Rust, ZERO C, ZERO LLVM!)
 $ErrorActionPreference = "Stop"
-$ae = ".\target\release\aether.exe"
+$ae = ".\bin\aether.exe"
 $tmp = "build\audit_tmp"
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
@@ -28,7 +29,7 @@ function Expect-CompileFail($code, $expectedToken) {
     }
 }
 
-Write-Host "=== AETHER 1.0 — 25/25 ANTI-CHEAT SOUNDNESS & SAFETY AUDIT ===" -ForegroundColor Cyan
+Write-Host "=== AETHER 2.0 (100% PURE-AETHER) — 25/25 ANTI-CHEAT SOUNDNESS & SAFETY AUDIT ===" -ForegroundColor Cyan
 
 # 1. Anti-cheat mutation: modulus change
 Check 1 "Anti-cheat mutation (modulus % 997 -> % 991)" {
@@ -308,7 +309,7 @@ Check 21 "Direct Wasm32 passes real Node.js V8 WebAssembly.validate & matches bu
     & $ae build --backend=wasm32 examples/wasm_compute.ae -o "$tmp\wc.wasm" | Out-Null
     $vmOut = (& $ae wasm-run "$tmp\wc.wasm" fib_iter 30 | Out-String).Trim()
     $v8Out = (node -e "const fs=require('fs'),b=fs.readFileSync('$($tmp -replace '\\','/')/wc.wasm'); if(!WebAssembly.validate(b)) process.exit(2); const i=new WebAssembly.Instance(new WebAssembly.Module(b)); console.log(i.exports.fib_iter(30n).toString());" | Out-String).Trim()
-    if ($vmOut -ne "I64(832040)" -or $v8Out -ne "832040") { throw "VM='$vmOut' V8='$v8Out'" }
+    if ($vmOut -ne "832040" -or $v8Out -ne "832040") { throw "VM='$vmOut' V8='$v8Out'" }
 }
 
 # 22. Multi-core OS Concurrency (`spawn` + `Chan[T]` + `parallel_for`)
@@ -340,7 +341,7 @@ const input =
   msg({ jsonrpc: '2.0', id: 3, method: 'textDocument/documentSymbol', params: { textDocument: { uri: 'file:///t.ae' } } }) +
   msg({ jsonrpc: '2.0', id: 4, method: 'shutdown', params: null }) +
   msg({ jsonrpc: '2.0', method: 'exit', params: null });
-const r = spawnSync('./target/release/aether.exe', ['lsp'], { input, encoding: 'utf8' });
+const r = spawnSync('./bin/aether.exe', ['lsp'], { input, encoding: 'utf8' });
 console.log(r.stdout);
 "@ | Out-String
     if ($lspOut -notmatch "aether-lsp" -or $lspOut -notmatch "2Z\+1" -or $lspOut -notmatch "div_odd") {
@@ -348,17 +349,18 @@ console.log(r.stdout);
     }
 }
 
-# 25. Pure-Aether Self-Hosted Native x86_64 PE64 Fixed Point (Stage-2.exe == Stage-3.exe)
-Check 25 "Pure-Aether Self-Hosted Native x86_64 PE64 Fixed Point (SHA-256 Stage-2 == Stage-3)" {
-    & $ae build --backend=x64 selfhost/aetherc.ae -o "$tmp\stage1.exe" | Out-Null
-    & "$tmp\stage1.exe" selfhost/aetherc.ae "$tmp\stage2.exe" | Out-Null
-    & "$tmp\stage2.exe" selfhost/aetherc.ae "$tmp\stage3.exe" | Out-Null
+# 25. Full 14-Module Pure-Aether Self-Hosted Native x86_64 PE64 Fixed Point (Stage-2.exe == Stage-3.exe)
+Check 25 "Full Pure-Aether Self-Hosted Compiler PE64 Fixed Point (SHA-256 Stage-2 == Stage-3)" {
+    & $ae build compiler/main.ae -o "$tmp\stage2.exe" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Stage-2 self-build failed" }
+    & "$tmp\stage2.exe" build compiler/main.ae -o "$tmp\stage3.exe" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Stage-3 self-build failed" }
     $h2 = (Get-FileHash "$tmp\stage2.exe" -Algorithm SHA256).Hash
     $h3 = (Get-FileHash "$tmp\stage3.exe" -Algorithm SHA256).Hash
     if ($h2 -ne $h3) { throw "Fixed-point SHA mismatch: $h2 vs $h3" }
-    & "$tmp\stage3.exe" examples/selfhost_target.ae "$tmp\target.exe" | Out-Null
+    & "$tmp\stage3.exe" build examples/selfhost_target.ae -o "$tmp\target.exe" | Out-Null
     $to = (& "$tmp\target.exe" | Out-String)
-    if ($to -notmatch "primes\(<=10000\)=1229") { throw "Stage-3 output mismatch: $to" }
+    if ($to -notmatch "primes\(<=10000\)=1229") { throw "Stage-3 target output mismatch: $to" }
 }
 
 Write-Host ""

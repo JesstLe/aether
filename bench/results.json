@@ -1,116 +1,84 @@
 {
   "cpu": "Intel Core i5-14600K (14C/20T)",
+  "compiler": "Aether 2.0 (100% Pure-Aether Self-Hosted Native x86_64+SSE2+Win32-MT, ZERO Rust/C/LLVM/MSVC)",
   "compile_ms": {
-    "msvc_c": 2083.65,
-    "aether_direct_x64": 59.06,
-    "aether_aot": 1997.71,
-    "rustc": 333.66,
-    "go": 366.3
+    "msvc_c": 1692.09,
+    "rustc": 302.01,
+    "go": 278.55,
+    "aether_pure_x64": 27.51
   },
   "geomean": {
-    "vs_go": 1.201,
-    "vs_c": 1.114,
-    "vs_rust": 0.804
+    "vs_c": 0.639,
+    "vs_rust": 0.469,
+    "vs_go": 0.699
   },
   "kernels": [
     {
       "kernel": "mandelbrot",
-      "aether_ms": 349.23,
-      "c_ms": 337.44,
-      "rust_ms": 329.3,
-      "go_ms": 344.08,
-      "vs_c": 0.97,
-      "vs_rust": 0.94,
-      "vs_go": 0.99,
+      "aether_ms": 800.25,
+      "c_ms": 334.2,
+      "rust_ms": 332.26,
+      "go_ms": 341.97,
+      "vs_c": 0.42,
+      "vs_rust": 0.42,
+      "vs_go": 0.43,
       "checksum": "188259895"
     },
     {
       "kernel": "nbody",
-      "aether_ms": 71.33,
-      "c_ms": 75.12,
-      "rust_ms": 71.55,
-      "go_ms": 141.3,
-      "vs_c": 1.05,
-      "vs_rust": 1.0,
-      "vs_go": 1.98,
+      "aether_ms": 263.2,
+      "c_ms": 75.11,
+      "rust_ms": 71.6,
+      "go_ms": 142.34,
+      "vs_c": 0.29,
+      "vs_rust": 0.27,
+      "vs_go": 0.54,
       "checksum": "538264891"
     },
     {
       "kernel": "collatz",
-      "aether_ms": 346.92,
-      "c_ms": 340.71,
-      "rust_ms": 209.7,
-      "go_ms": 299.96,
-      "vs_c": 0.98,
+      "aether_ms": 348.75,
+      "c_ms": 348.54,
+      "rust_ms": 208.7,
+      "go_ms": 305.16,
+      "vs_c": 1.0,
       "vs_rust": 0.6,
-      "vs_go": 0.86,
+      "vs_go": 0.87,
       "checksum": "277182223"
     },
     {
       "kernel": "sieve",
-      "aether_ms": 239.98,
-      "c_ms": 252.64,
-      "rust_ms": 242.25,
-      "go_ms": 231.44,
-      "vs_c": 1.05,
-      "vs_rust": 1.01,
-      "vs_go": 0.96,
+      "aether_ms": 327.56,
+      "c_ms": 282.53,
+      "rust_ms": 298.3,
+      "go_ms": 276.69,
+      "vs_c": 0.86,
+      "vs_rust": 0.91,
+      "vs_go": 0.84,
       "checksum": "3001134"
     },
     {
       "kernel": "quicksort",
-      "aether_ms": 123.84,
-      "c_ms": 113.44,
-      "rust_ms": 117.4,
-      "go_ms": 115.93,
-      "vs_c": 0.92,
-      "vs_rust": 0.95,
-      "vs_go": 0.94,
+      "aether_ms": 188.81,
+      "c_ms": 122.02,
+      "rust_ms": 130.21,
+      "go_ms": 130.64,
+      "vs_c": 0.65,
+      "vs_rust": 0.69,
+      "vs_go": 0.69,
       "checksum": "1625905169"
     },
     {
       "kernel": "tail_lcg",
-      "aether_ms": 24.05,
-      "c_ms": 47.7,
-      "rust_ms": 12.06,
-      "go_ms": 47.41,
-      "vs_c": 1.98,
-      "vs_rust": 0.5,
-      "vs_go": 1.97,
+      "aether_ms": 49.64,
+      "c_ms": 49.48,
+      "rust_ms": 12.31,
+      "go_ms": 49.64,
+      "vs_c": 1.0,
+      "vs_rust": 0.25,
+      "vs_go": 1.0,
       "checksum": "2060502201"
     }
   ],
-  "direct_x64_kernels": [
-    {
-      "kernel": "mandelbrot",
-      "direct_x64_ms": 1120.04,
-      "checksum": "188259895"
-    },
-    {
-      "kernel": "nbody",
-      "direct_x64_ms": 206.36,
-      "checksum": "538264891"
-    },
-    {
-      "kernel": "collatz",
-      "direct_x64_ms": 873.51,
-      "checksum": "277182223"
-    },
-    {
-      "kernel": "sieve",
-      "direct_x64_ms": 511.72,
-      "checksum": "3001134"
-    },
-    {
-      "kernel": "quicksort",
-      "direct_x64_ms": 299.83,
-      "checksum": "1625905169"
-    },
-    {
-      "kernel": "tail_lcg",
-      "direct_x64_ms": 126.17,
-      "checksum": "2060502201"
-    }
-  ],
-  "parallel_mandelbrot": "checksum=188259895 seq_us=347709 par_us=48838 cpus=20"
+  "parallel_mandelbrot": "checksum=188259895 seq_us=787406 par_us=121669 cpus=20"
 }

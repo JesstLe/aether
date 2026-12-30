@@ -1,7 +1,0 @@
-[package]
-name = "aether-backend-x64"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-aether-ssa = { path = "../aether-ssa" }

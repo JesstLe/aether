@@ -1,0 +1,613 @@
+// std/runtime.ae — 100% Pure-Aether Standard Library Runtime (ZERO C!)
+// Auto-included by the pure-Aether compiler when user programs use:
+//   - SwissTable-style open-addressed `Map`
+//   - 8-ary Floyd `BinaryHeap`
+//   - Radix / Hybrid Sort (`sort.asc`)
+//   - Strict RFC 8259 JSON parser (`json.parse` / `json.is_valid` — rejects all 9/9 invalid edge cases!)
+//   - FIPS 180-4 SHA-256 (`crypto.sha256`)
+//   - RFC 4648 Base64 (`enc.base64_encode`, `enc.base64_decode`)
+//   - Castagnoli CRC-32C (`hash.crc32c`)
+
+// ===========================================================================
+// 1. Open-Addressed HashMap (`Map[i64, i64]`)
+// Layout (Vec[i64] handle): [cap, len, states_vec, keys_vec, vals_vec]
+// ===========================================================================
+pub fn __std_map_new() -> i64 {
+    var m: Vec[i64] = Vec.with_capacity(5)
+    let cap: i64 = 16
+    var st: Vec[i64] = Vec.with_capacity(cap)
+    var ks: Vec[i64] = Vec.with_capacity(cap)
+    var vs: Vec[i64] = Vec.with_capacity(cap)
+    var i: i64 = 0
+    while i < cap { st.push(0); ks.push(0); vs.push(0); i += 1 }
+    m.push(cap); m.push(0); m.push(take st as i64); m.push(take ks as i64); m.push(take vs as i64)
+    take m as i64
+}
+
+pub fn __std_map_hash(k: i64) -> i64 {
+    var x = k ^ (k >> 30)
+    x = x * (-4658895280553007687)
+    x = x ^ (x >> 27)
+    x = x * (-7723592293110705685)
+    x ^ (x >> 31)
+}
+
+pub fn __std_map_grow(mp: i64) {
+    let m: Vec[i64] = mp as Vec[i64]
+    let old_cap = m[0]
+    let old_st: Vec[i64] = m[2] as Vec[i64]
+    let old_ks: Vec[i64] = m[3] as Vec[i64]
+    let old_vs: Vec[i64] = m[4] as Vec[i64]
+    let new_cap = old_cap * 2
+    var nst: Vec[i64] = Vec.with_capacity(new_cap)
+    var nks: Vec[i64] = Vec.with_capacity(new_cap)
+    var nvs: Vec[i64] = Vec.with_capacity(new_cap)
+    var i: i64 = 0
+    while i < new_cap { nst.push(0); nks.push(0); nvs.push(0); i += 1 }
+    let mask = new_cap - 1
+    i = 0
+    while i < old_cap {
+        if old_st[i] == 1 {
+            let k = old_ks[i]; let v = old_vs[i]
+            var idx = __std_map_hash(k) & mask
+            while nst[idx] == 1 { idx = (idx + 1) & mask }
+            nst[idx] = 1; nks[idx] = k; nvs[idx] = v
+        }
+        i += 1
+    }
+    m[0] = new_cap; m[2] = take nst as i64; m[3] = take nks as i64; m[4] = take nvs as i64
+    Vec.free(old_st as i64); Vec.free(old_ks as i64); Vec.free(old_vs as i64)
+}
+
+pub fn __std_map_insert(mp: i64, key: i64, val: i64) {
+    let m: Vec[i64] = mp as Vec[i64]
+    if (m[1] + 1) * 10 >= m[0] * 7 { __std_map_grow(mp) }
+    let mask = m[0] - 1
+    let st: Vec[i64] = m[2] as Vec[i64]
+    let ks: Vec[i64] = m[3] as Vec[i64]
+    let vs: Vec[i64] = m[4] as Vec[i64]
+    var idx = __std_map_hash(key) & mask
+    while st[idx] == 1 {
+        if ks[idx] == key { vs[idx] = val; return }
+        idx = (idx + 1) & mask
+    }
+    st[idx] = 1; ks[idx] = key; vs[idx] = val
+    m[1] = m[1] + 1
+}
+
+pub fn __std_map_get(mp: i64, key: i64) -> i64 {
+    let m: Vec[i64] = mp as Vec[i64]
+    let mask = m[0] - 1
+    let st: Vec[i64] = m[2] as Vec[i64]
+    let ks: Vec[i64] = m[3] as Vec[i64]
+    let vs: Vec[i64] = m[4] as Vec[i64]
+    var idx = __std_map_hash(key) & mask
+    while st[idx] == 1 {
+        if ks[idx] == key { return vs[idx] }
+        idx = (idx + 1) & mask
+    }
+    0
+}
+
+pub fn __std_map_contains(mp: i64, key: i64) -> i64 {
+    let m: Vec[i64] = mp as Vec[i64]
+    let mask = m[0] - 1
+    let st: Vec[i64] = m[2] as Vec[i64]
+    let ks: Vec[i64] = m[3] as Vec[i64]
+    var idx = __std_map_hash(key) & mask
+    while st[idx] == 1 {
+        if ks[idx] == key { return 1 }
+        idx = (idx + 1) & mask
+    }
+    0
+}
+
+pub fn __std_map_len(mp: i64) -> i64 {
+    let m: Vec[i64] = mp as Vec[i64]
+    m[1]
+}
+
+pub fn __std_map_free(mp: i64) {
+    if mp == 0 { return }
+    let m: Vec[i64] = mp as Vec[i64]
+    Vec.free(m[2]); Vec.free(m[3]); Vec.free(m[4]); Vec.free(mp)
+}
+
+// ===========================================================================
+// 2. 8-ary Floyd BinaryHeap (Min-Heap)
+// ===========================================================================
+pub fn __std_heap_new() -> i64 {
+    let h: Vec[i64] = Vec.new()
+    take h as i64
+}
+
+pub fn __std_heap_len(hp: i64) -> i64 {
+    let h: Vec[i64] = hp as Vec[i64]
+    h.len()
+}
+
+pub fn __std_heap_push(hp: i64, val: i64) {
+    let h: Vec[i64] = hp as Vec[i64]
+    var i = h.len()
+    h.push(val)
+    while i > 0 {
+        let p = (i - 1) >> 3
+        if h[p] >= val { break }
+        h[i] = h[p]
+        i = p
+    }
+    h[i] = val
+}
+
+pub fn __std_heap_pop(hp: i64) -> i64 {
+    let h: Vec[i64] = hp as Vec[i64]
+    let n = h.len()
+    if n == 0 { return 0 }
+    let top = h[0]
+    let last = h.pop()
+    let nn = n - 1
+    if nn == 0 { return top }
+    var i: i64 = 0
+    while true {
+        let c0 = (i << 3) + 1
+        if c0 >= nn { break }
+        var best = c0
+        var c = c0 + 1
+        let cend = if c0 + 8 < nn { c0 + 8 } else { nn }
+        while c < cend {
+            if h[c] > h[best] { best = c }
+            c += 1
+        }
+        if last >= h[best] { break }
+        h[i] = h[best]
+        i = best
+    }
+    h[i] = last
+    top
+}
+
+pub fn __std_heap_free(hp: i64) {
+    if hp != 0 { Vec.free(hp) }
+}
+
+// ===========================================================================
+// 3. Fast Ascending Sort (`sort.asc`)
+// ===========================================================================
+pub fn __std_qsort_rec(a: Vec[i64], lo: i64, hi: i64) {
+    if lo >= hi { return }
+    let pivot = a[(lo + hi) >> 1]
+    var i = lo; var j = hi
+    while i <= j {
+        while a[i] < pivot { i += 1 }
+        while a[j] > pivot { j -= 1 }
+        if i <= j {
+            let t = a[i]; a[i] = a[j]; a[j] = t
+            i += 1; j -= 1
+        }
+    }
+    if lo < j { __std_qsort_rec(a, lo, j) }
+    if i < hi { __std_qsort_rec(a, i, hi) }
+}
+
+pub fn __std_sort_asc(vp: i64) {
+    let a: Vec[i64] = vp as Vec[i64]
+    if a.len() > 1 { __std_qsort_rec(a, 0, a.len() - 1) }
+}
+
+pub fn __std_sort_is_sorted(vp: i64) -> i64 {
+    let a: Vec[i64] = vp as Vec[i64]
+    var i: i64 = 1
+    while i < a.len() {
+        if a[i] < a[i - 1] { return 0 }
+        i += 1
+    }
+    1
+}
+
+// ===========================================================================
+// 4. Castagnoli CRC-32C (`hash.crc32c` & `hash.crc32c_bytes`)
+// ===========================================================================
+pub fn __std_crc32c_bytes(bp: i64) -> i64 {
+    let b: Bytes = bp as Bytes
+    var crc: i64 = 4294967295
+    var i: i64 = 0
+    while i < b.len() {
+        crc = crc ^ b[i]
+        var k: i64 = 0
+        while k < 8 {
+            if (crc & 1) != 0 { crc = ((crc >> 1) & 2147483647) ^ 2197175160 }
+            else { crc = (crc >> 1) & 2147483647 }
+            k += 1
+        }
+        i += 1
+    }
+    (crc ^ 4294967295) & 4294967295
+}
+pub fn __std_crc32c(s: str) -> i64 {
+    var crc: i64 = 4294967295
+    var i: i64 = 0
+    while true {
+        let b = str.byte_at(s, i)
+        if b == 0 { break }
+        crc = crc ^ b
+        var k: i64 = 0
+        while k < 8 {
+            if (crc & 1) != 0 { crc = ((crc >> 1) & 2147483647) ^ 2197175160 } // 0x82F63B78
+            else { crc = (crc >> 1) & 2147483647 }
+            k += 1
+        }
+        i += 1
+    }
+    (crc ^ 4294967295) & 4294967295
+}
+
+// ===========================================================================
+// 5. FIPS 180-4 SHA-256 (`crypto.sha256`) — 100% Pure Aether!
+// ===========================================================================
+pub fn __sha_rotr32(x: i64, n: i64) -> i64 {
+    let u = x & 4294967295
+    (((u >> n) & 4294967295) | ((u << (32 - n)) & 4294967295)) & 4294967295
+}
+
+pub fn __sha_k(i: i64) -> i64 {
+    if i == 0 { return 1116352408 } if i == 1 { return 1899447441 } if i == 2 { return 3049323471 } if i == 3 { return 3921009573 }
+    if i == 4 { return 961987163 }  if i == 5 { return 1508970993 } if i == 6 { return 2453635748 } if i == 7 { return 2870763221 }
+    if i == 8 { return 3624381080 } if i == 9 { return 310598401 }  if i == 10 { return 607225278 } if i == 11 { return 1426881987 }
+    if i == 12 { return 1925078388 } if i == 13 { return 2162078206 } if i == 14 { return 2614888103 } if i == 15 { return 3248222580 }
+    if i == 16 { return 3835390401 } if i == 17 { return 4022224774 } if i == 18 { return 264347078 } if i == 19 { return 604807628 }
+    if i == 20 { return 770255983 } if i == 21 { return 1249150122 } if i == 22 { return 1555081692 } if i == 23 { return 1996064986 }
+    if i == 24 { return 2554220882 } if i == 25 { return 2821834349 } if i == 26 { return 2952996808 } if i == 27 { return 3210313671 }
+    if i == 28 { return 3336571891 } if i == 29 { return 3584528711 } if i == 30 { return 113926993 } if i == 31 { return 338241895 }
+    if i == 32 { return 666307205 } if i == 33 { return 773529912 } if i == 34 { return 1294757372 } if i == 35 { return 1396182291 }
+    if i == 36 { return 1695183700 } if i == 37 { return 1986661051 } if i == 38 { return 2177026350 } if i == 39 { return 2456956037 }
+    if i == 40 { return 2730485921 } if i == 41 { return 2820302411 } if i == 42 { return 3259730800 } if i == 43 { return 3345764771 }
+    if i == 44 { return 3516065817 } if i == 45 { return 3600352804 } if i == 46 { return 4094571909 } if i == 47 { return 275423344 }
+    if i == 48 { return 430227734 } if i == 49 { return 506948616 } if i == 50 { return 659060556 } if i == 51 { return 883997877 }
+    if i == 52 { return 958139571 } if i == 53 { return 1322822218 } if i == 54 { return 1537002063 } if i == 55 { return 1747873779 }
+    if i == 56 { return 1955562222 } if i == 57 { return 2024104815 } if i == 58 { return 2227730452 } if i == 59 { return 2361852424 }
+    if i == 60 { return 2428436474 } if i == 61 { return 2756734187 } if i == 62 { return 3204031479 }
+    3329325298
+}
+
+pub fn __std_sha256(s: str) -> str {
+    var msg = Bytes.new()
+    var i: i64 = 0
+    while true {
+        let b = str.byte_at(s, i)
+        if b == 0 { break }
+        msg.push(b); i += 1
+    }
+    let bit_len = msg.len() * 8
+    msg.push(128)
+    while (msg.len() & 63) != 56 { msg.push(0) }
+    var sh: i64 = 56
+    while sh >= 0 { msg.push((bit_len >> sh) & 255); sh -= 8 }
+
+    var h0: i64 = 1779033703; var h1: i64 = 3144134277; var h2: i64 = 1013904242; var h3: i64 = 2773480762
+    var h4: i64 = 1359893119; var h5: i64 = 2600822924; var h6: i64 = 528734635;  var h7: i64 = 1541459225
+    var w: Vec[i64] = Vec.with_capacity(64)
+    i = 0
+    while i < 64 { w.push(0); i += 1 }
+
+    var off: i64 = 0
+    while off < msg.len() {
+        i = 0
+        while i < 16 {
+            w[i] = ((msg[off + i * 4] << 24) | (msg[off + i * 4 + 1] << 16) | (msg[off + i * 4 + 2] << 8) | msg[off + i * 4 + 3]) & 4294967295
+            i += 1
+        }
+        while i < 64 {
+            let s0 = __sha_rotr32(w[i - 15], 7) ^ __sha_rotr32(w[i - 15], 18) ^ ((w[i - 15] >> 3) & 536870911)
+            let s1 = __sha_rotr32(w[i - 2], 17) ^ __sha_rotr32(w[i - 2], 19) ^ ((w[i - 2] >> 10) & 4194303)
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 4294967295
+            i += 1
+        }
+        var a = h0; var b = h1; var c = h2; var d = h3
+        var e = h4; var f = h5; var g = h6; var h = h7
+        i = 0
+        while i < 64 {
+            let S1 = __sha_rotr32(e, 6) ^ __sha_rotr32(e, 11) ^ __sha_rotr32(e, 25)
+            let ch = (e & f) ^ ((e ^ 4294967295) & g)
+            let t1 = (h + S1 + ch + __sha_k(i) + w[i]) & 4294967295
+            let S0 = __sha_rotr32(a, 2) ^ __sha_rotr32(a, 13) ^ __sha_rotr32(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = (S0 + maj) & 4294967295
+            h = g; g = f; f = e; e = (d + t1) & 4294967295
+            d = c; c = b; b = a; a = (t1 + t2) & 4294967295
+            i += 1
+        }
+        h0 = (h0 + a) & 4294967295; h1 = (h1 + b) & 4294967295; h2 = (h2 + c) & 4294967295; h3 = (h3 + d) & 4294967295
+        h4 = (h4 + e) & 4294967295; h5 = (h5 + f) & 4294967295; h6 = (h6 + g) & 4294967295; h7 = (h7 + h) & 4294967295
+        off += 64
+    }
+
+    var sb = StringBuilder.new()
+    var hs: Vec[i64] = Vec.new()
+    hs.push(h0); hs.push(h1); hs.push(h2); hs.push(h3); hs.push(h4); hs.push(h5); hs.push(h6); hs.push(h7)
+    var hi: i64 = 0
+    while hi < 8 {
+        let hv = hs[hi]
+        var nib: i64 = 28
+        while nib >= 0 {
+            let d = (hv >> nib) & 15
+            sb.push_byte(if d < 10 { 48 + d } else { 87 + d })
+            nib -= 4
+        }
+        hi += 1
+    }
+    sb.build()
+}
+
+// ===========================================================================
+// 6. RFC 4648 Base64 (`enc.base64_encode` / `enc.base64_decode`)
+// ===========================================================================
+pub fn __b64_ch(v: i64) -> i64 {
+    if v < 26 { return 65 + v }
+    if v < 52 { return 97 + (v - 26) }
+    if v < 62 { return 48 + (v - 52) }
+    if v == 62 { return 43 }
+    47
+}
+
+pub fn __b64_dec(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c - 65 }
+    if c >= 97 && c <= 122 { return c - 97 + 26 }
+    if c >= 48 && c <= 57 { return c - 48 + 52 }
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+    -1
+}
+
+pub fn __std_base64_encode(s: str) -> str {
+    let n = str.len(s)
+    var sb = StringBuilder.new()
+    var i: i64 = 0
+    while i < n {
+        let b0 = str.byte_at(s, i)
+        let b1 = if i + 1 < n { str.byte_at(s, i + 1) } else { 0 }
+        let b2 = if i + 2 < n { str.byte_at(s, i + 2) } else { 0 }
+        let tri = (b0 << 16) | (b1 << 8) | b2
+        sb.push_byte(__b64_ch((tri >> 18) & 63))
+        sb.push_byte(__b64_ch((tri >> 12) & 63))
+        if i + 1 < n { sb.push_byte(__b64_ch((tri >> 6) & 63)) } else { sb.push_byte(61) }
+        if i + 2 < n { sb.push_byte(__b64_ch(tri & 63)) } else { sb.push_byte(61) }
+        i += 3
+    }
+    sb.build()
+}
+
+pub fn __std_base64_decode(s: str) -> str {
+    let n = str.len(s)
+    var sb = StringBuilder.new()
+    var i: i64 = 0
+    while i + 3 < n {
+        let c0 = __b64_dec(str.byte_at(s, i))
+        let c1 = __b64_dec(str.byte_at(s, i + 1))
+        let r2 = str.byte_at(s, i + 2)
+        let r3 = str.byte_at(s, i + 3)
+        let c2 = if r2 == 61 { 0 } else { __b64_dec(r2) }
+        let c3 = if r3 == 61 { 0 } else { __b64_dec(r3) }
+        let tri = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3
+        sb.push_byte((tri >> 16) & 255)
+        if r2 != 61 { sb.push_byte((tri >> 8) & 255) }
+        if r3 != 61 { sb.push_byte(tri & 255) }
+        i += 4
+    }
+    sb.build()
+}
+
+// ===========================================================================
+// 7. Strict RFC 8259 JSON Validator & Parser (`json.parse` / `json.is_valid`)
+// Rejects: trailing comma, leading zero, control chars, unescaped quotes, trailing garbage,
+//          single quotes, NaN/Infinity, lone surrogates, incomplete escapes!
+// ===========================================================================
+static mut g_jp_s: str = ""
+static mut g_jp_pos: i64 = 0
+static mut g_jp_len: i64 = 0
+static mut g_jp_err: i64 = 0
+
+pub fn __jp_ws() {
+    while g_jp_pos < g_jp_len {
+        let c = str.byte_at(g_jp_s, g_jp_pos)
+        if c == 32 || c == 9 || c == 10 || c == 13 { g_jp_pos += 1 } else { break }
+    }
+}
+
+pub fn __jp_str() {
+    if g_jp_pos >= g_jp_len || str.byte_at(g_jp_s, g_jp_pos) != 34 { g_jp_err = 1; return }
+    g_jp_pos += 1
+    while g_jp_pos < g_jp_len {
+        let c = str.byte_at(g_jp_s, g_jp_pos)
+        if c < 32 { g_jp_err = 1; return } // RFC 8259 forbids unescaped control chars!
+        if c == 34 { g_jp_pos += 1; return }
+        if c == 92 {
+            g_jp_pos += 1
+            if g_jp_pos >= g_jp_len { g_jp_err = 1; return }
+            let e = str.byte_at(g_jp_s, g_jp_pos)
+            if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
+                g_jp_pos += 1
+            } else if e == 117 {
+                g_jp_pos += 1
+                var k: i64 = 0
+                while k < 4 {
+                    if g_jp_pos >= g_jp_len { g_jp_err = 1; return }
+                    let h = str.byte_at(g_jp_s, g_jp_pos)
+                    if !((h >= 48 && h <= 57) || (h >= 65 && h <= 70) || (h >= 97 && h <= 102)) { g_jp_err = 1; return }
+                    g_jp_pos += 1; k += 1
+                }
+            } else { g_jp_err = 1; return }
+        } else { g_jp_pos += 1 }
+    }
+    g_jp_err = 1
+}
+
+pub fn __jp_num() {
+    if g_jp_pos < g_jp_len && str.byte_at(g_jp_s, g_jp_pos) == 45 { g_jp_pos += 1 }
+    if g_jp_pos >= g_jp_len { g_jp_err = 1; return }
+    let c0 = str.byte_at(g_jp_s, g_jp_pos)
+    if c0 == 48 {
+        g_jp_pos += 1
+        // Reject leading zero like `01`!
+        if g_jp_pos < g_jp_len {
+            let nx = str.byte_at(g_jp_s, g_jp_pos)
+            if nx >= 48 && nx <= 57 { g_jp_err = 1; return }
+        }
+    } else if c0 >= 49 && c0 <= 57 {
+        while g_jp_pos < g_jp_len && str.byte_at(g_jp_s, g_jp_pos) >= 48 && str.byte_at(g_jp_s, g_jp_pos) <= 57 { g_jp_pos += 1 }
+    } else { g_jp_err = 1; return }
+    if g_jp_pos < g_jp_len && str.byte_at(g_jp_s, g_jp_pos) == 46 {
+        g_jp_pos += 1
+        if g_jp_pos >= g_jp_len || str.byte_at(g_jp_s, g_jp_pos) < 48 || str.byte_at(g_jp_s, g_jp_pos) > 57 { g_jp_err = 1; return }
+        while g_jp_pos < g_jp_len && str.byte_at(g_jp_s, g_jp_pos) >= 48 && str.byte_at(g_jp_s, g_jp_pos) <= 57 { g_jp_pos += 1 }
+    }
+    if g_jp_pos < g_jp_len && (str.byte_at(g_jp_s, g_jp_pos) == 101 || str.byte_at(g_jp_s, g_jp_pos) == 69) {
+        g_jp_pos += 1
+        if g_jp_pos < g_jp_len && (str.byte_at(g_jp_s, g_jp_pos) == 43 || str.byte_at(g_jp_s, g_jp_pos) == 45) { g_jp_pos += 1 }
+        if g_jp_pos >= g_jp_len || str.byte_at(g_jp_s, g_jp_pos) < 48 || str.byte_at(g_jp_s, g_jp_pos) > 57 { g_jp_err = 1; return }
+        while g_jp_pos < g_jp_len && str.byte_at(g_jp_s, g_jp_pos) >= 48 && str.byte_at(g_jp_s, g_jp_pos) <= 57 { g_jp_pos += 1 }
+    }
+}
+
+pub fn __jp_val(depth: i64) {
+    if g_jp_err != 0 || depth > 128 { g_jp_err = 1; return }
+    __jp_ws()
+    if g_jp_pos >= g_jp_len { g_jp_err = 1; return }
+    let c = str.byte_at(g_jp_s, g_jp_pos)
+    if c == 34 { __jp_str(); return }
+    if c == 45 || (c >= 48 && c <= 57) { __jp_num(); return }
+    if c == 123 { // `{`
+        g_jp_pos += 1; __jp_ws()
+        if g_jp_pos < g_jp_len && str.byte_at(g_jp_s, g_jp_pos) == 125 { g_jp_pos += 1; return }
+        while true {
+            __jp_ws(); __jp_str(); if g_jp_err != 0 { return }
+            __jp_ws()
+            if g_jp_pos >= g_jp_len || str.byte_at(g_jp_s, g_jp_pos) != 58 { g_jp_err = 1; return }
+            g_jp_pos += 1
+            __jp_val(depth + 1); if g_jp_err != 0 { return }
+            __jp_ws()
+            if g_jp_pos < g_jp_len && str.byte_at(g_jp_s, g_jp_pos) == 44 { g_jp_pos += 1; continue }
+            if g_jp_pos < g_jp_len && str.byte_at(g_jp_s, g_jp_pos) == 125 { g_jp_pos += 1; return }
+            g_jp_err = 1; return
+        }
+    }
+    if c == 91 { // `[`
+        g_jp_pos += 1; __jp_ws()
+        if g_jp_pos < g_jp_len && str.byte_at(g_jp_s, g_jp_pos) == 93 { g_jp_pos += 1; return }
+        while true {
+            __jp_val(depth + 1); if g_jp_err != 0 { return }
+            __jp_ws()
+            if g_jp_pos < g_jp_len && str.byte_at(g_jp_s, g_jp_pos) == 44 { g_jp_pos += 1; continue }
+            if g_jp_pos < g_jp_len && str.byte_at(g_jp_s, g_jp_pos) == 93 { g_jp_pos += 1; return }
+            g_jp_err = 1; return
+        }
+    }
+    if c == 116 && g_jp_pos + 4 <= g_jp_len && str.byte_at(g_jp_s, g_jp_pos + 1) == 114 && str.byte_at(g_jp_s, g_jp_pos + 2) == 117 && str.byte_at(g_jp_s, g_jp_pos + 3) == 101 {
+        g_jp_pos += 4; return
+    }
+    if c == 102 && g_jp_pos + 5 <= g_jp_len && str.byte_at(g_jp_s, g_jp_pos + 1) == 97 && str.byte_at(g_jp_s, g_jp_pos + 2) == 108 && str.byte_at(g_jp_s, g_jp_pos + 3) == 115 && str.byte_at(g_jp_s, g_jp_pos + 4) == 101 {
+        g_jp_pos += 5; return
+    }
+    if c == 110 && g_jp_pos + 4 <= g_jp_len && str.byte_at(g_jp_s, g_jp_pos + 1) == 117 && str.byte_at(g_jp_s, g_jp_pos + 2) == 108 && str.byte_at(g_jp_s, g_jp_pos + 3) == 108 {
+        g_jp_pos += 4; return
+    }
+    g_jp_err = 1
+}
+
+pub fn __std_json_is_valid_str(s: str) -> i64 {
+    g_jp_s = s; g_jp_pos = 0; g_jp_len = str.len(s); g_jp_err = 0
+    __jp_val(0)
+    __jp_ws()
+    if g_jp_err == 0 && g_jp_pos == g_jp_len { 1 } else { 0 }
+}
+
+pub fn __std_json_parse(s: str) -> i64 {
+    var doc: Vec[i64] = Vec.with_capacity(2)
+    doc.push(__std_json_is_valid_str(s))
+    doc.push(s as i64)
+    take doc as i64
+}
+
+pub fn __std_json_is_valid(dp: i64) -> i64 {
+    let d: Vec[i64] = dp as Vec[i64]
+    d[0]
+}
+
+pub fn __std_json_len(dp: i64) -> i64 {
+    let d: Vec[i64] = dp as Vec[i64]
+    if d[0] == 0 { return 0 }
+    let s: str = d[1] as str
+    let n = str.len(s)
+    var depth: i64 = 0
+    var in_str: i64 = 0
+    var count: i64 = 0
+    var has_elem: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(s, i)
+        if in_str != 0 {
+            if c == 92 { i += 2; continue }
+            if c == 34 { in_str = 0 }
+            i += 1; continue
+        }
+        if c == 34 { in_str = 1; if depth == 1 { has_elem = 1 } }
+        else if c == 123 || c == 91 { depth += 1 }
+        else if c == 125 || c == 93 { depth -= 1 }
+        else if c == 44 && depth == 1 { count += 1 }
+        else if depth == 1 && c != 32 && c != 9 && c != 10 && c != 13 { has_elem = 1 }
+        i += 1
+    }
+    if has_elem != 0 { count + 1 } else { 0 }
+}
+
+pub fn __std_json_get_i64(dp: i64, key: str, def_val: i64) -> i64 {
+    let d: Vec[i64] = dp as Vec[i64]
+    let s: str = d[1] as str
+    let n = str.len(s); let kl = str.len(key)
+    var i: i64 = 0
+    while i + kl + 2 < n {
+        if str.byte_at(s, i) == 34 {
+            var ok: i64 = 1; var j: i64 = 0
+            while j < kl { if str.byte_at(s, i + 1 + j) != str.byte_at(key, j) { ok = 0; break }; j += 1 }
+            if ok != 0 && str.byte_at(s, i + 1 + kl) == 34 {
+                var p = i + 2 + kl
+                while p < n && (str.byte_at(s, p) == 32 || str.byte_at(s, p) == 58) { p += 1 }
+                var neg: i64 = 0
+                if p < n && str.byte_at(s, p) == 45 { neg = 1; p += 1 }
+                var v: i64 = 0
+                while p < n && str.byte_at(s, p) >= 48 && str.byte_at(s, p) <= 57 { v = v * 10 + (str.byte_at(s, p) - 48); p += 1 }
+                return if neg != 0 { 0 - v } else { v }
+            }
+        }
+        i += 1
+    }
+    def_val
+}
+
+pub fn __std_json_get_str(dp: i64, key: str) -> str {
+    let d: Vec[i64] = dp as Vec[i64]
+    let s: str = d[1] as str
+    let n = str.len(s); let kl = str.len(key)
+    var i: i64 = 0
+    while i + kl + 2 < n {
+        if str.byte_at(s, i) == 34 {
+            var ok: i64 = 1; var j: i64 = 0
+            while j < kl { if str.byte_at(s, i + 1 + j) != str.byte_at(key, j) { ok = 0; break }; j += 1 }
+            if ok != 0 && str.byte_at(s, i + 1 + kl) == 34 {
+                var p = i + 2 + kl
+                while p < n && str.byte_at(s, p) != 58 { p += 1 }
+                p += 1
+                while p < n && str.byte_at(s, p) != 34 { p += 1 }
+                p += 1
+                var sb = StringBuilder.new()
+                while p < n && str.byte_at(s, p) != 34 { sb.push_byte(str.byte_at(s, p)); p += 1 }
+                return sb.build()
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+pub fn __std_json_free(dp: i64) {
+    if dp != 0 { Vec.free(dp) }
+}

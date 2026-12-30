@@ -1,0 +1,123 @@
+// compiler/fmt.ae — Canonical Idempotent Aether Source Formatter (`aether fmt`)
+// Guarantees `fmt(fmt(src)) == fmt(src)`!
+
+pub fn fmt_indent(mut out: Bytes, depth: i64) {
+    var i: i64 = 0
+    while i < depth * 4 {
+        out.push(32)
+        i += 1
+    }
+}
+
+pub fn fmt_source(src_start: i64, src_end: i64) -> Bytes {
+    var out = Bytes.with_capacity(src_end - src_start + 256)
+    var i = src_start
+    var depth: i64 = 0
+    var at_line_start: i64 = 1
+    var blank_run: i64 = 0
+
+    while i < src_end {
+        // Trim leading whitespace on each line
+        var line_start = i
+        while line_start < src_end && (g_sbuf[line_start] == 32 || g_sbuf[line_start] == 9 || g_sbuf[line_start] == 13) {
+            line_start += 1
+        }
+        var line_end = line_start
+        while line_end < src_end && g_sbuf[line_end] != 10 {
+            line_end += 1
+        }
+        var trim_end = line_end
+        while trim_end > line_start && (g_sbuf[trim_end - 1] == 32 || g_sbuf[trim_end - 1] == 9 || g_sbuf[trim_end - 1] == 13) {
+            trim_end -= 1
+        }
+
+        if trim_end == line_start {
+            // Collapse multiple consecutive blank lines to at most 1
+            if out.len() > 0 && blank_run == 0 {
+                out.push(10)
+                blank_run = 1
+            }
+            i = if line_end < src_end { line_end + 1 } else { src_end }
+            continue
+        }
+        blank_run = 0
+
+        // Dedent before emitting if line starts with `}`
+        var lead_close: i64 = 0
+        if g_sbuf[line_start] == 125 {
+            lead_close = 1
+            if depth > 0 { depth -= 1 }
+        }
+        fmt_indent(out, depth)
+
+        // Emit line with normalized spacing (preserving strings & comments verbatim)
+        var j = line_start
+        var in_str: i64 = 0
+        var in_comment: i64 = 0
+        var net_braces: i64 = 0
+        while j < trim_end {
+            let c = g_sbuf[j]
+            if in_comment != 0 {
+                out.push(c)
+                j += 1
+                continue
+            }
+            if in_str != 0 {
+                out.push(c)
+                if c == 92 && j + 1 < trim_end {
+                    out.push(g_sbuf[j + 1])
+                    j += 2
+                    continue
+                }
+                if c == 34 { in_str = 0 }
+                j += 1
+                continue
+            }
+            if c == 47 && j + 1 < trim_end && g_sbuf[j + 1] == 47 {
+                in_comment = 1
+                out.push(c)
+                j += 1
+                continue
+            }
+            if c == 34 {
+                in_str = 1
+                out.push(c)
+                j += 1
+                continue
+            }
+            if c == 123 { net_braces += 1 }
+            else if c == 125 { net_braces -= 1 }
+            // Collapse runs of internal spaces/tabs to single space
+            if c == 32 || c == 9 {
+                if out.len() > 0 && out[out.len() - 1] != 32 {
+                    out.push(32)
+                }
+                j += 1
+                continue
+            }
+            out.push(c)
+            j += 1
+        }
+        out.push(10)
+
+        // Adjust brace depth for next line (account for lead_close already decremented)
+        let delta = net_braces + lead_close
+        depth = depth + delta
+        if depth < 0 { depth = 0 }
+
+        at_line_start = 1
+        i = if line_end < src_end { line_end + 1 } else { src_end }
+    }
+    // Guarantee strictly one trailing newline (idempotent even with trailing blank lines!)
+    var end_len = out.len()
+    while end_len > 1 && out[end_len - 1] == 10 && out[end_len - 2] == 10 {
+        end_len -= 1
+    }
+    if end_len < out.len() {
+        var trimmed = Bytes.with_capacity(end_len)
+        var k: i64 = 0
+        while k < end_len { trimmed.push(out[k]); k += 1 }
+        return trimmed
+    }
+    out
+}

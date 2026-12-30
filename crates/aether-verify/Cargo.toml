@@ -1,9 +1,0 @@
-[package]
-name = "aether-verify"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-aether-diag = { path = "../aether-diag" }
-aether-syntax = { path = "../aether-syntax" }
-aether-types = { path = "../aether-types" }

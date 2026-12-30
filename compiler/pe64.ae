@@ -1,0 +1,244 @@
+// compiler/pe64.ae — Standalone Zero-Dependency Windows x86_64 PE32+ (.exe) Emitter
+// 100% Pure Aether — ZERO MSVC, ZERO Clang, ZERO External Linker! Imports ONLY `kernel32.dll`!
+
+// Canonical Data Section Layout (relative to data_rva):
+//   0..g_glob_off.len()*8 : user `static mut` globals
+//   after globals (aligned 16): internal runtime data symbols (DATA_IDX_*)
+const DATA_LIVE_ALLOCS: i64  = 0  // 8 bytes (atomic live alloc counter)
+const DATA_TOTAL_ALLOCS: i64 = 1  // 8 bytes
+const DATA_TOTAL_FREES: i64  = 2  // 8 bytes
+const DATA_EFF_STATE: i64    = 3  // 8192 bytes (algebraic effect stack)
+const DATA_SCRATCH: i64      = 4  // 256 bytes (general runtime scratch)
+const DATA_COUNT: i64        = 5
+
+pub fn data_sym_size(idx: i64) -> i64 {
+    if idx == DATA_EFF_STATE { return 8192 }
+    if idx == DATA_SCRATCH { return 4096 }
+    16
+}
+
+pub fn imp_name(idx: i64) -> str {
+    if idx == 0  { return "ExitProcess" }
+    if idx == 1  { return "GetStdHandle" }
+    if idx == 2  { return "WriteFile" }
+    if idx == 3  { return "ReadFile" }
+    if idx == 4  { return "CreateFileA" }
+    if idx == 5  { return "GetFileSizeEx" }
+    if idx == 6  { return "CloseHandle" }
+    if idx == 7  { return "GetCommandLineA" }
+    if idx == 8  { return "GetProcessHeap" }
+    if idx == 9  { return "HeapAlloc" }
+    if idx == 10 { return "HeapReAlloc" }
+    if idx == 11 { return "HeapFree" }
+    if idx == 12 { return "QueryPerformanceCounter" }
+    if idx == 13 { return "QueryPerformanceFrequency" }
+    if idx == 14 { return "VirtualAlloc" }
+    if idx == 15 { return "VirtualFree" }
+    if idx == 16 { return "GetFileAttributesA" }
+    if idx == 17 { return "CreateProcessA" }
+    if idx == 18 { return "WaitForSingleObject" }
+    if idx == 19 { return "GetExitCodeProcess" }
+    if idx == 20 { return "CreateThread" }
+    if idx == 21 { return "GetSystemInfo" }
+    if idx == 22 { return "InitializeCriticalSection" }
+    if idx == 23 { return "EnterCriticalSection" }
+    if idx == 24 { return "LeaveCriticalSection" }
+    if idx == 25 { return "DeleteCriticalSection" }
+    if idx == 26 { return "InitializeConditionVariable" }
+    if idx == 27 { return "SleepConditionVariableCS" }
+    if idx == 28 { return "WakeConditionVariable" }
+    "WakeAllConditionVariable"
+}
+
+pub fn pe_write_shdr(mut out: Bytes, at: i64, name: str, vsize: i64, rva: i64, rsize: i64, rptr: i64, chars: i64) {
+    var i: i64 = 0
+    while i < 8 {
+        let b = str.byte_at(name, i)
+        if b == 0 { break }
+        out[at + i] = b
+        i += 1
+    }
+    bytes_patch_u32(out, at + 8, vsize)
+    bytes_patch_u32(out, at + 12, rva)
+    bytes_patch_u32(out, at + 16, rsize)
+    bytes_patch_u32(out, at + 20, rptr)
+    bytes_patch_u32(out, at + 36, chars)
+}
+
+pub fn emit_pe64_bytes() -> Bytes {
+    let text_rva: i64 = 4096
+    let text_vsize = g_code.len()
+    let text_rsize = align_up(text_vsize, 512)
+    let rdata_rva = align_up(text_rva + text_vsize, 4096)
+
+    // 1. Build .rdata: string literals + Import Directory + ILT + IAT + DLL name + Hint/Names
+    var rdata = Bytes.with_capacity(4096)
+    var li: i64 = 0
+    while li < g_lit_off.len() {
+        g_lit_rva[li] = rdata_rva + rdata.len()
+        bytes_push_slice(rdata, g_lit_off[li], g_lit_len[li])
+        rdata.push(0)
+        li += 1
+    }
+    while (rdata.len() & 7) != 0 { rdata.push(0) }
+
+    let id_off = rdata.len()
+    let id_rva = rdata_rva + id_off
+    var z: i64 = 0
+    while z < 40 { rdata.push(0); z += 1 }
+
+    let tbl_bytes = (IMP_COUNT + 1) * 8
+    let ilt_off = rdata.len()
+    let ilt_rva = rdata_rva + ilt_off
+    z = 0
+    while z < tbl_bytes { rdata.push(0); z += 1 }
+
+    let iat_off = rdata.len()
+    let iat_rva = rdata_rva + iat_off
+    z = 0
+    while z < tbl_bytes { rdata.push(0); z += 1 }
+
+    let dll_rva = rdata_rva + rdata.len()
+    bytes_push_str(rdata, "KERNEL32.dll")
+    rdata.push(0)
+    if (rdata.len() & 1) != 0 { rdata.push(0) }
+
+    var iat_rvas: Vec[i64] = Vec.new()
+    var ii: i64 = 0
+    while ii < IMP_COUNT {
+        if (rdata.len() & 1) != 0 { rdata.push(0) }
+        let hn_rva = rdata_rva + rdata.len()
+        bytes_push_u16(rdata, 0)
+        bytes_push_str(rdata, imp_name(ii))
+        rdata.push(0)
+        bytes_patch_u64(rdata, ilt_off + ii * 8, hn_rva)
+        bytes_patch_u64(rdata, iat_off + ii * 8, hn_rva)
+        iat_rvas.push(iat_rva + ii * 8)
+        ii += 1
+    }
+
+    bytes_patch_u32(rdata, id_off, ilt_rva)
+    bytes_patch_u32(rdata, id_off + 12, dll_rva)
+    bytes_patch_u32(rdata, id_off + 16, iat_rva)
+
+    let rdata_vsize = rdata.len()
+    let rdata_rsize = align_up(rdata_vsize, 512)
+
+    // 2. Build .data: user globals + runtime internal data symbols
+    let data_rva = align_up(rdata_rva + rdata_vsize, 4096)
+    var data = Bytes.with_capacity(9216)
+    var gi: i64 = 0
+    while gi < g_glob_off.len() {
+        g_glob_rva[gi] = data_rva + data.len()
+        if g_glob_is_str[gi] != 0 {
+            bytes_push_u64(data, 0)
+        } else {
+            bytes_push_u64(data, g_glob_init[gi])
+        }
+        gi += 1
+    }
+    while (data.len() & 15) != 0 { data.push(0) }
+    var data_rvas: Vec[i64] = Vec.new()
+    var di: i64 = 0
+    while di < DATA_COUNT {
+        data_rvas.push(data_rva + data.len())
+        let sz = data_sym_size(di)
+        var k: i64 = 0
+        while k < sz { data.push(0); k += 1 }
+        di += 1
+    }
+    let data_vsize = data.len()
+    let data_rsize = align_up(data_vsize, 512)
+
+    // 3. Patch all relocations in g_code
+    var ri: i64 = 0
+    while ri < g_rel_at.len() {
+        let at = g_rel_at[ri]
+        let rk = g_rel_kind[ri]
+        let idx = g_rel_idx[ri]
+        let next_rva = text_rva + at + 4
+        var target_rva: i64 = 0
+        if rk == RK_CALL || rk == RK_FNADDR {
+            let sp = g_sym_pos[idx]
+            if sp < 0 {
+                emit_diag("E0901", "PE64 link error: undefined symbol", 0, g_sym_off[idx], g_sym_len[idx], 0, 0)
+            }
+            target_rva = text_rva + sp
+        } else if rk == RK_IAT {
+            target_rva = iat_rvas[idx]
+        } else if rk == RK_STR {
+            target_rva = g_lit_rva[idx]
+        } else if rk == RK_GLOB {
+            target_rva = g_glob_rva[idx]
+        } else if rk == RK_DATA {
+            target_rva = data_rvas[idx]
+        }
+        patch32(at, target_rva - next_rva)
+        ri += 1
+    }
+
+    // 4. Assemble complete PE32+ executable
+    let hdr_size: i64 = 512
+    let text_rptr = hdr_size
+    let rdata_rptr = text_rptr + text_rsize
+    let data_rptr = rdata_rptr + rdata_rsize
+    let img_size = align_up(data_rva + data_vsize, 4096)
+    let start_sym = sym_cstr("_start")
+    let entry_rva = text_rva + g_sym_pos[start_sym]
+
+    let total = data_rptr + data_rsize
+    var out = Bytes.zeroed(total)
+
+    // DOS Header
+    out[0] = 77; out[1] = 90 // "MZ"
+    bytes_patch_u32(out, 60, 128) // e_lfanew = 0x80
+
+    // PE Signature + COFF Header at 0x80
+    out[128] = 80; out[129] = 69 // "PE\0\0"
+    let coff: i64 = 132
+    bytes_patch_u32(out, coff, 34404 | (3 << 16)) // Machine=0x8664, NumberOfSections=3
+    bytes_patch_u32(out, coff + 16, 240 | (35 << 16)) // SizeOfOpt=240, Chars=0x0023
+
+    // Optional Header PE32+ at 152 (0x98)
+    let opt: i64 = 152
+    out[opt] = 11; out[opt + 1] = 2; out[opt + 2] = 2 // Magic=0x020B, MajorLinker=2
+    bytes_patch_u32(out, opt + 4, text_rsize)
+    bytes_patch_u32(out, opt + 8, rdata_rsize + data_rsize)
+    bytes_patch_u32(out, opt + 16, entry_rva)
+    bytes_patch_u32(out, opt + 20, text_rva)
+    bytes_patch_u64(out, opt + 24, 5368709120) // ImageBase = 0x140000000
+    bytes_patch_u32(out, opt + 32, 4096) // SectionAlignment
+    bytes_patch_u32(out, opt + 36, 512)  // FileAlignment
+    out[opt + 40] = 6; out[opt + 48] = 6 // OS/Subsystem version 6.0
+    bytes_patch_u32(out, opt + 56, img_size)
+    bytes_patch_u32(out, opt + 60, hdr_size)
+    out[opt + 68] = 3 // CONSOLE
+    out[opt + 70] = 0; out[opt + 71] = 129 // DllCharacteristics = 0x8100 (NX_COMPAT | TSA)
+    bytes_patch_u64(out, opt + 72, 16777216) // 16 MiB Stack Reserve
+    bytes_patch_u64(out, opt + 80, 262144)   // 256 KiB Stack Commit
+    bytes_patch_u64(out, opt + 88, 1048576)
+    bytes_patch_u64(out, opt + 96, 65536)
+    bytes_patch_u32(out, opt + 108, 16) // NumberOfRvaAndSizes
+
+    // Data Directories at opt + 112
+    let dd = opt + 112
+    bytes_patch_u32(out, dd + 8, id_rva)
+    bytes_patch_u32(out, dd + 12, 40)
+    bytes_patch_u32(out, dd + 96, iat_rva)
+    bytes_patch_u32(out, dd + 100, tbl_bytes)
+
+    // Section Headers at opt + 240 = 392 (0x188)
+    let sh = opt + 240
+    pe_write_shdr(out, sh,      ".text",  text_vsize,  text_rva,  text_rsize,  text_rptr,  1610612768) // 0x60000020
+    pe_write_shdr(out, sh + 40, ".rdata", rdata_vsize, rdata_rva, rdata_rsize, rdata_rptr, 1073741888) // 0x40000040
+    pe_write_shdr(out, sh + 80, ".data",  data_vsize,  data_rva,  data_rsize,  data_rptr,  -1073741760) // 0xC0000040
+
+    // Copy section payloads
+    var k: i64 = 0
+    while k < text_vsize { out[text_rptr + k] = g_code[k]; k += 1 }
+    k = 0
+    while k < rdata_vsize { out[rdata_rptr + k] = rdata[k]; k += 1 }
+    k = 0
+    while k < data_vsize { out[data_rptr + k] = data[k]; k += 1 }
+    out
+}

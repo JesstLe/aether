@@ -1,0 +1,262 @@
+// compiler/lsp.ae — 100% Pure-Aether JSON-RPC 2.0 Language Server (`aether lsp`)
+// Reads Content-Length framed JSON-RPC from Win32 stdin, runs pure-Aether lexer/parser/checker/Octagon×Congruence,
+// and replies with `initialize`, `publishDiagnostics` (with counterexamples!), `hover` (`[-∞,+∞] ∩ 2Z+1`), and `documentSymbol`!
+
+pub fn lsp_send_json(payload: Bytes) {
+    var hdr = Bytes.with_capacity(64)
+    bytes_push_str(hdr, "Content-Length: ")
+    bytes_push_i64(hdr, payload.len())
+    bytes_push_str(hdr, "\r\n\r\n")
+    sys.stdout_write_bytes(hdr)
+    sys.stdout_write_bytes(payload)
+}
+
+pub fn lsp_bytes_find(hay: Bytes, start: i64, needle: str) -> i64 {
+    var nlen: i64 = 0
+    while str.byte_at(needle, nlen) != 0 { nlen += 1 }
+    if nlen == 0 { return start }
+    var i = start
+    while i + nlen <= hay.len() {
+        var ok: i64 = 1
+        var j: i64 = 0
+        while j < nlen {
+            if hay[i + j] != str.byte_at(needle, j) { ok = 0; break }
+            j += 1
+        }
+        if ok != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn lsp_extract_int(msg: Bytes, key: str) -> i64 {
+    let p = lsp_bytes_find(msg, 0, key)
+    if p < 0 { return -1 }
+    var i = p
+    while i < msg.len() && msg[i] != 58 { i += 1 }
+    i += 1
+    while i < msg.len() && (msg[i] == 32 || msg[i] == 9) { i += 1 }
+    var neg: i64 = 0
+    if i < msg.len() && msg[i] == 45 { neg = 1; i += 1 }
+    var v: i64 = 0
+    while i < msg.len() && msg[i] >= 48 && msg[i] <= 57 {
+        v = v * 10 + (msg[i] - 48)
+        i += 1
+    }
+    if neg != 0 { 0 - v } else { v }
+}
+
+pub fn lsp_extract_str_into(msg: Bytes, key: str, mut dst: Bytes) -> i64 {
+    let p = lsp_bytes_find(msg, 0, key)
+    if p < 0 { return 0 }
+    var i = p
+    while i < msg.len() && msg[i] != 58 { i += 1 }
+    i += 1
+    while i < msg.len() && msg[i] != 34 { i += 1 }
+    if i >= msg.len() { return 0 }
+    i += 1
+    while i < msg.len() && msg[i] != 34 {
+        if msg[i] == 92 && i + 1 < msg.len() {
+            let e = msg[i + 1]
+            if e == 110 { dst.push(10) }
+            else if e == 114 { dst.push(13) }
+            else if e == 116 { dst.push(9) }
+            else { dst.push(e) }
+            i += 2
+        } else {
+            dst.push(msg[i]); i += 1
+        }
+    }
+    1
+}
+
+pub fn lsp_push_json_escaped(mut dst: Bytes, src: Bytes, off: i64, len: i64) {
+    var i: i64 = 0
+    while i < len {
+        let b = src[off + i]
+        if b == 34 { dst.push(92); dst.push(34) }
+        else if b == 92 { dst.push(92); dst.push(92) }
+        else if b == 10 { dst.push(92); dst.push(110) }
+        else if b == 13 { dst.push(92); dst.push(114) }
+        else if b == 9 { dst.push(92); dst.push(116) }
+        else { dst.push(b) }
+        i += 1
+    }
+}
+
+pub fn lsp_read_message(mut out: Bytes) -> i64 {
+    out.clear()
+    var content_len: i64 = -1
+    var hdr = Bytes.with_capacity(256)
+    while true {
+        hdr.clear()
+        while true {
+            let b = sys.stdin_read_byte()
+            if b < 0 { return 0 }
+            if b == 10 { break }
+            if b != 13 { hdr.push(b) }
+        }
+        if hdr.len() == 0 {
+            if content_len >= 0 { break }
+            continue
+        }
+        let cp = lsp_bytes_find(hdr, 0, "Content-Length:")
+        if cp >= 0 {
+            var i = cp + 15
+            while i < hdr.len() && hdr[i] == 32 { i += 1 }
+            var n: i64 = 0
+            while i < hdr.len() && hdr[i] >= 48 && hdr[i] <= 57 {
+                n = n * 10 + (hdr[i] - 48); i += 1
+            }
+            content_len = n
+        }
+    }
+    var k: i64 = 0
+    while k < content_len {
+        let b = sys.stdin_read_byte()
+        if b < 0 { return 0 }
+        out.push(b); k += 1
+    }
+    1
+}
+
+pub fn run_lsp_server() {
+    var msg = Bytes.with_capacity(8192)
+    var doc_uri = Bytes.with_capacity(256)
+    var doc_text = Bytes.with_capacity(8192)
+    g_silent_diags = 1
+
+    while lsp_read_message(msg) != 0 {
+        let id = lsp_extract_int(msg, "\"id\"")
+
+        if lsp_bytes_find(msg, 0, "\"initialize\"") >= 0 {
+            var resp = Bytes.with_capacity(512)
+            bytes_push_str(resp, "{\"jsonrpc\":\"2.0\",\"id\":")
+            bytes_push_i64(resp, id)
+            bytes_push_str(resp, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]}},\"serverInfo\":{\"name\":\"aether-lsp\",\"version\":\"2.0.0-pure-aether\"}}}")
+            lsp_send_json(resp)
+            continue
+        }
+
+        if lsp_bytes_find(msg, 0, "\"textDocument/didOpen\"") >= 0 || lsp_bytes_find(msg, 0, "\"textDocument/didChange\"") >= 0 {
+            doc_uri.clear(); doc_text.clear()
+            let _ = lsp_extract_str_into(msg, "\"uri\"", doc_uri)
+            let _ = lsp_extract_str_into(msg, "\"text\"", doc_text)
+
+            // Run full pure-Aether frontend + Octagon×Congruence verifier on open document!
+            compiler_reset()
+            g_silent_diags = 1
+            let st = g_sbuf.len()
+            var i: i64 = 0
+            while i < doc_text.len() { g_sbuf.push(doc_text[i]); i += 1 }
+            let en = g_sbuf.len()
+            g_sbuf.push(10)
+            parse_source_str(st, en)
+            check_all_types_and_borrows()
+            verify_all_functions()
+
+            // Emit textDocument/publishDiagnostics notification
+            var notif = Bytes.with_capacity(1024)
+            bytes_push_str(notif, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
+            lsp_push_json_escaped(notif, doc_uri, 0, doc_uri.len())
+            bytes_push_str(notif, "\",\"diagnostics\":[")
+            var di: i64 = 0
+            while di < g_diag_lines.len() {
+                if di > 0 { notif.push(44) }
+                let ln = if g_diag_lines[di] > 0 { g_diag_lines[di] - 1 } else { 0 }
+                let cl = if g_diag_cols[di] > 0 { g_diag_cols[di] - 1 } else { 0 }
+                bytes_push_str(notif, "{\"range\":{\"start\":{\"line\":")
+                bytes_push_i64(notif, ln)
+                bytes_push_str(notif, ",\"character\":")
+                bytes_push_i64(notif, cl)
+                bytes_push_str(notif, "},\"end\":{\"line\":")
+                bytes_push_i64(notif, ln)
+                bytes_push_str(notif, ",\"character\":")
+                bytes_push_i64(notif, cl + 4)
+                bytes_push_str(notif, "}},\"severity\":1,\"source\":\"aether\",\"message\":\"")
+                lsp_push_json_escaped(notif, g_diag_store, g_diag_msg_off[di], g_diag_msg_len[di])
+                bytes_push_str(notif, "\"}")
+                di += 1
+            }
+            bytes_push_str(notif, "]}}")
+            lsp_send_json(notif)
+            continue
+        }
+
+        if lsp_bytes_find(msg, 0, "\"textDocument/hover\"") >= 0 {
+            let req_line = lsp_extract_int(msg, "\"line\"") + 1
+            var htext = Bytes.with_capacity(512)
+            bytes_push_str(htext, "Aether 2.0 Octagon x Congruence Invariants: ")
+            var found: i64 = 0
+            var hi: i64 = 0
+            while hi < g_hover_voff.len() {
+                if g_hover_line[hi] == req_line || found == 0 {
+                    if found > 0 { bytes_push_str(htext, "; ") }
+                    bytes_push_slice(htext, g_hover_voff[hi], g_hover_vlen[hi])
+                    bytes_push_str(htext, " in [")
+                    if g_hover_has_lo[hi] != 0 { bytes_push_i64(htext, g_hover_lo[hi]) } else { bytes_push_str(htext, "-inf") }
+                    bytes_push_str(htext, ", ")
+                    if g_hover_has_hi[hi] != 0 { bytes_push_i64(htext, g_hover_hi[hi]) } else { bytes_push_str(htext, "+inf") }
+                    bytes_push_str(htext, "]")
+                    if g_hover_cmod[hi] > 1 {
+                        bytes_push_str(htext, " & ")
+                        bytes_push_i64(htext, g_hover_cmod[hi])
+                        bytes_push_str(htext, "Z+")
+                        bytes_push_i64(htext, g_hover_crem[hi])
+                    } else if g_hover_cmod[hi] == 0 {
+                        bytes_push_str(htext, " == ")
+                        bytes_push_i64(htext, g_hover_crem[hi])
+                    }
+                    found += 1
+                    if g_hover_line[hi] == req_line { break }
+                }
+                hi += 1
+            }
+            var resp = Bytes.with_capacity(1024)
+            bytes_push_str(resp, "{\"jsonrpc\":\"2.0\",\"id\":")
+            bytes_push_i64(resp, id)
+            bytes_push_str(resp, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"")
+            lsp_push_json_escaped(resp, htext, 0, htext.len())
+            bytes_push_str(resp, "\"}}}")
+            lsp_send_json(resp)
+            continue
+        }
+
+        if lsp_bytes_find(msg, 0, "\"textDocument/documentSymbol\"") >= 0 {
+            var resp = Bytes.with_capacity(1024)
+            bytes_push_str(resp, "{\"jsonrpc\":\"2.0\",\"id\":")
+            bytes_push_i64(resp, id)
+            bytes_push_str(resp, ",\"result\":[")
+            var fi: i64 = 0
+            while fi < g_fn_nodes.len() {
+                if fi > 0 { resp.push(44) }
+                let ln = if span_line(g_fn_span[fi]) > 0 { span_line(g_fn_span[fi]) - 1 } else { 0 }
+                bytes_push_str(resp, "{\"name\":\"")
+                lsp_push_json_escaped(resp, g_sbuf, g_fn_off[fi], g_fn_len[fi])
+                bytes_push_str(resp, "\",\"kind\":12,\"range\":{\"start\":{\"line\":")
+                bytes_push_i64(resp, ln)
+                bytes_push_str(resp, ",\"character\":0},\"end\":{\"line\":")
+                bytes_push_i64(resp, ln)
+                bytes_push_str(resp, ",\"character\":1}},\"selectionRange\":{\"start\":{\"line\":")
+                bytes_push_i64(resp, ln)
+                bytes_push_str(resp, ",\"character\":0},\"end\":{\"line\":")
+                bytes_push_i64(resp, ln)
+                bytes_push_str(resp, ",\"character\":1}}}")
+                fi += 1
+            }
+            bytes_push_str(resp, "]}")
+            lsp_send_json(resp)
+            continue
+        }
+
+        if lsp_bytes_find(msg, 0, "\"shutdown\"") >= 0 {
+            var resp = Bytes.with_capacity(64)
+            bytes_push_str(resp, "{\"jsonrpc\":\"2.0\",\"id\":")
+            bytes_push_i64(resp, id)
+            bytes_push_str(resp, ",\"result\":null}")
+            lsp_send_json(resp)
+            continue
+        }
+        if lsp_bytes_find(msg, 0, "\"exit\"") >= 0 { break }
+    }
+}

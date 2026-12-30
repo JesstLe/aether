@@ -1,0 +1,97 @@
+// compiler/elf64.ae — Standalone Zero-Dependency Linux x86_64 ELF64 Executable Emitter
+// Cross-compiles valid Linux x86_64 static binaries directly from Windows with ZERO linker!
+
+pub fn emit_elf64_bytes() -> Bytes {
+    let base_vaddr: i64 = 4194304 // 0x400000
+    let hdr_size: i64 = 120       // 64B Elf64_Ehdr + 56B Elf64_Phdr
+    let text_off: i64 = 4096
+    let text_vaddr = base_vaddr + text_off
+    let text_len = g_code.len()
+
+    // String table after .text
+    let rdata_off = align_up(text_off + text_len, 16)
+    let rdata_vaddr = base_vaddr + rdata_off
+    var rdata = Bytes.with_capacity(1024)
+    var li: i64 = 0
+    while li < g_lit_off.len() {
+        g_lit_rva[li] = rdata_vaddr + rdata.len()
+        bytes_push_slice(rdata, g_lit_off[li], g_lit_len[li])
+        rdata.push(0)
+        li += 1
+    }
+
+    // Data section (globals + runtime slots)
+    let data_off = align_up(rdata_off + rdata.len(), 16)
+    let data_vaddr = base_vaddr + data_off
+    var data = Bytes.with_capacity(9216)
+    var gi: i64 = 0
+    while gi < g_glob_off.len() {
+        g_glob_rva[gi] = data_vaddr + data.len()
+        bytes_push_u64(data, g_glob_init[gi])
+        gi += 1
+    }
+    while (data.len() & 15) != 0 { data.push(0) }
+    var data_vaddrs: Vec[i64] = Vec.new()
+    var di: i64 = 0
+    while di < DATA_COUNT {
+        data_vaddrs.push(data_vaddr + data.len())
+        let sz = data_sym_size(di)
+        var k: i64 = 0
+        while k < sz { data.push(0); k += 1 }
+        di += 1
+    }
+
+    // Patch all relocations
+    var ri: i64 = 0
+    while ri < g_rel_at.len() {
+        let at = g_rel_at[ri]
+        let rk = g_rel_kind[ri]
+        let idx = g_rel_idx[ri]
+        let next_va = text_vaddr + at + 4
+        var tgt_va = next_va
+        if rk == RK_CALL || rk == RK_FNADDR {
+            tgt_va = text_vaddr + g_sym_pos[idx]
+        } else if rk == RK_STR {
+            tgt_va = g_lit_rva[idx]
+        } else if rk == RK_GLOB {
+            tgt_va = g_glob_rva[idx]
+        } else if rk == RK_DATA {
+            tgt_va = data_vaddrs[idx]
+        }
+        patch32(at, tgt_va - next_va)
+        ri += 1
+    }
+
+    let total = data_off + data.len()
+    var out = Bytes.zeroed(total)
+    let start_sym = sym_cstr("_start")
+    let entry_va = text_vaddr + g_sym_pos[start_sym]
+
+    // ELF64 Header (64 bytes)
+    out[0] = 127; out[1] = 69; out[2] = 76; out[3] = 70 // \x7fELF
+    out[4] = 2; out[5] = 1; out[6] = 1 // 64-bit, little-endian, version 1
+    bytes_patch_u32(out, 16, 2 | (62 << 16)) // ET_EXEC=2, EM_X86_64=62
+    bytes_patch_u32(out, 20, 1) // e_version
+    bytes_patch_u64(out, 24, entry_va)
+    bytes_patch_u64(out, 32, 64) // e_phoff
+    bytes_patch_u32(out, 52, 64 | (56 << 16)) // e_ehsize=64, e_phentsize=56
+    bytes_patch_u32(out, 56, 1) // e_phnum=1
+
+    // Single RWX PT_LOAD Program Header (56 bytes at offset 64)
+    bytes_patch_u32(out, 64, 1) // PT_LOAD
+    bytes_patch_u32(out, 68, 7) // PF_R | PF_W | PF_X
+    bytes_patch_u64(out, 72, 0) // p_offset
+    bytes_patch_u64(out, 80, base_vaddr)
+    bytes_patch_u64(out, 88, base_vaddr)
+    bytes_patch_u64(out, 96, total)
+    bytes_patch_u64(out, 104, total)
+    bytes_patch_u64(out, 112, 4096)
+
+    var k: i64 = 0
+    while k < text_len { out[text_off + k] = g_code[k]; k += 1 }
+    k = 0
+    while k < rdata.len() { out[rdata_off + k] = rdata[k]; k += 1 }
+    k = 0
+    while k < data.len() { out[data_off + k] = data[k]; k += 1 }
+    out
+}

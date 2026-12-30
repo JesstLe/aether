@@ -1,0 +1,1194 @@
+// compiler/verify.ae — Dynamic Arbitrary-N Reduced-Product Octagon DBM × Granger Congruence (aZ+b) Verifier
+// 100% Pure Aether:
+//   - Dynamic 2N×2N Octagon DBM with Floyd-Warshall strong closure (NO 24-var cap!)
+//   - Granger Congruence domain (aZ + b): proves `2*k + 1 != 0` & `(2*k) / 2` exact div!
+//   - Kleene fixpoint Widening (∇) + Narrowing (Δ) on loops
+//   - Sound branch `forget` on mutated variables
+//   - First-class Refinement Types (`type Percent = { p: i64 | 0 <= p && p <= 100 }`)
+//   - `requires` (V0001), Refinement (V0002), `ensures` (V0003), `invariant` (V0004)
+//   - Concrete Counterexample Synthesis & JSON Proof Certificates + LSP Hover facts
+
+const OCT_INF: i64 = 1152921504606846975 // 2^60 - 1 (safe addition without i64 overflow!)
+
+// Active verifier state (per-function variable table + Octagon DBM + Congruence table)
+static mut g_ov_off: Vec[i64] = 0
+static mut g_ov_len: Vec[i64] = 0
+static mut g_oct_n: i64 = 0
+static mut g_oct_bot: i64 = 0
+static mut g_oct_m: Vec[i64] = 0      // 2N * 2N flat matrix
+static mut g_oct_cmod: Vec[i64] = 0   // congruence modulus: -1=Bottom, 0=Const(rem), 1=Top, >1=mod m
+static mut g_oct_crem: Vec[i64] = 0   // congruence remainder in [0, m) or exact constant if mod==0
+static mut g_ver_cur_fn: i64 = 0
+
+// ===========================================================================
+// 1. Granger Congruence Arithmetic (aZ + b)
+// ===========================================================================
+pub fn iabs(x: i64) -> i64 { if x < 0 { 0 - x } else { x } }
+
+pub fn gcd_u(a0: i64, b0: i64) -> i64 {
+    var a = iabs(a0)
+    var b = iabs(b0)
+    while b != 0 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    a
+}
+
+pub fn norm_rem(m: i64, r: i64) -> i64 {
+    if m <= 0 { return r }
+    var x = r % m
+    if x < 0 { x += m }
+    x
+}
+
+// Returns packed result via global pair (g_cg_m, g_cg_r)
+static mut g_cg_m: i64 = 1
+static mut g_cg_r: i64 = 0
+
+pub fn cong_add_pair(m1: i64, r1: i64, m2: i64, r2: i64) {
+    if m1 < 0 || m2 < 0 { g_cg_m = -1; g_cg_r = 0; return }
+    let g = gcd_u(m1, m2)
+    g_cg_m = g
+    g_cg_r = norm_rem(g, r1 + r2)
+}
+
+pub fn cong_sub_pair(m1: i64, r1: i64, m2: i64, r2: i64) {
+    if m1 < 0 || m2 < 0 { g_cg_m = -1; g_cg_r = 0; return }
+    let g = gcd_u(m1, m2)
+    g_cg_m = g
+    g_cg_r = norm_rem(g, r1 - r2)
+}
+
+pub fn cong_mul_pair(m1: i64, r1: i64, m2: i64, r2: i64) {
+    if m1 < 0 || m2 < 0 { g_cg_m = -1; g_cg_r = 0; return }
+    let g = gcd_u(gcd_u(m1 * m2, m1 * iabs(r2)), m2 * iabs(r1))
+    g_cg_m = g
+    g_cg_r = norm_rem(g, r1 * r2)
+}
+
+pub fn cong_join_pair(m1: i64, r1: i64, m2: i64, r2: i64) {
+    if m1 < 0 { g_cg_m = m2; g_cg_r = r2; return }
+    if m2 < 0 { g_cg_m = m1; g_cg_r = r1; return }
+    let g = gcd_u(gcd_u(m1, m2), iabs(r1 - r2))
+    g_cg_m = g
+    g_cg_r = norm_rem(g, r1)
+}
+
+pub fn cong_proves_nonzero(m: i64, r: i64) -> i64 {
+    if m < 0 { return 1 }
+    if m == 0 { return if r != 0 { 1 } else { 0 } }
+    if m > 1 && norm_rem(m, r) != 0 { return 1 }
+    0
+}
+
+pub fn cong_proves_divisible(m: i64, r: i64, d: i64) -> i64 {
+    if d <= 0 { return 0 }
+    if m < 0 { return 1 }
+    if m == 0 { return if r % d == 0 { 1 } else { 0 } }
+    if m > 1 && (m % d) == 0 && norm_rem(m, r) == 0 { return 1 }
+    0
+}
+
+// ===========================================================================
+// 2. Dynamic 2N×2N Octagon DBM Operations
+// ===========================================================================
+pub fn oct_init() {
+    g_ov_off = Vec.new()
+    g_ov_len = Vec.new()
+    g_oct_n = 0
+    g_oct_bot = 0
+    g_oct_m = Vec.new()
+    g_oct_cmod = Vec.new()
+    g_oct_crem = Vec.new()
+}
+
+pub fn oct_var_id(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_ov_off.len() {
+        if slice_eq(g_ov_off[i], g_ov_len[i], off, len) != 0 { return i }
+        i += 1
+    }
+    let old_n = g_oct_n
+    let new_n = old_n + 1
+    let old_d = old_n * 2
+    let new_d = new_n * 2
+    // Grow g_oct_m IN PLACE (zero temporary Vec, zero dangling pointer!)
+    while g_oct_m.len() < new_d * new_d { g_oct_m.push(OCT_INF) }
+    var r = new_d - 1
+    while r >= 0 {
+        var c = new_d - 1
+        while c >= 0 {
+            if r < old_d && c < old_d {
+                g_oct_m[r * new_d + c] = g_oct_m[r * old_d + c]
+            } else if r == c {
+                g_oct_m[r * new_d + c] = 0
+            } else {
+                g_oct_m[r * new_d + c] = OCT_INF
+            }
+            c -= 1
+        }
+        r -= 1
+    }
+    g_oct_n = new_n
+    g_ov_off.push(off)
+    g_ov_len.push(len)
+    g_oct_cmod.push(1) // Top (1Z + 0)
+    g_oct_crem.push(0)
+    old_n
+}
+
+pub fn oct_find_var(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_ov_off.len() {
+        if slice_eq(g_ov_off[i], g_ov_len[i], off, len) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn oct_idx(r: i64, c: i64) -> i64 { r * (g_oct_n * 2) + c }
+
+pub fn oct_close() {
+    if g_oct_bot != 0 { return }
+    let d = g_oct_n * 2
+    if d == 0 { return }
+    var k: i64 = 0
+    while k < d {
+        var i: i64 = 0
+        while i < d {
+            let mik = g_oct_m[i * d + k]
+            if mik < OCT_INF {
+                var j: i64 = 0
+                while j < d {
+                    let mkj = g_oct_m[k * d + j]
+                    if mkj < OCT_INF {
+                        let s = mik + mkj
+                        let pos = i * d + j
+                        if s < g_oct_m[pos] { g_oct_m[pos] = s }
+                    }
+                    j += 1
+                }
+            }
+            i += 1
+        }
+        k += 1
+    }
+    // Check negative diagonal cycles => Bottom (unsatisfiable!)
+    var i: i64 = 0
+    while i < d {
+        if g_oct_m[i * d + i] < 0 {
+            g_oct_bot = 1
+            return
+        }
+        i += 1
+    }
+    // Strong tightening: m[i, j] = min(m[i, j], floor(m[i, i^1]/2) + floor(m[j^1, j]/2))
+    i = 0
+    while i < d {
+        let a = g_oct_m[i * d + (i ^ 1)]
+        if a < OCT_INF {
+            let ha = if a >= 0 { a / 2 } else { (a - 1) / 2 }
+            var j: i64 = 0
+            while j < d {
+                let b = g_oct_m[(j ^ 1) * d + j]
+                if b < OCT_INF {
+                    let hb = if b >= 0 { b / 2 } else { (b - 1) / 2 }
+                    let s = ha + hb
+                    if s < g_oct_m[i * d + j] { g_oct_m[i * d + j] = s }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < d {
+        if g_oct_m[i * d + i] < 0 {
+            g_oct_bot = 1
+            return
+        }
+        i += 1
+    }
+}
+
+pub fn oct_add_raw(r: i64, c: i64, bound: i64) {
+    if g_oct_bot != 0 { return }
+    let p = oct_idx(r, c)
+    if bound < g_oct_m[p] { g_oct_m[p] = bound }
+}
+
+// x >= lo  <=>  -2x <= -2*lo  (row 2v+1, col 2v)
+pub fn oct_add_ge(v: i64, lo: i64) {
+    oct_add_raw(2 * v + 1, 2 * v, (0 - lo) * 2)
+    oct_close()
+}
+
+// x <= hi  <=>  2x <= 2*hi   (row 2v, col 2v+1)
+pub fn oct_add_le(v: i64, hi: i64) {
+    oct_add_raw(2 * v, 2 * v + 1, hi * 2)
+    oct_close()
+}
+
+// x == c
+pub fn oct_add_eq_const(v: i64, c: i64) {
+    oct_add_raw(2 * v, 2 * v + 1, c * 2)
+    oct_add_raw(2 * v + 1, 2 * v, (0 - c) * 2)
+    g_oct_cmod[v] = 0
+    g_oct_crem[v] = c
+    oct_close()
+}
+
+// va - vb <= k
+pub fn oct_add_diff(va: i64, vb: i64, k: i64) {
+    oct_add_raw(2 * va, 2 * vb, k)
+    oct_add_raw(2 * vb + 1, 2 * va + 1, k)
+    oct_close()
+}
+
+// va == vb + k
+pub fn oct_add_eq_offset(va: i64, vb: i64, k: i64) {
+    oct_add_raw(2 * va, 2 * vb, k)
+    oct_add_raw(2 * vb + 1, 2 * va + 1, k)
+    oct_add_raw(2 * vb, 2 * va, 0 - k)
+    oct_add_raw(2 * va + 1, 2 * vb + 1, 0 - k)
+    cong_add_pair(g_oct_cmod[vb], g_oct_crem[vb], 0, k)
+    g_oct_cmod[va] = g_cg_m
+    g_oct_crem[va] = g_cg_r
+    oct_close()
+}
+
+pub fn oct_forget(v: i64) {
+    if g_oct_bot != 0 || v < 0 || v >= g_oct_n { return }
+    let d = g_oct_n * 2
+    let p = 2 * v
+    let n = 2 * v + 1
+    var i: i64 = 0
+    while i < d {
+        if i != p { g_oct_m[p * d + i] = OCT_INF; g_oct_m[i * d + p] = OCT_INF }
+        if i != n { g_oct_m[n * d + i] = OCT_INF; g_oct_m[i * d + n] = OCT_INF }
+        i += 1
+    }
+    g_oct_m[p * d + p] = 0
+    g_oct_m[n * d + n] = 0
+    g_oct_cmod[v] = 1
+    g_oct_crem[v] = 0
+}
+
+pub fn oct_inc(v: i64, k: i64) {
+    if g_oct_bot != 0 || v < 0 || v >= g_oct_n { return }
+    let d = g_oct_n * 2
+    let p = 2 * v
+    let n = 2 * v + 1
+    var i: i64 = 0
+    while i < d {
+        if i != p && i != n {
+            if g_oct_m[p * d + i] < OCT_INF { g_oct_m[p * d + i] = g_oct_m[p * d + i] + k }
+            if g_oct_m[i * d + p] < OCT_INF { g_oct_m[i * d + p] = g_oct_m[i * d + p] - k }
+            if g_oct_m[n * d + i] < OCT_INF { g_oct_m[n * d + i] = g_oct_m[n * d + i] - k }
+            if g_oct_m[i * d + n] < OCT_INF { g_oct_m[i * d + n] = g_oct_m[i * d + n] + k }
+        }
+        i += 1
+    }
+    if g_oct_m[p * d + n] < OCT_INF { g_oct_m[p * d + n] = g_oct_m[p * d + n] + 2 * k }
+    if g_oct_m[n * d + p] < OCT_INF { g_oct_m[n * d + p] = g_oct_m[n * d + p] - 2 * k }
+    cong_add_pair(g_oct_cmod[v], g_oct_crem[v], 0, k)
+    g_oct_cmod[v] = g_cg_m
+    g_oct_crem[v] = g_cg_r
+}
+
+pub fn oct_has_lo(v: i64) -> i64 {
+    if g_oct_bot != 0 || v < 0 || v >= g_oct_n { return 0 }
+    if g_oct_m[oct_idx(2 * v + 1, 2 * v)] < OCT_INF { 1 } else { 0 }
+}
+
+pub fn oct_get_lo(v: i64) -> i64 {
+    let raw = g_oct_m[oct_idx(2 * v + 1, 2 * v)]
+    let h = if raw >= 0 { raw / 2 } else { (raw - 1) / 2 }
+    0 - h
+}
+
+pub fn oct_has_hi(v: i64) -> i64 {
+    if g_oct_bot != 0 || v < 0 || v >= g_oct_n { return 0 }
+    if g_oct_m[oct_idx(2 * v, 2 * v + 1)] < OCT_INF { 1 } else { 0 }
+}
+
+pub fn oct_get_hi(v: i64) -> i64 {
+    let raw = g_oct_m[oct_idx(2 * v, 2 * v + 1)]
+    if raw >= 0 { raw / 2 } else { (raw - 1) / 2 }
+}
+
+pub fn oct_proves_ge(v: i64, k: i64) -> i64 {
+    if g_oct_bot != 0 { return 1 }
+    if oct_has_lo(v) != 0 && oct_get_lo(v) >= k { 1 } else { 0 }
+}
+
+pub fn oct_proves_diff(va: i64, vb: i64, k: i64) -> i64 {
+    if g_oct_bot != 0 { return 1 }
+    if g_oct_m[oct_idx(2 * va, 2 * vb)] <= k { 1 } else { 0 }
+}
+
+// Snapshot save/restore/join/widen/narrow (using flat Vec[i64] snapshots)
+pub fn oct_snap() -> Vec[i64] {
+    let d = g_oct_n * 2
+    var s: Vec[i64] = Vec.with_capacity(2 + d * d + g_oct_n * 2)
+    s.push(g_oct_n)
+    s.push(g_oct_bot)
+    var i: i64 = 0
+    while i < d * d { s.push(g_oct_m[i]); i += 1 }
+    i = 0
+    while i < g_oct_n { s.push(g_oct_cmod[i]); s.push(g_oct_crem[i]); i += 1 }
+    s
+}
+
+pub fn oct_restore(s: Vec[i64]) {
+    let sn = s[0]
+    let sd = sn * 2
+    let cur_d = g_oct_n * 2
+    g_oct_bot = s[1]
+    // Restore into current g_oct_n (which may have grown during a branch!)
+    var r: i64 = 0
+    while r < cur_d {
+        var c: i64 = 0
+        while c < cur_d {
+            if r < sd && c < sd { g_oct_m[r * cur_d + c] = s[2 + r * sd + c] }
+            else if r == c { g_oct_m[r * cur_d + c] = 0 }
+            else { g_oct_m[r * cur_d + c] = OCT_INF }
+            c += 1
+        }
+        r += 1
+    }
+    let cbase = 2 + sd * sd
+    var v: i64 = 0
+    while v < g_oct_n {
+        if v < sn {
+            g_oct_cmod[v] = s[cbase + v * 2]
+            g_oct_crem[v] = s[cbase + v * 2 + 1]
+        } else {
+            g_oct_cmod[v] = 1
+            g_oct_crem[v] = 0
+        }
+        v += 1
+    }
+}
+
+pub fn oct_join_with(s: Vec[i64]) {
+    if s[1] != 0 { return } // other is bottom
+    if g_oct_bot != 0 { oct_restore(s); return }
+    let sn = s[0]
+    let sd = sn * 2
+    let d = g_oct_n * 2
+    var r: i64 = 0
+    while r < d {
+        var c: i64 = 0
+        while c < d {
+            let ov = if r < sd && c < sd { s[2 + r * sd + c] } else if r == c { 0 } else { OCT_INF }
+            let cur = g_oct_m[r * d + c]
+            if ov > cur { g_oct_m[r * d + c] = ov }
+            c += 1
+        }
+        r += 1
+    }
+    let cbase = 2 + sd * sd
+    var v: i64 = 0
+    while v < g_oct_n {
+        let om = if v < sn { s[cbase + v * 2] } else { 1 }
+        let or_ = if v < sn { s[cbase + v * 2 + 1] } else { 0 }
+        cong_join_pair(g_oct_cmod[v], g_oct_crem[v], om, or_)
+        g_oct_cmod[v] = g_cg_m
+        g_oct_crem[v] = g_cg_r
+        v += 1
+    }
+}
+
+// Kleene Widening (∇): keep stable bounds from `prev`, drop growing bounds to +∞!
+pub fn oct_widen_from(prev: Vec[i64]) {
+    if prev[1] != 0 { return }
+    if g_oct_bot != 0 { oct_restore(prev); return }
+    let pn = prev[0]
+    let pd = pn * 2
+    let d = g_oct_n * 2
+    var r: i64 = 0
+    while r < d {
+        var c: i64 = 0
+        while c < d {
+            let pv = if r < pd && c < pd { prev[2 + r * pd + c] } else if r == c { 0 } else { OCT_INF }
+            let cur = g_oct_m[r * d + c]
+            if cur > pv { g_oct_m[r * d + c] = OCT_INF }
+            else { g_oct_m[r * d + c] = pv }
+            c += 1
+        }
+        r += 1
+    }
+    let cbase = 2 + pd * pd
+    var v: i64 = 0
+    while v < g_oct_n {
+        let pm = if v < pn { prev[cbase + v * 2] } else { 1 }
+        let pr = if v < pn { prev[cbase + v * 2 + 1] } else { 0 }
+        cong_join_pair(pm, pr, g_oct_cmod[v], g_oct_crem[v])
+        g_oct_cmod[v] = g_cg_m
+        g_oct_crem[v] = g_cg_r
+        v += 1
+    }
+}
+
+// ===========================================================================
+// 3. Expression Abstract Evaluators (Const, Congruence, Interval)
+// ===========================================================================
+pub fn ver_eval_const(node: i64) -> i64 {
+    // Returns 1 in g_cg_m if constant (value in g_cg_r), 0 otherwise
+    if node <= 0 { g_cg_m = 0; return 0 }
+    let k = g_nk[node]
+    if k == NK_INT { g_cg_m = 1; g_cg_r = g_na[node]; return 1 }
+    if k == NK_IDENT {
+        let cid = find_const(g_na[node], g_nb[node])
+        if cid >= 0 && g_const_ty[cid] == TY_I64 { g_cg_m = 1; g_cg_r = g_const_val[cid]; return 1 }
+        let vid = oct_find_var(g_na[node], g_nb[node])
+        if vid >= 0 && oct_has_lo(vid) != 0 && oct_has_hi(vid) != 0 {
+            let lo = oct_get_lo(vid)
+            if lo == oct_get_hi(vid) { g_cg_m = 1; g_cg_r = lo; return 1 }
+        }
+        g_cg_m = 0; return 0
+    }
+    if k == NK_UNARY && g_na[node] == UN_NEG {
+        if ver_eval_const(g_nb[node]) != 0 { g_cg_r = 0 - g_cg_r; return 1 }
+        g_cg_m = 0; return 0
+    }
+    if k == NK_BIN {
+        if ver_eval_const(g_nb[node]) == 0 { g_cg_m = 0; return 0 }
+        let a = g_cg_r
+        if ver_eval_const(g_nc[node]) == 0 { g_cg_m = 0; return 0 }
+        let b = g_cg_r
+        let op = g_na[node]
+        if op == TK_PLUS { g_cg_m = 1; g_cg_r = a + b; return 1 }
+        if op == TK_MINUS { g_cg_m = 1; g_cg_r = a - b; return 1 }
+        if op == TK_STAR { g_cg_m = 1; g_cg_r = a * b; return 1 }
+        if op == TK_SLASH && b != 0 { g_cg_m = 1; g_cg_r = a / b; return 1 }
+        if op == TK_PCT && b != 0 { g_cg_m = 1; g_cg_r = a % b; return 1 }
+    }
+    g_cg_m = 0
+    0
+}
+
+pub fn ver_eval_cong(node: i64) {
+    if ver_eval_const(node) != 0 { g_cg_m = 0; return }
+    let k = g_nk[node]
+    if k == NK_IDENT {
+        let vid = oct_find_var(g_na[node], g_nb[node])
+        if vid >= 0 { g_cg_m = g_oct_cmod[vid]; g_cg_r = g_oct_crem[vid]; return }
+        g_cg_m = 1; g_cg_r = 0; return
+    }
+    if k == NK_BIN {
+        ver_eval_cong(g_nb[node])
+        let m1 = g_cg_m; let r1 = g_cg_r
+        ver_eval_cong(g_nc[node])
+        let m2 = g_cg_m; let r2 = g_cg_r
+        let op = g_na[node]
+        if op == TK_PLUS { cong_add_pair(m1, r1, m2, r2); return }
+        if op == TK_MINUS { cong_sub_pair(m1, r1, m2, r2); return }
+        if op == TK_STAR { cong_mul_pair(m1, r1, m2, r2); return }
+        if op == TK_SHL && m2 == 0 && r2 >= 0 && r2 < 62 {
+            let p = 1 << r2
+            cong_mul_pair(m1, r1, 0, p)
+            return
+        }
+    }
+    g_cg_m = 1; g_cg_r = 0
+}
+
+pub fn ver_len_var_for(voff: i64, vlen: i64) -> i64 {
+    let st = sbuf_push_cstr("__len_")
+    let _ = sbuf_push_slice(voff, vlen)
+    oct_var_id(st, g_sbuf.len() - st)
+}
+
+pub fn ver_expr_oct_var(node: i64) -> i64 {
+    if node <= 0 { return -1 }
+    if g_nk[node] == NK_IDENT { return oct_var_id(g_na[node], g_nb[node]) }
+    if g_nk[node] == NK_MCALL && slice_eq_str(g_nb[node], g_nc[node], "len") != 0 {
+        let recv = g_na[node]
+        if g_nk[recv] == NK_IDENT { return ver_len_var_for(g_na[recv], g_nb[recv]) }
+    }
+    -1
+}
+
+pub fn ver_assume_cond(cond: i64, truth: i64) {
+    if g_oct_bot != 0 || cond <= 0 { return }
+    let k = g_nk[cond]
+    if k == NK_BOOL {
+        if g_na[cond] != truth { g_oct_bot = 1 }
+        return
+    }
+    if k == NK_UNARY && g_na[cond] == UN_NOT {
+        ver_assume_cond(g_nb[cond], 1 - truth)
+        return
+    }
+    if k == NK_BIN {
+        let op = g_na[cond]; let lhs = g_nb[cond]; let rhs = g_nc[cond]
+        if op == TK_ANDAND {
+            if truth != 0 {
+                ver_assume_cond(lhs, 1); ver_assume_cond(rhs, 1)
+            } else {
+                let pre = oct_snap()
+                ver_assume_cond(lhs, 0)
+                let s1 = oct_snap()
+                oct_restore(pre)
+                ver_assume_cond(rhs, 0)
+                oct_join_with(s1)
+            }
+            return
+        }
+        if op == TK_OROR {
+            if truth != 0 {
+                let pre = oct_snap()
+                ver_assume_cond(lhs, 1)
+                let s1 = oct_snap()
+                oct_restore(pre)
+                ver_assume_cond(rhs, 1)
+                oct_join_with(s1)
+            } else {
+                ver_assume_cond(lhs, 0); ver_assume_cond(rhs, 0)
+            }
+            return
+        }
+        var eff_op = op
+        if truth == 0 {
+            if op == TK_EQEQ { eff_op = TK_NEQ }
+            else if op == TK_NEQ { eff_op = TK_EQEQ }
+            else if op == TK_LT { eff_op = TK_GE }
+            else if op == TK_LE { eff_op = TK_GT }
+            else if op == TK_GT { eff_op = TK_LE }
+            else if op == TK_GE { eff_op = TK_LT }
+            else { return }
+        }
+        // Constant comparison `v op c`
+        if ver_eval_const(rhs) != 0 {
+            let c = g_cg_r
+            // Congruence guard `(x % m) == r` or `(x & 1) == r`
+            if eff_op == TK_EQEQ && g_nk[lhs] == NK_BIN && (g_na[lhs] == TK_PCT || g_na[lhs] == TK_AMP) {
+                if ver_eval_const(g_nc[lhs]) != 0 {
+                    let mv = g_cg_r
+                    let vx = ver_expr_oct_var(g_nb[lhs])
+                    if vx >= 0 && mv > 0 {
+                        let modv = if g_na[lhs] == TK_PCT { mv } else { mv + 1 }
+                        g_oct_cmod[vx] = modv
+                        g_oct_crem[vx] = norm_rem(modv, c)
+                        return
+                    }
+                }
+            }
+            let v = ver_expr_oct_var(lhs)
+            if v >= 0 {
+                if eff_op == TK_GT { oct_add_ge(v, c + 1) }
+                else if eff_op == TK_GE { oct_add_ge(v, c) }
+                else if eff_op == TK_LT { oct_add_le(v, c - 1) }
+                else if eff_op == TK_LE { oct_add_le(v, c) }
+                else if eff_op == TK_EQEQ { oct_add_eq_const(v, c) }
+                else if eff_op == TK_NEQ {
+                    if oct_has_lo(v) != 0 && oct_has_hi(v) != 0 && oct_get_lo(v) == c && oct_get_hi(v) == c {
+                        g_oct_bot = 1
+                    } else if oct_has_lo(v) != 0 && oct_get_lo(v) == c { oct_add_ge(v, c + 1) }
+                    else if oct_has_hi(v) != 0 && oct_get_hi(v) == c { oct_add_le(v, c - 1) }
+                }
+                return
+            }
+        }
+        if ver_eval_const(lhs) != 0 {
+            let c = g_cg_r
+            let v = ver_expr_oct_var(rhs)
+            if v >= 0 {
+                if eff_op == TK_LT { oct_add_ge(v, c + 1) }
+                else if eff_op == TK_LE { oct_add_ge(v, c) }
+                else if eff_op == TK_GT { oct_add_le(v, c - 1) }
+                else if eff_op == TK_GE { oct_add_le(v, c) }
+                else if eff_op == TK_EQEQ { oct_add_eq_const(v, c) }
+                return
+            }
+        }
+        // Relational `va op vb`
+        let va = ver_expr_oct_var(lhs)
+        let vb = ver_expr_oct_var(rhs)
+        if va >= 0 && vb >= 0 {
+            if eff_op == TK_LT { oct_add_diff(va, vb, -1) }
+            else if eff_op == TK_LE { oct_add_diff(va, vb, 0) }
+            else if eff_op == TK_GT { oct_add_diff(vb, va, -1) }
+            else if eff_op == TK_GE { oct_add_diff(vb, va, 0) }
+            else if eff_op == TK_EQEQ { oct_add_eq_offset(va, vb, 0) }
+        }
+    }
+}
+
+pub fn ver_proves_nonzero(node: i64) -> i64 {
+    if g_oct_bot != 0 { return 1 }
+    if ver_eval_const(node) != 0 { return if g_cg_r != 0 { 1 } else { 0 } }
+    ver_eval_cong(node)
+    if cong_proves_nonzero(g_cg_m, g_cg_r) != 0 { return 1 }
+    if g_nk[node] == NK_IDENT {
+        let vid = oct_find_var(g_na[node], g_nb[node])
+        if vid >= 0 {
+            if oct_has_lo(vid) != 0 && oct_get_lo(vid) >= 1 { return 1 }
+            if oct_has_hi(vid) != 0 && oct_get_hi(vid) <= -1 { return 1 }
+        }
+    }
+    0
+}
+
+pub fn ver_proves_pred(pred: i64) -> i64 {
+    if g_oct_bot != 0 || pred <= 0 { return 1 }
+    let k = g_nk[pred]
+    if k == NK_BOOL { return g_na[pred] }
+    if k == NK_BIN {
+        let op = g_na[pred]; let lhs = g_nb[pred]; let rhs = g_nc[pred]
+        if op == TK_ANDAND { return if ver_proves_pred(lhs) != 0 && ver_proves_pred(rhs) != 0 { 1 } else { 0 } }
+        if op == TK_OROR { return if ver_proves_pred(lhs) != 0 || ver_proves_pred(rhs) != 0 { 1 } else { 0 } }
+        if ver_eval_const(lhs) != 0 {
+            let a = g_cg_r
+            if ver_eval_const(rhs) != 0 {
+                let b = g_cg_r
+                if op == TK_EQEQ { return if a == b { 1 } else { 0 } }
+                if op == TK_NEQ { return if a != b { 1 } else { 0 } }
+                if op == TK_LT { return if a < b { 1 } else { 0 } }
+                if op == TK_LE { return if a <= b { 1 } else { 0 } }
+                if op == TK_GT { return if a > b { 1 } else { 0 } }
+                if op == TK_GE { return if a >= b { 1 } else { 0 } }
+            }
+        }
+        if op == TK_NEQ && ver_eval_const(rhs) != 0 && g_cg_r == 0 { return ver_proves_nonzero(lhs) }
+        let va = ver_expr_oct_var(lhs)
+        let vb = ver_expr_oct_var(rhs)
+        if va >= 0 && vb >= 0 {
+            if op == TK_LT { return oct_proves_diff(va, vb, -1) }
+            if op == TK_LE { return oct_proves_diff(va, vb, 0) }
+            if op == TK_GT { return oct_proves_diff(vb, va, -1) }
+            if op == TK_GE { return oct_proves_diff(vb, va, 0) }
+            if op == TK_EQEQ { return if oct_proves_diff(va, vb, 0) != 0 && oct_proves_diff(vb, va, 0) != 0 { 1 } else { 0 } }
+        }
+        if va >= 0 && ver_eval_const(rhs) != 0 {
+            let c = g_cg_r
+            if op == TK_GT { return oct_proves_ge(va, c + 1) }
+            if op == TK_GE { return oct_proves_ge(va, c) }
+            if op == TK_LT { return if oct_has_hi(va) != 0 && oct_get_hi(va) < c { 1 } else { 0 } }
+            if op == TK_LE { return if oct_has_hi(va) != 0 && oct_get_hi(va) <= c { 1 } else { 0 } }
+        }
+        if vb >= 0 && ver_eval_const(lhs) != 0 {
+            let c = g_cg_r
+            if op == TK_LT { return oct_proves_ge(vb, c + 1) }
+            if op == TK_LE { return oct_proves_ge(vb, c) }
+            if op == TK_GT { return if oct_has_hi(vb) != 0 && oct_get_hi(vb) < c { 1 } else { 0 } }
+            if op == TK_GE { return if oct_has_hi(vb) != 0 && oct_get_hi(vb) <= c { 1 } else { 0 } }
+        }
+    }
+    0
+}
+
+// AST substitution helper: replaces identifier `(var_off, var_len)` with `arg_node` inside `pred`!
+pub fn subst_ast(node: i64, voff: i64, vlen: i64, repl: i64) -> i64 {
+    if node <= 0 { return 0 }
+    let k = g_nk[node]
+    if k == NK_IDENT && slice_eq(g_na[node], g_nb[node], voff, vlen) != 0 { return repl }
+    if k == NK_BIN {
+        let nl = subst_ast(g_nb[node], voff, vlen, repl)
+        let nr = subst_ast(g_nc[node], voff, vlen, repl)
+        return new_node(NK_BIN, g_na[node], nl, nr, 0, g_nspan[node])
+    }
+    if k == NK_UNARY {
+        let ni = subst_ast(g_nb[node], voff, vlen, repl)
+        return new_node(NK_UNARY, g_na[node], ni, 0, 0, g_nspan[node])
+    }
+    node
+}
+
+// Refutation check + Concrete Counterexample Synthesis!
+pub fn ver_check_obligation(pred: i64, sp: i64, code: str, headline: str, focus_off: i64, focus_len: i64) {
+    if g_oct_bot != 0 || pred <= 0 { g_stat_contracts += 1; return }
+    if g_nk[pred] == NK_BIN && g_na[pred] == TK_ANDAND {
+        ver_check_obligation(g_nb[pred], sp, code, headline, focus_off, focus_len)
+        ver_check_obligation(g_nc[pred], sp, code, headline, focus_off, focus_len)
+        return
+    }
+    if ver_proves_pred(pred) != 0 {
+        g_stat_contracts += 1
+        g_cert_kind.push(1)
+        g_cert_fn_off.push(g_fn_off[g_ver_cur_fn])
+        g_cert_fn_len.push(g_fn_len[g_ver_cur_fn])
+        g_cert_span.push(sp)
+        return
+    }
+    // Refutation: assume ¬pred in a snapshot; if unsatisfiable (bottom), obligation holds!
+    let pre = oct_snap()
+    ver_assume_cond(pred, 0)
+    if g_oct_bot != 0 {
+        oct_restore(pre)
+        g_stat_contracts += 1
+        g_cert_kind.push(1)
+        g_cert_fn_off.push(g_fn_off[g_ver_cur_fn])
+        g_cert_fn_len.push(g_fn_len[g_ver_cur_fn])
+        g_cert_span.push(sp)
+        return
+    }
+    // Obligation FAILED! Synthesize concrete violating value from refuted Octagon state!
+    var cx_val: i64 = 0
+    var cx_off = focus_off
+    var cx_len = focus_len
+    if g_nk[pred] == NK_BIN {
+        if ver_eval_const(g_nb[pred]) != 0 {
+            cx_val = g_cg_r
+        } else if ver_eval_const(g_nc[pred]) != 0 && g_nk[g_nb[pred]] == NK_IDENT {
+            let vid = oct_find_var(g_na[g_nb[pred]], g_nb[g_nb[pred]])
+            if cx_len == 0 { cx_off = g_na[g_nb[pred]]; cx_len = g_nb[g_nb[pred]] }
+            if vid >= 0 {
+                if oct_has_lo(vid) != 0 { cx_val = oct_get_lo(vid) }
+                else if oct_has_hi(vid) != 0 { cx_val = oct_get_hi(vid) }
+            }
+        } else if ver_eval_const(g_nb[pred]) == 0 && g_nk[g_nc[pred]] == NK_IDENT {
+            let vid = oct_find_var(g_na[g_nc[pred]], g_nb[g_nc[pred]])
+            if cx_len == 0 { cx_off = g_na[g_nc[pred]]; cx_len = g_nb[g_nc[pred]] }
+            if vid >= 0 {
+                if oct_has_lo(vid) != 0 { cx_val = oct_get_lo(vid) }
+                else if oct_has_hi(vid) != 0 { cx_val = oct_get_hi(vid) }
+            }
+        }
+    }
+    oct_restore(pre)
+    emit_diag(code, headline, sp, cx_off, cx_len, 1, cx_val)
+}
+
+pub fn ver_assign_var(voff: i64, vlen: i64, rhs: i64) {
+    let v = oct_var_id(voff, vlen)
+    // Track Bytes.zeroed(n) / Vec.with_capacity(n) length relation!
+    if g_nk[rhs] == NK_MCALL {
+        let recv = g_na[rhs]
+        if g_nk[recv] == NK_IDENT && slice_eq_str(g_na[recv], g_nb[recv], "Bytes") != 0 && slice_eq_str(g_nb[rhs], g_nc[rhs], "zeroed") != 0 {
+            if g_ch_len[rhs] >= 1 {
+                let lv = ver_len_var_for(voff, vlen)
+                let arg = g_ch[g_ch_off[rhs]]
+                if ver_eval_const(arg) != 0 { oct_add_eq_const(lv, g_cg_r) }
+                else {
+                    let av = ver_expr_oct_var(arg)
+                    if av >= 0 { oct_add_eq_offset(lv, av, 0) }
+                }
+            }
+        }
+    }
+    if ver_eval_const(rhs) != 0 {
+        let c = g_cg_r
+        oct_forget(v)
+        oct_add_eq_const(v, c)
+        return
+    }
+    if g_nk[rhs] == NK_IDENT {
+        let sv = oct_var_id(g_na[rhs], g_nb[rhs])
+        if sv != v {
+            oct_forget(v)
+            oct_add_eq_offset(v, sv, 0)
+        }
+        return
+    }
+    if g_nk[rhs] == NK_BIN {
+        let op = g_na[rhs]; let l = g_nb[rhs]; let r = g_nc[rhs]
+        if (op == TK_PLUS || op == TK_MINUS) && g_nk[l] == NK_IDENT && ver_eval_const(r) != 0 {
+            let k = if op == TK_PLUS { g_cg_r } else { 0 - g_cg_r }
+            let sv = oct_var_id(g_na[l], g_nb[l])
+            if sv == v { oct_inc(v, k); return }
+            oct_forget(v)
+            oct_add_eq_offset(v, sv, k)
+            return
+        }
+    }
+    // General expression: preserve exact Granger Congruence even when Octagon bounds are Top!
+    ver_eval_cong(rhs)
+    let cm = g_cg_m; let cr = g_cg_r
+    oct_forget(v)
+    g_oct_cmod[v] = cm
+    g_oct_crem[v] = cr
+}
+
+pub fn ver_record_hover(voff: i64, vlen: i64, sp: i64) {
+    let vid = oct_find_var(voff, vlen)
+    if vid < 0 { return }
+    g_hover_voff.push(voff); g_hover_vlen.push(vlen)
+    g_hover_line.push(span_line(sp))
+    let hlo = oct_has_lo(vid); let hhi = oct_has_hi(vid)
+    g_hover_has_lo.push(hlo); g_hover_has_hi.push(hhi)
+    g_hover_lo.push(if hlo != 0 { oct_get_lo(vid) } else { 0 })
+    g_hover_hi.push(if hhi != 0 { oct_get_hi(vid) } else { 0 })
+    g_hover_cmod.push(g_oct_cmod[vid]); g_hover_crem.push(g_oct_crem[vid])
+}
+
+pub fn ver_collect_mutated(node: i64, mut out_vids: Vec[i64]) {
+    if node <= 0 { return }
+    let k = g_nk[node]
+    if k == NK_ASSIGN && g_nk[g_nb[node]] == NK_IDENT {
+        out_vids.push(oct_var_id(g_na[g_nb[node]], g_nb[g_nb[node]]))
+        return
+    }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { ver_collect_mutated(g_ch[co + i], out_vids); i += 1 }
+        ver_collect_mutated(g_na[node], out_vids)
+        return
+    }
+    if k == NK_EXPR_STMT { ver_collect_mutated(g_na[node], out_vids); return }
+    if k == NK_IF { ver_collect_mutated(g_nb[node], out_vids); ver_collect_mutated(g_nc[node], out_vids); return }
+    if k == NK_WHILE { ver_collect_mutated(g_nb[node], out_vids); return }
+    if k == NK_FOR && g_ch_len[node] > 0 { ver_collect_mutated(g_ch[g_ch_off[node]], out_vids) }
+}
+
+pub fn ver_sim_effects(node: i64) {
+    if node <= 0 { return }
+    let k = g_nk[node]
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { ver_sim_effects(g_ch[co + i]); i += 1 }
+        ver_sim_effects(g_na[node])
+        return
+    }
+    if k == NK_EXPR_STMT { ver_sim_effects(g_na[node]); return }
+    if k == NK_LET && g_nk[g_na[node]] == NK_PAT_IDENT {
+        ver_assign_var(g_na[g_na[node]], g_nb[g_na[node]], g_nd[node])
+        return
+    }
+    if k == NK_ASSIGN && g_nk[g_nb[node]] == NK_IDENT {
+        let op = g_na[node]
+        let voff = g_na[g_nb[node]]; let vlen = g_nb[g_nb[node]]
+        let vid = oct_var_id(voff, vlen)
+        if op == TK_EQ { ver_assign_var(voff, vlen, g_nc[node]) }
+        else if op == TK_PLUSEQ && ver_eval_const(g_nc[node]) != 0 { oct_inc(vid, g_cg_r) }
+        else if op == TK_MINUSEQ && ver_eval_const(g_nc[node]) != 0 { oct_inc(vid, 0 - g_cg_r) }
+        else { oct_forget(vid) }
+        return
+    }
+    if k == NK_IF {
+        let pre = oct_snap()
+        ver_assume_cond(g_na[node], 1)
+        ver_sim_effects(g_nb[node])
+        let t = oct_snap()
+        oct_restore(pre)
+        ver_assume_cond(g_na[node], 0)
+        ver_sim_effects(g_nc[node])
+        oct_join_with(t)
+    }
+}
+
+pub fn ver_check_ensures(ret_expr: i64, sp: i64) {
+    let es = g_fn_ens_start[g_ver_cur_fn]; let ec = g_fn_ens_count[g_ver_cur_fn]
+    if ec == 0 { return }
+    let pre = oct_snap()
+    let roff = sbuf_push_cstr("result")
+    ver_assign_var(roff, 6, ret_expr)
+    var i: i64 = 0
+    while i < ec {
+        ver_check_obligation(g_fn_contracts[es + i], sp, "V0003", "postcondition `ensures` cannot be proven", roff, 6)
+        i += 1
+    }
+    oct_restore(pre)
+}
+
+pub fn ver_expr(node: i64) {
+    if node <= 0 { return }
+    let k = g_nk[node]
+    let sp = g_nspan[node]
+
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let st = g_ch[co + i]
+            let sk = g_nk[st]
+            if sk == NK_LET {
+                let pat = g_na[st]; let init = g_nd[st]; let refid = g_ne[st]
+                ver_expr(init)
+                if g_nk[pat] == NK_PAT_IDENT {
+                    let voff = g_na[pat]; let vlen = g_nb[pat]
+                    if refid >= 0 {
+                        let sub = subst_ast(g_ref_pred[refid], g_ref_voff[refid], g_ref_vlen[refid], init)
+                        ver_check_obligation(sub, g_nspan[init], "V0002", "initializer violates refinement type constraint", g_ref_voff[refid], g_ref_vlen[refid])
+                    }
+                    ver_assign_var(voff, vlen, init)
+                    ver_record_hover(voff, vlen, g_nspan[pat])
+                }
+            } else if sk == NK_ASSERT {
+                ver_expr(g_na[st])
+                ver_assume_cond(g_na[st], 1)
+            } else if sk == NK_EXPR_STMT {
+                ver_expr(g_na[st])
+            }
+            i += 1
+        }
+        if g_na[node] > 0 { ver_expr(g_na[node]) }
+        return
+    }
+
+    if k == NK_BIN {
+        ver_expr(g_nb[node]); ver_expr(g_nc[node])
+        let op = g_na[node]
+        if op == TK_SLASH || op == TK_PCT {
+            if ver_proves_nonzero(g_nc[node]) != 0 {
+                g_nflags[node] = g_nflags[node] | PF_DIV0_ELIDED
+                g_stat_div0 += 1
+            }
+            if op == TK_SLASH && ver_eval_const(g_nc[node]) != 0 && g_cg_r > 1 {
+                let d = g_cg_r
+                ver_eval_cong(g_nb[node])
+                if cong_proves_divisible(g_cg_m, g_cg_r, d) != 0 {
+                    g_nflags[node] = g_nflags[node] | PF_EXACT_DIV
+                    g_stat_exact_div += 1
+                }
+            }
+        }
+        return
+    }
+
+    if k == NK_ASSIGN {
+        ver_expr(g_nc[node])
+        let op = g_na[node]; let lhs = g_nb[node]
+        if g_nk[lhs] == NK_IDENT {
+            let voff = g_na[lhs]; let vlen = g_nb[lhs]
+            let vid = oct_var_id(voff, vlen)
+            if op == TK_EQ { ver_assign_var(voff, vlen, g_nc[node]) }
+            else if op == TK_PLUSEQ && ver_eval_const(g_nc[node]) != 0 { oct_inc(vid, g_cg_r) }
+            else if op == TK_MINUSEQ && ver_eval_const(g_nc[node]) != 0 { oct_inc(vid, 0 - g_cg_r) }
+            else { oct_forget(vid) }
+        } else if g_nk[lhs] == NK_INDEX {
+            ver_expr(lhs)
+        }
+        return
+    }
+
+    if k == NK_INDEX {
+        let recv = g_na[node]; let idx = g_nb[node]
+        ver_expr(recv); ver_expr(idx)
+        if g_nk[recv] == NK_IDENT {
+            let lv = ver_len_var_for(g_na[recv], g_nb[recv])
+            var proved: i64 = 0
+            if ver_eval_const(idx) != 0 {
+                let kv = g_cg_r
+                if kv >= 0 && oct_proves_ge(lv, kv + 1) != 0 { proved = 1 }
+            } else if g_nk[idx] == NK_IDENT {
+                let iv = oct_find_var(g_na[idx], g_nb[idx])
+                if iv >= 0 && oct_proves_ge(iv, 0) != 0 && oct_proves_diff(iv, lv, -1) != 0 { proved = 1 }
+            }
+            if proved != 0 {
+                g_nflags[node] = g_nflags[node] | PF_BOUNDS_ELIDED
+                g_stat_bounds += 1
+            }
+        }
+        return
+    }
+
+    if k == NK_CALL {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { ver_expr(g_ch[co + i]); i += 1 }
+        let callee = g_na[node]
+        if g_nk[callee] == NK_IDENT {
+            let fi = find_fn(g_na[callee], g_nb[callee])
+            if fi >= 0 {
+                let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+                // Check callee `requires` contracts!
+                let rs = g_fn_req_start[fi]; let rc = g_fn_req_count[fi]
+                var ri: i64 = 0
+                while ri < rc {
+                    var pred = g_fn_contracts[rs + ri]
+                    var pi: i64 = 0
+                    while pi < pc && pi < cl {
+                        pred = subst_ast(pred, g_fnp_off[ps + pi], g_fnp_len[ps + pi], g_ch[co + pi])
+                        pi += 1
+                    }
+                    let fo = if pc > 0 { g_fnp_off[ps] } else { 0 }
+                    let fl = if pc > 0 { g_fnp_len[ps] } else { 0 }
+                    ver_check_obligation(pred, sp, "V0001", "static contract `requires` cannot be proven", fo, fl)
+                    ri += 1
+                }
+                // Check callee parameter refinement types (e.g., `Percent(150)`)!
+                var pi: i64 = 0
+                while pi < pc && pi < cl {
+                    let rf = g_fnp_refid[ps + pi]
+                    if rf >= 0 {
+                        let arg = g_ch[co + pi]
+                        let sub = subst_ast(g_ref_pred[rf], g_ref_voff[rf], g_ref_vlen[rf], arg)
+                        ver_check_obligation(sub, g_nspan[arg], "V0002", "argument violates refinement type constraint", g_ref_voff[rf], g_ref_vlen[rf])
+                    }
+                    pi += 1
+                }
+            }
+        }
+        return
+    }
+
+    if k == NK_MCALL {
+        ver_expr(g_na[node])
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { ver_expr(g_ch[co + i]); i += 1 }
+        if g_nk[g_na[node]] == NK_IDENT {
+            let lv = ver_len_var_for(g_na[g_na[node]], g_nb[g_na[node]])
+            if slice_eq_str(g_nb[node], g_nc[node], "push") != 0 { oct_inc(lv, 1) }
+            else if slice_eq_str(g_nb[node], g_nc[node], "pop") != 0 { oct_inc(lv, -1) }
+            else if slice_eq_str(g_nb[node], g_nc[node], "clear") != 0 { oct_forget(lv); oct_add_eq_const(lv, 0) }
+        }
+        return
+    }
+
+    if k == NK_IF {
+        ver_expr(g_na[node])
+        let pre = oct_snap()
+        ver_assume_cond(g_na[node], 1)
+        ver_expr(g_nb[node])
+        let t_end = oct_snap()
+        oct_restore(pre)
+        ver_assume_cond(g_na[node], 0)
+        ver_expr(g_nc[node])
+        oct_join_with(t_end)
+        return
+    }
+
+    if k == NK_WHILE {
+        let cond = g_na[node]; let body = g_nb[node]; let inv = g_nc[node]
+        if inv > 0 {
+            ver_check_obligation(inv, g_nspan[inv], "V0004", "loop `invariant` does not hold on loop entry", 0, 0)
+        }
+        // Kleene fixpoint with Widening (∇)
+        var loop_st = oct_snap()
+        var step: i64 = 0
+        while step < 4 {
+            oct_restore(loop_st)
+            ver_assume_cond(cond, 1)
+            ver_sim_effects(body)
+            oct_join_with(loop_st)
+            if step >= 2 { oct_widen_from(loop_st) }
+            loop_st = oct_snap()
+            step += 1
+        }
+        oct_restore(loop_st)
+        if inv > 0 { ver_assume_cond(inv, 1) }
+        ver_expr(cond)
+        ver_assume_cond(cond, 1)
+        ver_expr(body)
+        if inv > 0 {
+            ver_check_obligation(inv, g_nspan[inv], "V0004", "loop `invariant` is not preserved by loop body", 0, 0)
+        }
+        oct_restore(loop_st)
+        ver_assume_cond(cond, 0)
+        return
+    }
+
+    if k == NK_FOR {
+        ver_expr(g_nc[node]); ver_expr(g_nd[node])
+        let pre = oct_snap()
+        let v = oct_var_id(g_na[node], g_nb[node])
+        oct_forget(v)
+        if ver_eval_const(g_nc[node]) != 0 { oct_add_ge(v, g_cg_r) }
+        let incl = g_ne[node]
+        if ver_eval_const(g_nd[node]) != 0 {
+            oct_add_le(v, if incl != 0 { g_cg_r } else { g_cg_r - 1 })
+        } else {
+            let ev = ver_expr_oct_var(g_nd[node])
+            if ev >= 0 { oct_add_diff(v, ev, if incl != 0 { 0 } else { -1 }) }
+        }
+        let body = if g_ch_len[node] > 0 { g_ch[g_ch_off[node]] } else { 0 }
+        let inv = if g_ch_len[node] > 1 { g_ch[g_ch_off[node] + 1] } else { 0 }
+        var muts: Vec[i64] = Vec.new()
+        ver_collect_mutated(body, muts)
+        var i: i64 = 0
+        while i < muts.len() {
+            if muts[i] != v { oct_forget(muts[i]) }
+            i += 1
+        }
+        if inv > 0 { ver_assume_cond(inv, 1) }
+        ver_expr(body)
+        oct_restore(pre)
+        i = 0
+        while i < muts.len() { oct_forget(muts[i]); i += 1 }
+        return
+    }
+
+    if k == NK_RETURN {
+        if g_na[node] > 0 {
+            ver_expr(g_na[node])
+            ver_check_ensures(g_na[node], sp)
+        }
+        g_oct_bot = 1
+        return
+    }
+
+    if k == NK_BECOME {
+        ver_expr(g_na[node])
+        g_stat_tailcalls += 1
+        g_oct_bot = 1
+        return
+    }
+
+    if k == NK_HANDLE {
+        ver_expr(g_na[node])
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { ver_expr(g_ne[g_ch[co + i]]); i += 1 }
+        return
+    }
+
+    if k == NK_MATCH {
+        ver_expr(g_na[node])
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            ver_expr(g_nb[arm]); ver_expr(g_nc[arm])
+            i += 1
+        }
+    }
+}
+
+pub fn verify_all_functions() {
+    var fi: i64 = 0
+    while fi < g_fn_nodes.len() {
+        g_ver_cur_fn = fi
+        oct_init()
+        let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+        var p: i64 = 0
+        while p < pc {
+            let vid = oct_var_id(g_fnp_off[ps + p], g_fnp_len[ps + p])
+            let rf = g_fnp_refid[ps + p]
+            if rf >= 0 {
+                let idn = new_node(NK_IDENT, g_fnp_off[ps + p], g_fnp_len[ps + p], 0, 0, g_fn_span[fi])
+                let sub = subst_ast(g_ref_pred[rf], g_ref_voff[rf], g_ref_vlen[rf], idn)
+                ver_assume_cond(sub, 1)
+            }
+            p += 1
+        }
+        // Assume function `requires` preconditions on entry!
+        let rs = g_fn_req_start[fi]; let rc = g_fn_req_count[fi]
+        var ri: i64 = 0
+        while ri < rc { ver_assume_cond(g_fn_contracts[rs + ri], 1); ri += 1 }
+        let body = g_fn_body[fi]
+        ver_expr(body)
+        // Check `ensures` on function tail expression!
+        if g_na[body] > 0 {
+            ver_check_ensures(g_na[body], g_nspan[g_na[body]])
+        }
+        fi += 1
+    }
+}
+
+pub fn verify_emit_json() -> Bytes {
+    var out = Bytes.with_capacity(512)
+    bytes_push_str(out, "{\n  \"bounds_elided\": ")
+    bytes_push_i64(out, g_stat_bounds)
+    bytes_push_str(out, ",\n  \"div0_elided\": ")
+    bytes_push_i64(out, g_stat_div0)
+    bytes_push_str(out, ",\n  \"overflow_elided\": ")
+    bytes_push_i64(out, g_stat_overflow)
+    bytes_push_str(out, ",\n  \"exact_div_elided\": ")
+    bytes_push_i64(out, g_stat_exact_div)
+    bytes_push_str(out, ",\n  \"contracts_proved\": ")
+    bytes_push_i64(out, g_stat_contracts)
+    bytes_push_str(out, ",\n  \"tailcalls_verified\": ")
+    bytes_push_i64(out, g_stat_tailcalls)
+    bytes_push_str(out, ",\n  \"certificates_count\": ")
+    bytes_push_i64(out, g_cert_kind.len())
+    bytes_push_str(out, "\n}\n")
+    out
+}

@@ -1,0 +1,2190 @@
+// compiler/x64_gen.ae — Optimizing Register-Allocating Native x86_64 + SSE2 Code Generator
+// 100% Pure Aether — ZERO C, ZERO LLVM, ZERO External Assembler!
+// Optimizations:
+//   - Pins hot scalar i64/ptr locals to callee-saved GPRs (RBX, R12, R13, R14, R15)
+//   - Pins hot scalar f64 locals to callee-saved SSE2 registers (XMM6..XMM13)
+//   - Direct SSE2 expression evaluation in XMM0 (zero GPR<->XMM roundtrips in f64 hot loops!)
+//   - Direct hardware `sqrtsd` inlining for `math.sqrt`
+//   - Inline Octagon-elided unchecked & fast checked `Vec`/`Bytes` indexing (zero call overhead!)
+//   - O(1) `jmp` self-recursive `become` tail-call optimization
+//   - Unboxed stack structs, enums, tuples, arrays + LIFO RAII drops (0 leaked bytes!)
+//   - Executable algebraic effects (tail-resumptive + abortive unwind) & Win32 multi-threading!
+
+const CG_FRAME_SIZE: i64 = 3976  // 3976 % 16 == 8 AND < 4096 (single Win64 guard page, zero __chkstk!)
+const CG_XMM_SAVE: i64   = 64    // [rbp-64 .. rbp-136]: XMM6..XMM15 save area (10 Win64 callee-saved XMMs)
+const CG_LOCAL_BASE: i64 = 144   // [rbp-144 .. rbp-3192]: 3048B (381 stack locals & unboxed aggregates)
+const CG_TEMP_BASE: i64  = 3200  // [rbp-3200 .. rbp-3968]: 96 nested expression temporaries
+
+// Per-function codegen state
+static mut g_cg_loff: Vec[i64] = 0
+static mut g_cg_llen: Vec[i64] = 0
+static mut g_cg_lty: Vec[i64] = 0
+static mut g_cg_lreg: Vec[i64] = 0    // -1=stack, 0..15=GPR, 106..113=XMM(reg-100)
+static mut g_cg_lslot: Vec[i64] = 0   // positive offset from RBP (access at [rbp - slot])
+static mut g_cg_lsize: Vec[i64] = 0   // byte size (8 for scalar, >8 for unboxed struct/enum/tuple/array)
+static mut g_cg_ldrop: Vec[i64] = 0   // RAII drop kind (0=none)
+static mut g_cg_lmoved: Vec[i64] = 0  // 1 if moved/returned
+static mut g_cg_lcap: Vec[i64] = 0    // >=0 byte offset in __env if captured inside lifted fn
+
+static mut g_cg_next_slot: i64 = 144
+static mut g_cg_tmp_d: i64 = 0
+static mut g_cg_gpr_used: i64 = 0
+static mut g_cg_xmm_used: i64 = 0
+static mut g_cg_cur_fn: i64 = 0
+static mut g_cg_tail_pos: i64 = 0
+static mut g_cg_is_handler: i64 = 0
+static mut g_cg_handler_abort: i64 = 0
+static mut g_cg_in_env: i64 = 0       // 1 if compiling lifted closure/handler/spawn/parfor with RBP-8 = env_ptr
+
+// Loop break/continue patch stacks
+static mut g_lp_cont: Vec[i64] = 0
+static mut g_lp_brk_start: Vec[i64] = 0
+static mut g_lp_brks: Vec[i64] = 0
+static mut g_lp_raii_mark: Vec[i64] = 0
+static mut g_ret_jumps: Vec[i64] = 0
+static mut g_hdl_raii_mark: Vec[i64] = 0
+static mut g_hdl_jmp_start: Vec[i64] = 0
+static mut g_hdl_jmps: Vec[i64] = 0
+
+// Deferred lifted functions (closures, effect handlers, spawn bodies, parallel_for bodies)
+static mut g_lift_sym: Vec[i64] = 0
+static mut g_lift_kind: Vec[i64] = 0   // 1=closure, 2=handler, 3=spawn, 4=parfor
+static mut g_lift_node: Vec[i64] = 0   // AST body node
+static mut g_lift_pstart: Vec[i64] = 0
+static mut g_lift_pcount: Vec[i64] = 0
+static mut g_lift_cstart: Vec[i64] = 0 // captured var table slice
+static mut g_lift_ccount: Vec[i64] = 0
+static mut g_lift_cap_off: Vec[i64] = 0
+static mut g_lift_cap_len: Vec[i64] = 0
+static mut g_lift_cap_ty: Vec[i64] = 0
+static mut g_lift_cap_byref: Vec[i64] = 0 // 1=env holds pointer to outer slot (handler/parfor), 0=by value (spawn/closure)
+static mut g_lift_poff: Vec[i64] = 0
+static mut g_lift_plen: Vec[i64] = 0
+static mut g_lift_pty: Vec[i64] = 0
+static mut g_lift_id: i64 = 0
+
+// Pre-scan address-taken / captured variable names (cannot be pinned to registers!)
+static mut g_pin_forbid_off: Vec[i64] = 0
+static mut g_pin_forbid_len: Vec[i64] = 0
+
+pub fn cg_gpr_by_slot(idx: i64) -> i64 {
+    if idx == 0 { return RBX }
+    if idx == 1 { return R12 }
+    if idx == 2 { return R13 }
+    if idx == 3 { return R14 }
+    if idx == 4 { return R15 }
+    -1
+}
+
+pub fn cg_drop_kind_for_ty(ty: i64) -> i64 {
+    if ty == TY_VEC_I64 || ty == TY_VEC_F64 { return 1 }
+    if ty == TY_BYTES { return 2 }
+    if ty == TY_MAP { return 3 }
+    if ty == TY_HEAP { return 4 }
+    if ty == TY_JSON { return 5 }
+    if ty == TY_SB { return 6 }
+    if ty == TY_ARENA { return 7 }
+    if ty == TY_OWNSTR { return 8 }
+    if ty == TY_CHAN { return 9 }
+    0
+}
+
+pub fn cg_ty_size(ty: i64) -> i64 {
+    if ty >= TY_STRUCT_BASE && ty < TY_ENUM_BASE {
+        let sid = ty - TY_STRUCT_BASE
+        let fc = g_st_fcount[sid]
+        return if fc > 0 { fc * 8 } else { 8 }
+    }
+    if ty >= TY_ENUM_BASE && ty < TY_REF_BASE {
+        let eid = ty - TY_ENUM_BASE
+        let vs = g_en_vstart[eid]; let vc = g_en_vcount[eid]
+        var maxf: i64 = 0
+        var i: i64 = 0
+        while i < vc {
+            if g_env_fcount[vs + i] > maxf { maxf = g_env_fcount[vs + i] }
+            i += 1
+        }
+        return (1 + maxf) * 8
+    }
+    if ty == TY_TUPLE || ty == TY_FN || ty == TY_SLICE { return 16 }
+    if ty == TY_ARRAY { return 64 }
+    8
+}
+
+pub fn cg_is_agg_ty(ty: i64) -> i64 {
+    if (ty >= TY_STRUCT_BASE && ty < TY_REF_BASE) || ty == TY_TUPLE || ty == TY_ARRAY || ty == TY_FN || ty == TY_SLICE { 1 } else { 0 }
+}
+
+pub fn cg_find_local(off: i64, len: i64) -> i64 {
+    var i = g_cg_loff.len() - 1
+    while i >= 0 {
+        if slice_eq(g_cg_loff[i], g_cg_llen[i], off, len) != 0 { return i }
+        i -= 1
+    }
+    -1
+}
+
+pub fn cg_is_pin_forbidden(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_pin_forbid_off.len() {
+        if slice_eq(g_pin_forbid_off[i], g_pin_forbid_len[i], off, len) != 0 { return 1 }
+        i += 1
+    }
+    // Also forbid if variable name already exists in g_cg_loff (shadowing safety)
+    if cg_find_local(off, len) >= 0 { return 1 }
+    0
+}
+
+pub fn cg_scan_forbid_pin(node: i64, inside_capture: i64) {
+    if node <= 0 { return }
+    let k = g_nk[node]
+    if k == NK_IDENT && inside_capture != 0 {
+        g_pin_forbid_off.push(g_na[node]); g_pin_forbid_len.push(g_nb[node])
+        return
+    }
+    if k == NK_UNARY && (g_na[node] == UN_REF || g_na[node] == UN_MUTREF) {
+        let inner = g_nb[node]
+        if g_nk[inner] == NK_IDENT {
+            g_pin_forbid_off.push(g_na[inner]); g_pin_forbid_len.push(g_nb[inner])
+        }
+        cg_scan_forbid_pin(inner, inside_capture)
+        return
+    }
+    if k == NK_CLOSURE || k == NK_SPAWN {
+        cg_scan_forbid_pin(g_na[node], 1)
+        return
+    }
+    if k == NK_PARFOR {
+        if g_ch_len[node] > 0 { cg_scan_forbid_pin(g_ch[g_ch_off[node]], 1) }
+        return
+    }
+    if k == NK_HANDLE {
+        cg_scan_forbid_pin(g_na[node], inside_capture)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { cg_scan_forbid_pin(g_ne[g_ch[co + i]], 1); i += 1 }
+        return
+    }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { cg_scan_forbid_pin(g_ch[co + i], inside_capture); i += 1 }
+        cg_scan_forbid_pin(g_na[node], inside_capture)
+        return
+    }
+    if k == NK_LET { cg_scan_forbid_pin(g_nd[node], inside_capture); return }
+    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_BECOME || k == NK_TAKE || k == NK_TRY || k == NK_RESUME || k == NK_LOOP {
+        cg_scan_forbid_pin(g_na[node], inside_capture); return
+    }
+    if k == NK_ASSERT || k == NK_INDEX || k == NK_FIELD || k == NK_CAST || k == NK_TUP_IDX {
+        cg_scan_forbid_pin(g_na[node], inside_capture)
+        if k == NK_ASSERT || k == NK_INDEX { cg_scan_forbid_pin(g_nb[node], inside_capture) }
+        return
+    }
+    if k == NK_UNARY { cg_scan_forbid_pin(g_nb[node], inside_capture); return }
+    if k == NK_BIN || k == NK_ASSIGN {
+        cg_scan_forbid_pin(g_nb[node], inside_capture); cg_scan_forbid_pin(g_nc[node], inside_capture); return
+    }
+    if k == NK_IF {
+        cg_scan_forbid_pin(g_na[node], inside_capture); cg_scan_forbid_pin(g_nb[node], inside_capture); cg_scan_forbid_pin(g_nc[node], inside_capture); return
+    }
+    if k == NK_WHILE { cg_scan_forbid_pin(g_na[node], inside_capture); cg_scan_forbid_pin(g_nb[node], inside_capture); return }
+    if k == NK_FOR {
+        cg_scan_forbid_pin(g_nc[node], inside_capture); cg_scan_forbid_pin(g_nd[node], inside_capture)
+        if g_ch_len[node] > 0 { cg_scan_forbid_pin(g_ch[g_ch_off[node]], inside_capture) }
+        return
+    }
+    if k == NK_CALL || k == NK_MCALL {
+        cg_scan_forbid_pin(g_na[node], inside_capture)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { cg_scan_forbid_pin(g_ch[co + i], inside_capture); i += 1 }
+        return
+    }
+    if k == NK_MATCH {
+        cg_scan_forbid_pin(g_na[node], inside_capture)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            cg_scan_forbid_pin(g_nb[arm], inside_capture); cg_scan_forbid_pin(g_nc[arm], inside_capture)
+            i += 1
+        }
+        return
+    }
+    if k == NK_PERFORM || k == NK_TUPLE || k == NK_ARRAY {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { cg_scan_forbid_pin(g_ch[co + i], inside_capture); i += 1 }
+    }
+}
+
+pub fn cg_alloc_stack(sz: i64) -> i64 {
+    let aligned = align_up(sz, 8)
+    g_cg_next_slot += aligned
+    g_cg_next_slot
+}
+
+pub fn cg_add_local(off: i64, len: i64, ty: i64, can_drop: i64) -> i64 {
+    let idx = g_cg_loff.len()
+    let sz = cg_ty_size(ty)
+    var reg: i64 = -1
+    var slot: i64 = 0
+    let is_agg = cg_is_agg_ty(ty)
+    if is_agg == 0 && cg_is_pin_forbidden(off, len) == 0 && g_cg_in_env == 0 {
+        if ty == TY_F64 {
+            if g_cg_xmm_used < 10 {
+                reg = 106 + g_cg_xmm_used
+                g_cg_xmm_used += 1
+            }
+        } else {
+            if g_cg_gpr_used < 5 {
+                reg = cg_gpr_by_slot(g_cg_gpr_used)
+                g_cg_gpr_used += 1
+            }
+        }
+    }
+    if reg < 0 {
+        slot = cg_alloc_stack(sz)
+    }
+    let dk = if can_drop != 0 { cg_drop_kind_for_ty(ty) } else { 0 }
+    g_cg_loff.push(off); g_cg_llen.push(len); g_cg_lty.push(ty)
+    g_cg_lreg.push(reg); g_cg_lslot.push(slot); g_cg_lsize.push(sz)
+    g_cg_ldrop.push(dk); g_cg_lmoved.push(0); g_cg_lcap.push(-1)
+    idx
+}
+
+pub fn cg_load_local_i64(dst_reg: i64, li: i64) {
+    let cap = g_cg_lcap[li]
+    if cap >= 0 {
+        // Captured inside lifted fn: env_ptr is at [rbp - 48] (never clobbers saved RBX at [rbp - 8]!)
+        x_mov_rm64(R11, RBP, -48)
+        let byref = cap & 1
+        let coff = cap >> 1
+        if byref != 0 {
+            x_mov_rm64(R11, R11, coff)
+            x_mov_rm64(dst_reg, R11, 0)
+        } else {
+            x_mov_rm64(dst_reg, R11, coff)
+        }
+        return
+    }
+    let r = g_cg_lreg[li]
+    if r >= 0 && r < 16 {
+        x_mov_rr(dst_reg, r)
+    } else if r >= 100 {
+        x_movq_gx(dst_reg, r - 100)
+    } else if cg_is_agg_ty(g_cg_lty[li]) != 0 {
+        x_lea_rm(dst_reg, RBP, 0 - g_cg_lslot[li])
+    } else {
+        x_mov_rm64(dst_reg, RBP, 0 - g_cg_lslot[li])
+    }
+}
+
+pub fn cg_load_local_f64(dst_xmm: i64, li: i64) {
+    let cap = g_cg_lcap[li]
+    if cap >= 0 {
+        cg_load_local_i64(RAX, li)
+        x_movq_xg(dst_xmm, RAX)
+        return
+    }
+    let r = g_cg_lreg[li]
+    if r >= 100 {
+        x_movsd_xx(dst_xmm, r - 100)
+    } else if r >= 0 {
+        x_movq_xg(dst_xmm, r)
+    } else {
+        x_movsd_xm(dst_xmm, RBP, 0 - g_cg_lslot[li])
+    }
+}
+
+pub fn cg_store_local_i64(li: i64, src_reg: i64) {
+    let cap = g_cg_lcap[li]
+    if cap >= 0 {
+        x_mov_rm64(R11, RBP, -48)
+        let byref = cap & 1
+        let coff = cap >> 1
+        if byref != 0 {
+            x_mov_rm64(R11, R11, coff)
+            x_mov_mr64(R11, 0, src_reg)
+        } else {
+            x_mov_mr64(R11, coff, src_reg)
+        }
+        return
+    }
+    let r = g_cg_lreg[li]
+    if r >= 0 && r < 16 {
+        x_mov_rr(r, src_reg)
+    } else if r >= 100 {
+        x_movq_xg(r - 100, src_reg)
+    } else {
+        x_mov_mr64(RBP, 0 - g_cg_lslot[li], src_reg)
+    }
+}
+
+pub fn cg_store_local_f64(li: i64, src_xmm: i64) {
+    let cap = g_cg_lcap[li]
+    if cap >= 0 {
+        x_movq_gx(RAX, src_xmm)
+        cg_store_local_i64(li, RAX)
+        return
+    }
+    let r = g_cg_lreg[li]
+    if r >= 100 {
+        x_movsd_xx(r - 100, src_xmm)
+    } else if r >= 0 {
+        x_movq_gx(r, src_xmm)
+    } else {
+        x_movsd_mx(RBP, 0 - g_cg_lslot[li], src_xmm)
+    }
+}
+
+pub fn cg_addr_local(dst_reg: i64, li: i64) {
+    let cap = g_cg_lcap[li]
+    if cap >= 0 {
+        x_mov_rm64(R11, RBP, -48)
+        let byref = cap & 1
+        let coff = cap >> 1
+        if byref != 0 { x_mov_rm64(dst_reg, R11, coff) }
+        else { x_lea_rm(dst_reg, R11, coff) }
+        return
+    }
+    x_lea_rm(dst_reg, RBP, 0 - g_cg_lslot[li])
+}
+
+pub fn cg_tmp_push(reg: i64) -> i64 {
+    let off = CG_TEMP_BASE + g_cg_tmp_d * 8
+    g_cg_tmp_d += 1
+    x_mov_mr64(RBP, 0 - off, reg)
+    off
+}
+
+pub fn cg_tmp_pop(reg: i64) {
+    g_cg_tmp_d -= 1
+    let off = CG_TEMP_BASE + g_cg_tmp_d * 8
+    x_mov_rm64(reg, RBP, 0 - off)
+}
+
+pub fn cg_tmp_push_xmm(xmm: i64) -> i64 {
+    let off = CG_TEMP_BASE + g_cg_tmp_d * 8
+    g_cg_tmp_d += 1
+    x_movsd_mx(RBP, 0 - off, xmm)
+    off
+}
+
+pub fn cg_tmp_pop_xmm(xmm: i64) {
+    g_cg_tmp_d -= 1
+    let off = CG_TEMP_BASE + g_cg_tmp_d * 8
+    x_movsd_xm(xmm, RBP, 0 - off)
+}
+
+// Deterministic LIFO RAII Drops from local mark!
+pub fn cg_drop_sym_for(dk: i64) -> str {
+    if dk == 1 { return "__rt_vec_free" }
+    if dk == 2 { return "__rt_bytes_free" }
+    if dk == 3 { return "__std_map_free" }
+    if dk == 4 { return "__std_heap_free" }
+    if dk == 5 { return "__std_json_free" }
+    if dk == 6 { return "__rt_sb_free" }
+    if dk == 7 { return "__rt_arena_free" }
+    if dk == 8 { return "__rt_str_free" }
+    "__rt_chan_free"
+}
+
+pub fn cg_emit_drops_from(mark: i64, skip_local: i64) {
+    var i = g_cg_loff.len() - 1
+    while i >= mark {
+        if i != skip_local && g_cg_ldrop[i] != 0 && g_cg_lmoved[i] == 0 {
+            cg_load_local_i64(RCX, i)
+            x_call_sym(sym_cstr(cg_drop_sym_for(g_cg_ldrop[i])))
+            g_stat_raii_drops += 1
+        }
+        i -= 1
+    }
+}
+
+pub fn cg_emit_abort_check() {
+    x_call_sym(sym_cstr("__rt_eff_is_aborted"))
+    x_test_rr(RAX, RAX)
+    let ok = x_jcc_rel32(CC_E)
+    if g_hdl_raii_mark.len() > 0 {
+        // Inside an enclosing `handle { ... }`: unwind locals down to the handle boundary and jump to handle catch!
+        cg_emit_drops_from(g_hdl_raii_mark[g_hdl_raii_mark.len() - 1], -1)
+        x_mov_ri64(RAX, 0)
+        g_hdl_jmps.push(x_jmp_rel32())
+    } else {
+        // Propagate abort cleanly up to caller's `handle` after running all local RAII drops!
+        cg_emit_drops_from(0, -1)
+        x_mov_ri64(RAX, 0)
+        g_ret_jumps.push(x_jmp_rel32())
+    }
+    patch_rel(ok, cpos())
+}
+
+// Check if expression contains `resume(...)` anywhere
+pub fn expr_has_resume(node: i64) -> i64 {
+    if node <= 0 { return 0 }
+    let k = g_nk[node]
+    if k == NK_RESUME { return 1 }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if expr_has_resume(g_ch[co + i]) != 0 { return 1 }; i += 1 }
+        return expr_has_resume(g_na[node])
+    }
+    if k == NK_EXPR_STMT || k == NK_RETURN { return expr_has_resume(g_na[node]) }
+    if k == NK_LET { return expr_has_resume(g_nd[node]) }
+    if k == NK_IF {
+        if expr_has_resume(g_nb[node]) != 0 { return 1 }
+        return expr_has_resume(g_nc[node])
+    }
+    0
+}
+
+// ===========================================================================
+// 1. Direct SSE2 f64 Expression Evaluator (result in XMM0, ZERO GPR roundtrips!)
+// ===========================================================================
+pub fn cg_expr_f64(node: i64) {
+    if node <= 0 { x_xorpd_xx(0, 0); return }
+    let k = g_nk[node]
+    if k == NK_FLOAT {
+        let bits = g_na[node]
+        if bits == 0 { x_xorpd_xx(0, 0); return }
+        x_mov_ri64(RAX, bits)
+        x_movq_xg(0, RAX)
+        return
+    }
+    if k == NK_IDENT {
+        let li = cg_find_local(g_na[node], g_nb[node])
+        if li >= 0 { cg_load_local_f64(0, li); return }
+        let cid = find_const(g_na[node], g_nb[node])
+        if cid >= 0 {
+            x_mov_ri64(RAX, g_const_val[cid]); x_movq_xg(0, RAX); return
+        }
+        let gi = find_global(g_na[node], g_nb[node])
+        if gi >= 0 {
+            x_lea_glob(RAX, gi); x_movsd_xm(0, RAX, 0); return
+        }
+        x_xorpd_xx(0, 0); return
+    }
+    if k == NK_CAST {
+        // `(x as f64)` -> direct `cvtsi2sd xmm0, rax`!
+        cg_expr_i64(g_na[node])
+        x_cvtsi2sd_xg(0, RAX)
+        return
+    }
+    if k == NK_UNARY && g_na[node] == UN_NEG {
+        cg_expr_f64(g_nb[node])
+        x_mov_ri64(RAX, -9223372036854775807 - 1)
+        x_movq_xg(1, RAX)
+        x_xorpd_xx(0, 1)
+        return
+    }
+    // Inline hardware `sqrtsd` for `math.sqrt(x)` — ZERO function call overhead!
+    if k == NK_MCALL && g_nk[g_na[node]] == NK_IDENT && slice_eq_str(g_na[g_na[node]], g_nb[g_na[node]], "math") != 0 && slice_eq_str(g_nb[node], g_nc[node], "sqrt") != 0 && g_ch_len[node] == 1 {
+        cg_expr_f64(g_ch[g_ch_off[node]])
+        x_sqrtsd_xx(0, 0)
+        return
+    }
+    if k == NK_BIN {
+        let op = g_na[node]; let lhs = g_nb[node]; let rhs = g_nc[node]
+        cg_expr_f64(lhs)
+        // Fast path: if rhs is a register-pinned or stack f64 local, ZERO stack spill of XMM0!
+        var fast_xmm: i64 = -1
+        var stack_slot: i64 = -1
+        if g_nk[rhs] == NK_IDENT {
+            let ri = cg_find_local(g_na[rhs], g_nb[rhs])
+            if ri >= 0 && g_cg_lcap[ri] < 0 {
+                if g_cg_lreg[ri] >= 100 { fast_xmm = g_cg_lreg[ri] - 100 }
+                else if g_cg_lreg[ri] < 0 && g_cg_lty[ri] == TY_F64 { stack_slot = g_cg_lslot[ri] }
+            }
+        }
+        if fast_xmm >= 0 {
+            if op == TK_PLUS { x_addsd_xx(0, fast_xmm) }
+            else if op == TK_MINUS { x_subsd_xx(0, fast_xmm) }
+            else if op == TK_STAR { x_mulsd_xx(0, fast_xmm) }
+            else if op == TK_SLASH { x_divsd_xx(0, fast_xmm) }
+            return
+        }
+        if stack_slot >= 0 {
+            x_movsd_xm(1, RBP, 0 - stack_slot)
+            if op == TK_PLUS { x_addsd_xx(0, 1) }
+            else if op == TK_MINUS { x_subsd_xx(0, 1) }
+            else if op == TK_STAR { x_mulsd_xx(0, 1) }
+            else if op == TK_SLASH { x_divsd_xx(0, 1) }
+            return
+        }
+        // Fast path 2: rhs is a float literal -> load directly into XMM1 (zero stack spill!)
+        if g_nk[rhs] == NK_FLOAT {
+            x_mov_ri64(RAX, g_na[rhs]); x_movq_xg(1, RAX)
+            if op == TK_PLUS { x_addsd_xx(0, 1) }
+            else if op == TK_MINUS { x_subsd_xx(0, 1) }
+            else if op == TK_STAR { x_mulsd_xx(0, 1) }
+            else if op == TK_SLASH { x_divsd_xx(0, 1) }
+            return
+        }
+        let _ = cg_tmp_push_xmm(0)
+        cg_expr_f64(rhs)
+        x_movsd_xx(1, 0)
+        cg_tmp_pop_xmm(0)
+        if op == TK_PLUS { x_addsd_xx(0, 1) }
+        else if op == TK_MINUS { x_subsd_xx(0, 1) }
+        else if op == TK_STAR { x_mulsd_xx(0, 1) }
+        else if op == TK_SLASH { x_divsd_xx(0, 1) }
+        return
+    }
+    // Fallback: evaluate as 64-bit value in RAX and move bits to XMM0
+    cg_expr_i64(node)
+    x_movq_xg(0, RAX)
+}
+
+// ===========================================================================
+// 2. Optimizing GPR Expression Evaluator (result in RAX)
+// ===========================================================================
+pub fn cg_is_f64_expr(node: i64) -> i64 {
+    if node <= 0 { return 0 }
+    if g_nty[node] == TY_F64 { return 1 }
+    if g_nk[node] == NK_FLOAT { return 1 }
+    0
+}
+
+// Direct-flag branch helper for `if` and `while` conditions (eliminates setcc+test+je in hot loops!)
+pub fn cg_emit_jcc_false(cond: i64) -> i64 {
+    if cond > 0 && g_nk[cond] == NK_BIN {
+        let op = g_na[cond]; let lhs = g_nb[cond]; let rhs = g_nc[cond]
+        if op == TK_EQEQ || op == TK_NEQ || op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE {
+            if cg_is_f64_expr(lhs) != 0 || cg_is_f64_expr(rhs) != 0 {
+                if op == TK_GT || op == TK_GE || op == TK_LT || op == TK_LE {
+                    cg_expr_f64(lhs)
+                    var rx: i64 = -1; var rslot: i64 = -1
+                    if g_nk[rhs] == NK_IDENT {
+                        let ri = cg_find_local(g_na[rhs], g_nb[rhs])
+                        if ri >= 0 && g_cg_lcap[ri] < 0 {
+                            if g_cg_lreg[ri] >= 100 { rx = g_cg_lreg[ri] - 100 }
+                            else if g_cg_lreg[ri] < 0 && g_cg_lty[ri] == TY_F64 { rslot = g_cg_lslot[ri] }
+                        }
+                    }
+                    var rreg: i64 = 1
+                    if rx >= 0 {
+                        rreg = rx
+                    } else if rslot >= 0 {
+                        x_movsd_xm(1, RBP, 0 - rslot)
+                    } else if g_nk[rhs] == NK_FLOAT {
+                        x_mov_ri64(RAX, g_na[rhs]); x_movq_xg(1, RAX)
+                    } else {
+                        let _ = cg_tmp_push_xmm(0)
+                        cg_expr_f64(rhs); x_movsd_xx(1, 0)
+                        cg_tmp_pop_xmm(0)
+                    }
+                    // IEEE-754 NaN-exact inverted jumps: NaN always branches as false!
+                    if op == TK_GT { x_ucomisd_xx(0, rreg); return x_jcc_rel32(CC_BE) }
+                    if op == TK_GE { x_ucomisd_xx(0, rreg); return x_jcc_rel32(CC_B) }
+                    if op == TK_LT { x_ucomisd_xx(rreg, 0); return x_jcc_rel32(CC_BE) }
+                    x_ucomisd_xx(rreg, 0); return x_jcc_rel32(CC_B)
+                }
+            } else {
+                cg_expr_i64(lhs)
+                if g_nk[rhs] == NK_INT && g_na[rhs] >= -2147483648 && g_na[rhs] <= 2147483647 {
+                    x_cmp_ri32(RAX, g_na[rhs])
+                } else {
+                    var done_cmp: i64 = 0
+                    if g_nk[rhs] == NK_IDENT {
+                        let ri = cg_find_local(g_na[rhs], g_nb[rhs])
+                        if ri >= 0 && g_cg_lcap[ri] < 0 {
+                            if g_cg_lreg[ri] >= 0 && g_cg_lreg[ri] < 16 {
+                                x_cmp_rr(RAX, g_cg_lreg[ri]); done_cmp = 1
+                            } else if g_cg_lreg[ri] < 0 && cg_is_agg_ty(g_cg_lty[ri]) == 0 {
+                                x_mov_rm64(RCX, RBP, 0 - g_cg_lslot[ri])
+                                x_cmp_rr(RAX, RCX); done_cmp = 1
+                            }
+                        }
+                    }
+                    if done_cmp == 0 {
+                        let _ = cg_tmp_push(RAX)
+                        cg_expr_i64(rhs); x_mov_rr(RCX, RAX)
+                        cg_tmp_pop(RAX); x_cmp_rr(RAX, RCX)
+                    }
+                }
+                if op == TK_EQEQ { return x_jcc_rel32(CC_NE) }
+                if op == TK_NEQ  { return x_jcc_rel32(CC_E) }
+                if op == TK_LT   { return x_jcc_rel32(CC_GE) }
+                if op == TK_LE   { return x_jcc_rel32(CC_G) }
+                if op == TK_GT   { return x_jcc_rel32(CC_LE) }
+                return x_jcc_rel32(CC_L)
+            }
+        }
+    }
+    cg_expr_i64(cond)
+    x_test_rr(RAX, RAX)
+    x_jcc_rel32(CC_E)
+}
+
+pub fn cg_copy_agg(dst_reg: i64, src_reg: i64, sz: i64) {
+    var off: i64 = 0
+    while off < sz {
+        x_mov_rm64(R10, src_reg, off)
+        x_mov_mr64(dst_reg, off, R10)
+        off += 8
+    }
+}
+
+pub fn cg_bind_pattern(pat: i64, ty: i64, is_drop: i64) {
+    // Assumes value (or aggregate address) is in RAX!
+    if pat <= 0 { return }
+    let pk = g_nk[pat]
+    if pk == NK_PAT_WILD { return }
+    if pk == NK_PAT_IDENT {
+        let li = cg_add_local(g_na[pat], g_nb[pat], ty, is_drop)
+        if cg_is_agg_ty(ty) != 0 {
+            x_lea_rm(R11, RBP, 0 - g_cg_lslot[li])
+            cg_copy_agg(R11, RAX, g_cg_lsize[li])
+        } else {
+            cg_store_local_i64(li, RAX)
+        }
+        return
+    }
+    if pk == NK_PAT_TUPLE {
+        let _ = cg_tmp_push(RAX)
+        let co = g_ch_off[pat]; let cl = g_ch_len[pat]
+        var i: i64 = 0
+        while i < cl {
+            let t_off = CG_TEMP_BASE + (g_cg_tmp_d - 1) * 8
+            x_mov_rm64(R11, RBP, 0 - t_off)
+            x_mov_rm64(RAX, R11, i * 8)
+            cg_bind_pattern(g_ch[co + i], TY_I64, 0)
+            i += 1
+        }
+        cg_tmp_pop(R11)
+        return
+    }
+    if pk == NK_PAT_ENUM {
+        let eid = find_enum(g_na[pat], g_nb[pat])
+        let vid = if eid >= 0 { find_enum_variant(eid, g_nc[pat], g_nd[pat]) } else { -1 }
+        let vfstart = if vid >= 0 { g_env_fstart[g_en_vstart[eid] + vid] } else { 0 }
+        let vfcount = if vid >= 0 { g_env_fcount[g_en_vstart[eid] + vid] } else { 0 }
+        let _ = cg_tmp_push(RAX)
+        let co = g_ch_off[pat]; let cl = g_ch_len[pat]
+        if g_ne[pat] != 0 {
+            var i: i64 = 0
+            while i + 2 < cl {
+                let fo = g_ch[co + i]; let fl = g_ch[co + i + 1]; let sp = g_ch[co + i + 2]
+                var fidx: i64 = 0; var fty: i64 = TY_I64
+                var j: i64 = 0
+                while j < vfcount {
+                    if slice_eq(g_envf_off[vfstart + j], g_envf_len[vfstart + j], fo, fl) != 0 {
+                        fidx = j; fty = g_envf_ty[vfstart + j]; break
+                    }
+                    j += 1
+                }
+                let t_off = CG_TEMP_BASE + (g_cg_tmp_d - 1) * 8
+                x_mov_rm64(R11, RBP, 0 - t_off)
+                x_mov_rm64(RAX, R11, 8 + fidx * 8)
+                cg_bind_pattern(sp, fty, 0)
+                i += 3
+            }
+        } else {
+            var i: i64 = 0
+            while i < cl {
+                let fty = if i < vfcount { g_envf_ty[vfstart + i] } else { TY_I64 }
+                let t_off = CG_TEMP_BASE + (g_cg_tmp_d - 1) * 8
+                x_mov_rm64(R11, RBP, 0 - t_off)
+                x_mov_rm64(RAX, R11, 8 + i * 8)
+                cg_bind_pattern(g_ch[co + i], fty, 0)
+                i += 1
+            }
+        }
+        cg_tmp_pop(R11)
+        return
+    }
+    if pk == NK_PAT_STRUCT {
+        let sid = find_struct(g_na[pat], g_nb[pat])
+        let _ = cg_tmp_push(RAX)
+        let co = g_ch_off[pat]; let cl = g_ch_len[pat]
+        var i: i64 = 0
+        while i + 2 < cl {
+            let fo = g_ch[co + i]; let fl = g_ch[co + i + 1]; let sp = g_ch[co + i + 2]
+            var fidx: i64 = 0; var fty: i64 = TY_I64
+            if sid >= 0 {
+                let fi = find_struct_field(sid, fo, fl)
+                if fi >= 0 { fidx = fi; fty = g_stf_ty[g_st_fstart[sid] + fi] }
+            }
+            let t_off = CG_TEMP_BASE + (g_cg_tmp_d - 1) * 8
+            x_mov_rm64(R11, RBP, 0 - t_off)
+            x_mov_rm64(RAX, R11, fidx * 8)
+            cg_bind_pattern(sp, fty, 0)
+            i += 3
+        }
+        cg_tmp_pop(R11)
+    }
+}
+
+// Emits pattern match check: value in R10 -> sets RAX = 1 if matches, 0 otherwise
+pub fn cg_test_pattern(pat: i64, val_slot: i64) {
+    let pk = g_nk[pat]
+    if pk == NK_PAT_WILD || pk == NK_PAT_IDENT { x_mov_ri64(RAX, 1); return }
+    if pk == NK_PAT_INT || pk == NK_PAT_BOOL {
+        x_mov_rm64(RAX, RBP, 0 - val_slot)
+        x_mov_ri64(RCX, g_na[pat])
+        x_cmp_rr(RAX, RCX); x_setcc(CC_E, RAX)
+        return
+    }
+    if pk == NK_PAT_RANGE {
+        x_mov_rm64(RAX, RBP, 0 - val_slot)
+        x_mov_ri64(RCX, g_na[pat])
+        x_cmp_rr(RAX, RCX)
+        let f1 = x_jcc_rel32(CC_L)
+        x_mov_ri64(RCX, g_nb[pat])
+        x_cmp_rr(RAX, RCX)
+        let f2 = x_jcc_rel32(if g_nc[pat] != 0 { CC_G } else { CC_GE })
+        x_mov_ri64(RAX, 1)
+        let ok = x_jmp_rel32()
+        patch_rel(f1, cpos()); patch_rel(f2, cpos())
+        x_mov_ri64(RAX, 0)
+        patch_rel(ok, cpos())
+        return
+    }
+    if pk == NK_PAT_OR {
+        let co = g_ch_off[pat]; let cl = g_ch_len[pat]
+        var hits: Vec[i64] = Vec.new()
+        var i: i64 = 0
+        while i < cl {
+            cg_test_pattern(g_ch[co + i], val_slot)
+            x_test_rr(RAX, RAX)
+            hits.push(x_jcc_rel32(CC_NE))
+            i += 1
+        }
+        x_mov_ri64(RAX, 0)
+        let done = x_jmp_rel32()
+        i = 0
+        while i < hits.len() { patch_rel(hits[i], cpos()); i += 1 }
+        x_mov_ri64(RAX, 1)
+        patch_rel(done, cpos())
+        return
+    }
+    if pk == NK_PAT_ENUM {
+        let eid = find_enum(g_na[pat], g_nb[pat])
+        let vid = if eid >= 0 { find_enum_variant(eid, g_nc[pat], g_nd[pat]) } else { 0 }
+        x_mov_rm64(R11, RBP, 0 - val_slot)
+        x_mov_rm64(RAX, R11, 0) // tag at offset 0
+        x_cmp_ri32(RAX, vid)
+        x_setcc(CC_E, RAX)
+        return
+    }
+    x_mov_ri64(RAX, 1)
+}
+
+// Helper: pass Win64 args from temporary stack slots to RCX, RDX, R8, R9, [rsp+32]...
+pub fn cg_eval_and_pass_args(co: i64, cl: i64, has_extra_arg0: i64) {
+    // If has_extra_arg0 != 0, arg0 is already pushed on temp stack!
+    let base_d = if has_extra_arg0 != 0 { g_cg_tmp_d - 1 } else { g_cg_tmp_d }
+    var i: i64 = 0
+    while i < cl {
+        let a = g_ch[co + i]
+        if cg_is_f64_expr(a) != 0 {
+            cg_expr_f64(a); x_movq_gx(RAX, 0)
+        } else {
+            cg_expr_i64(a)
+        }
+        let _ = cg_tmp_push(RAX)
+        i += 1
+    }
+    let total = cl + has_extra_arg0
+    // Load stack args (>= 4) into [rsp + 32 + (k-4)*8]
+    var k: i64 = 4
+    while k < total {
+        let toff = CG_TEMP_BASE + (base_d + k) * 8
+        x_mov_rm64(RAX, RBP, 0 - toff)
+        x_mov_mr64(RSP, 32 + (k - 4) * 8, RAX)
+        k += 1
+    }
+    if total >= 1 { x_mov_rm64(RCX, RBP, 0 - (CG_TEMP_BASE + base_d * 8)) }
+    if total >= 2 { x_mov_rm64(RDX, RBP, 0 - (CG_TEMP_BASE + (base_d + 1) * 8)) }
+    if total >= 3 { x_mov_rm64(R8,  RBP, 0 - (CG_TEMP_BASE + (base_d + 2) * 8)) }
+    if total >= 4 { x_mov_rm64(R9,  RBP, 0 - (CG_TEMP_BASE + (base_d + 3) * 8)) }
+    g_cg_tmp_d = base_d
+}
+
+pub fn cg_expr_i64(node: i64) {
+    if node <= 0 { x_mov_ri64(RAX, 0); return }
+    let k = g_nk[node]
+
+    if k == NK_INT || k == NK_BOOL { x_mov_ri64(RAX, g_na[node]); return }
+    if k == NK_FLOAT { x_mov_ri64(RAX, g_na[node]); return }
+    if k == NK_STR {
+        let lid = intern_lit(g_na[node], g_nb[node])
+        x_lea_str(RAX, lid)
+        return
+    }
+    if k == NK_IDENT {
+        let li = cg_find_local(g_na[node], g_nb[node])
+        if li >= 0 { cg_load_local_i64(RAX, li); return }
+        let cid = find_const(g_na[node], g_nb[node])
+        if cid >= 0 { x_mov_ri64(RAX, g_const_val[cid]); return }
+        let gi = find_global(g_na[node], g_nb[node])
+        if gi >= 0 { x_lea_glob(RAX, gi); x_mov_rm64(RAX, RAX, 0); return }
+        let fi = find_fn(g_na[node], g_nb[node])
+        if fi >= 0 {
+            let slot = cg_alloc_stack(16)
+            x_lea_fn(R10, find_or_add_sym(g_fn_off[fi], g_fn_len[fi]))
+            x_mov_mr64(RBP, 0 - slot, R10)
+            x_mov_ri64(R10, 0)
+            x_mov_mr64(RBP, 0 - slot + 8, R10)
+            x_lea_rm(RAX, RBP, 0 - slot)
+            return
+        }
+        x_mov_ri64(RAX, 0); return
+    }
+
+    if k == NK_TAKE {
+        let inner = g_na[node]
+        cg_expr_i64(inner)
+        if g_nk[inner] == NK_IDENT {
+            let li = cg_find_local(g_na[inner], g_nb[inner])
+            if li >= 0 { g_cg_lmoved[li] = 1 }
+        }
+        return
+    }
+
+    if k == NK_CAST {
+        let src = g_na[node]; let to_ty = g_nb[node]
+        if to_ty == TY_F64 {
+            cg_expr_f64(node); x_movq_gx(RAX, 0); return
+        }
+        if cg_is_f64_expr(src) != 0 {
+            cg_expr_f64(src); x_cvttsd2si_gx(RAX, 0); return
+        }
+        cg_expr_i64(src)
+        if to_ty == TY_BOOL { x_test_rr(RAX, RAX); x_setcc(CC_NE, RAX) }
+        return
+    }
+
+    if k == NK_UNARY {
+        let op = g_na[node]; let inner = g_nb[node]
+        if op == UN_REF || op == UN_MUTREF {
+            if g_nk[inner] == NK_IDENT {
+                let li = cg_find_local(g_na[inner], g_nb[inner])
+                if li >= 0 { cg_addr_local(RAX, li); return }
+                let gi = find_global(g_na[inner], g_nb[inner])
+                if gi >= 0 { x_lea_glob(RAX, gi); return }
+            }
+            cg_expr_i64(inner); return
+        }
+        if op == UN_DEREF {
+            cg_expr_i64(inner)
+            if cg_is_agg_ty(g_nty[node]) == 0 { x_mov_rm64(RAX, RAX, 0) }
+            return
+        }
+        if op == UN_NEG && cg_is_f64_expr(inner) != 0 {
+            cg_expr_f64(node); x_movq_gx(RAX, 0); return
+        }
+        cg_expr_i64(inner)
+        if op == UN_NEG { x_neg_r(RAX) }
+        else if op == UN_NOT { x_test_rr(RAX, RAX); x_setcc(CC_E, RAX) }
+        else if op == UN_BITNOT { x_not_r(RAX) }
+        return
+    }
+
+    // Binary Operations (with fast register/immediate & SSE2 paths!)
+    if k == NK_BIN {
+        let op = g_na[node]; let lhs = g_nb[node]; let rhs = g_nc[node]
+        // Short-circuit && / ||
+        if op == TK_ANDAND {
+            cg_expr_i64(lhs); x_test_rr(RAX, RAX)
+            let jf = x_jcc_rel32(CC_E)
+            cg_expr_i64(rhs); x_test_rr(RAX, RAX); x_setcc(CC_NE, RAX)
+            let jd = x_jmp_rel32()
+            patch_rel(jf, cpos()); x_mov_ri64(RAX, 0)
+            patch_rel(jd, cpos()); return
+        }
+        if op == TK_OROR {
+            cg_expr_i64(lhs); x_test_rr(RAX, RAX)
+            let jt = x_jcc_rel32(CC_NE)
+            cg_expr_i64(rhs); x_test_rr(RAX, RAX); x_setcc(CC_NE, RAX)
+            let jd = x_jmp_rel32()
+            patch_rel(jt, cpos()); x_mov_ri64(RAX, 1)
+            patch_rel(jd, cpos()); return
+        }
+        // SSE2 f64 arithmetic or comparison
+        if cg_is_f64_expr(lhs) != 0 || cg_is_f64_expr(rhs) != 0 {
+            if op == TK_PLUS || op == TK_MINUS || op == TK_STAR || op == TK_SLASH {
+                cg_expr_f64(node); x_movq_gx(RAX, 0); return
+            }
+            // Float comparison: result 0/1 in RAX
+            cg_expr_f64(lhs)
+            var rx: i64 = -1; var rslot: i64 = -1
+            if g_nk[rhs] == NK_IDENT {
+                let ri = cg_find_local(g_na[rhs], g_nb[rhs])
+                if ri >= 0 && g_cg_lcap[ri] < 0 {
+                    if g_cg_lreg[ri] >= 100 { rx = g_cg_lreg[ri] - 100 }
+                    else if g_cg_lreg[ri] < 0 && g_cg_lty[ri] == TY_F64 { rslot = g_cg_lslot[ri] }
+                }
+            }
+            if rx >= 0 {
+                x_ucomisd_xx(0, rx)
+            } else if rslot >= 0 {
+                x_movsd_xm(1, RBP, 0 - rslot)
+                x_ucomisd_xx(0, 1)
+            } else if g_nk[rhs] == NK_FLOAT {
+                x_mov_ri64(RAX, g_na[rhs]); x_movq_xg(1, RAX)
+                x_ucomisd_xx(0, 1)
+            } else {
+                let _ = cg_tmp_push_xmm(0)
+                cg_expr_f64(rhs); x_movsd_xx(1, 0)
+                cg_tmp_pop_xmm(0); x_ucomisd_xx(0, 1)
+            }
+            if op == TK_EQEQ { x_setcc(CC_E, RAX) }
+            else if op == TK_NEQ { x_setcc(CC_NE, RAX) }
+            else if op == TK_LT { x_setcc(CC_B, RAX) }
+            else if op == TK_LE { x_setcc(CC_BE, RAX) }
+            else if op == TK_GT { x_setcc(CC_A, RAX) }
+            else if op == TK_GE { x_setcc(CC_AE, RAX) }
+            return
+        }
+
+        // Fast integer paths: `3 * x + 1` or `rhs` is immediate/register-pinned local!
+        cg_expr_i64(lhs)
+        if g_nk[rhs] == NK_INT {
+            let imm = g_na[rhs]
+            if imm >= -2147483648 && imm <= 2147483647 {
+                if op == TK_PLUS { x_add_ri32(RAX, imm); return }
+                if op == TK_MINUS { x_sub_ri32(RAX, imm); return }
+                if op == TK_AMP { x_and_ri32(RAX, imm); return }
+                if op == TK_PIPE { x_or_ri32(RAX, imm); return }
+                if op == TK_CARET { x_xor_ri32(RAX, imm); return }
+                if op == TK_STAR { x_imul_ri32(RAX, RAX, imm); return }
+                if op == TK_SHL { x_shl_imm(RAX, imm); return }
+                if op == TK_SHR { x_sar_imm(RAX, imm); return }
+                if op == TK_EQEQ { x_cmp_ri32(RAX, imm); x_setcc(CC_E, RAX); return }
+                if op == TK_NEQ { x_cmp_ri32(RAX, imm); x_setcc(CC_NE, RAX); return }
+                if op == TK_LT { x_cmp_ri32(RAX, imm); x_setcc(CC_L, RAX); return }
+                if op == TK_LE { x_cmp_ri32(RAX, imm); x_setcc(CC_LE, RAX); return }
+                if op == TK_GT { x_cmp_ri32(RAX, imm); x_setcc(CC_G, RAX); return }
+                if op == TK_GE { x_cmp_ri32(RAX, imm); x_setcc(CC_GE, RAX); return }
+            }
+        }
+        var fast_r: i64 = -1
+        if g_nk[rhs] == NK_IDENT {
+            let ri = cg_find_local(g_na[rhs], g_nb[rhs])
+            if ri >= 0 && g_cg_lcap[ri] < 0 && g_cg_lreg[ri] >= 0 && g_cg_lreg[ri] < 16 {
+                fast_r = g_cg_lreg[ri]
+            }
+        }
+        if fast_r >= 0 && op != TK_SHL && op != TK_SHR {
+            if op == TK_PLUS { x_add_rr(RAX, fast_r); return }
+            if op == TK_MINUS { x_sub_rr(RAX, fast_r); return }
+            if op == TK_STAR { x_imul_rr(RAX, fast_r); return }
+            if op == TK_AMP { x_and_rr(RAX, fast_r); return }
+            if op == TK_PIPE { x_or_rr(RAX, fast_r); return }
+            if op == TK_CARET { x_xor_rr(RAX, fast_r); return }
+            if op == TK_EQEQ { x_cmp_rr(RAX, fast_r); x_setcc(CC_E, RAX); return }
+            if op == TK_NEQ { x_cmp_rr(RAX, fast_r); x_setcc(CC_NE, RAX); return }
+            if op == TK_LT { x_cmp_rr(RAX, fast_r); x_setcc(CC_L, RAX); return }
+            if op == TK_LE { x_cmp_rr(RAX, fast_r); x_setcc(CC_LE, RAX); return }
+            if op == TK_GT { x_cmp_rr(RAX, fast_r); x_setcc(CC_G, RAX); return }
+            if op == TK_GE { x_cmp_rr(RAX, fast_r); x_setcc(CC_GE, RAX); return }
+            if op == TK_SLASH || op == TK_PCT {
+                if (g_nflags[node] & PF_DIV0_ELIDED) == 0 {
+                    x_test_rr(fast_r, fast_r)
+                    let dok = x_jcc_rel32(CC_NE)
+                    x_call_sym(sym_cstr("__rt_div0_trap"))
+                    patch_rel(dok, cpos())
+                }
+                x_cqo(); x_idiv_r(fast_r)
+                if op == TK_PCT { x_mov_rr(RAX, RDX) }
+                return
+            }
+        }
+        // Fast path for stack-local i64 rhs: ZERO spill of RAX!
+        var rhs_loaded: i64 = 0
+        if g_nk[rhs] == NK_IDENT {
+            let ri = cg_find_local(g_na[rhs], g_nb[rhs])
+            if ri >= 0 && g_cg_lcap[ri] < 0 && g_cg_lreg[ri] < 0 && cg_is_agg_ty(g_cg_lty[ri]) == 0 {
+                x_mov_rm64(RCX, RBP, 0 - g_cg_lslot[ri])
+                rhs_loaded = 1
+            }
+        }
+        if rhs_loaded == 0 {
+            let _ = cg_tmp_push(RAX)
+            cg_expr_i64(rhs)
+            x_mov_rr(RCX, RAX)
+            cg_tmp_pop(RAX)
+        }
+        if op == TK_PLUS { x_add_rr(RAX, RCX) }
+        else if op == TK_MINUS { x_sub_rr(RAX, RCX) }
+        else if op == TK_STAR { x_imul_rr(RAX, RCX) }
+        else if op == TK_SLASH || op == TK_PCT {
+            if (g_nflags[node] & PF_DIV0_ELIDED) == 0 {
+                x_test_rr(RCX, RCX)
+                let dok = x_jcc_rel32(CC_NE)
+                x_call_sym(sym_cstr("__rt_div0_trap"))
+                patch_rel(dok, cpos())
+            }
+            x_cqo(); x_idiv_r(RCX)
+            if op == TK_PCT { x_mov_rr(RAX, RDX) }
+        }
+        else if op == TK_AMP { x_and_rr(RAX, RCX) }
+        else if op == TK_PIPE { x_or_rr(RAX, RCX) }
+        else if op == TK_CARET { x_xor_rr(RAX, RCX) }
+        else if op == TK_SHL { x_shl_cl(RAX) }
+        else if op == TK_SHR { x_sar_cl(RAX) }
+        else if op == TK_EQEQ { x_cmp_rr(RAX, RCX); x_setcc(CC_E, RAX) }
+        else if op == TK_NEQ { x_cmp_rr(RAX, RCX); x_setcc(CC_NE, RAX) }
+        else if op == TK_LT { x_cmp_rr(RAX, RCX); x_setcc(CC_L, RAX) }
+        else if op == TK_LE { x_cmp_rr(RAX, RCX); x_setcc(CC_LE, RAX) }
+        else if op == TK_GT { x_cmp_rr(RAX, RCX); x_setcc(CC_G, RAX) }
+        else if op == TK_GE { x_cmp_rr(RAX, RCX); x_setcc(CC_GE, RAX) }
+        return
+    }
+
+    // Assignment (`x = v`, `x += v`, `a[i] = v`, `s.f = v`, `*p = v`)
+    if k == NK_ASSIGN {
+        let op = g_na[node]; let lhs = g_nb[node]; let rhs = g_nc[node]
+        if g_nk[lhs] == NK_IDENT {
+            let li = cg_find_local(g_na[lhs], g_nb[lhs])
+            if li >= 0 {
+                g_cg_lmoved[li] = 0
+                if g_cg_lty[li] == TY_F64 {
+                    if op == TK_EQ {
+                        cg_expr_f64(rhs); cg_store_local_f64(li, 0)
+                    } else {
+                        cg_expr_f64(rhs); x_movsd_xx(1, 0)
+                        cg_load_local_f64(0, li)
+                        if op == TK_PLUSEQ { x_addsd_xx(0, 1) }
+                        else if op == TK_MINUSEQ { x_subsd_xx(0, 1) }
+                        else if op == TK_STAREQ { x_mulsd_xx(0, 1) }
+                        else if op == TK_SLASHEQ { x_divsd_xx(0, 1) }
+                        cg_store_local_f64(li, 0)
+                    }
+                    x_mov_ri64(RAX, 0); return
+                }
+                // Fast register increment/decrement `i += 1`, `j -= 1`, `m += i`!
+                if g_cg_lcap[li] < 0 && g_cg_lreg[li] >= 0 && g_cg_lreg[li] < 16 {
+                    let dr = g_cg_lreg[li]
+                    if op == TK_PLUSEQ && g_nk[rhs] == NK_INT && g_na[rhs] >= -128 && g_na[rhs] <= 127 {
+                        x_add_ri32(dr, g_na[rhs]); x_mov_ri64(RAX, 0); return
+                    }
+                    if op == TK_MINUSEQ && g_nk[rhs] == NK_INT && g_na[rhs] >= -128 && g_na[rhs] <= 127 {
+                        x_sub_ri32(dr, g_na[rhs]); x_mov_ri64(RAX, 0); return
+                    }
+                    if op == TK_PLUSEQ && g_nk[rhs] == NK_IDENT {
+                        let ri = cg_find_local(g_na[rhs], g_nb[rhs])
+                        if ri >= 0 && g_cg_lcap[ri] < 0 && g_cg_lreg[ri] >= 0 && g_cg_lreg[ri] < 16 {
+                            x_add_rr(dr, g_cg_lreg[ri]); x_mov_ri64(RAX, 0); return
+                        }
+                    }
+                }
+                if op == TK_EQ {
+                    cg_expr_i64(rhs); cg_store_local_i64(li, RAX)
+                } else {
+                    cg_expr_i64(rhs); x_mov_rr(RCX, RAX)
+                    cg_load_local_i64(RAX, li)
+                    if op == TK_PLUSEQ { x_add_rr(RAX, RCX) }
+                    else if op == TK_MINUSEQ { x_sub_rr(RAX, RCX) }
+                    else if op == TK_STAREQ { x_imul_rr(RAX, RCX) }
+                    else if op == TK_AMPEQ { x_and_rr(RAX, RCX) }
+                    else if op == TK_PIPEEQ { x_or_rr(RAX, RCX) }
+                    else if op == TK_CARETEQ { x_xor_rr(RAX, RCX) }
+                    else if op == TK_SHLEQ { x_shl_cl(RAX) }
+                    else if op == TK_SHREQ { x_sar_cl(RAX) }
+                    cg_store_local_i64(li, RAX)
+                }
+                x_mov_ri64(RAX, 0); return
+            }
+            let gi = find_global(g_na[lhs], g_nb[lhs])
+            if gi >= 0 {
+                if op == TK_EQ {
+                    if g_glob_ty[gi] == TY_F64 { cg_expr_f64(rhs); x_movq_gx(RAX, 0) }
+                    else { cg_expr_i64(rhs) }
+                    x_lea_glob(RCX, gi); x_mov_mr64(RCX, 0, RAX)
+                } else {
+                    cg_expr_i64(rhs); x_mov_rr(RDX, RAX)
+                    x_lea_glob(RCX, gi); x_mov_rm64(RAX, RCX, 0)
+                    if op == TK_PLUSEQ { x_add_rr(RAX, RDX) }
+                    else if op == TK_MINUSEQ { x_sub_rr(RAX, RDX) }
+                    x_mov_mr64(RCX, 0, RAX)
+                }
+                x_mov_ri64(RAX, 0); return
+            }
+        }
+        // Inline `Bytes`/`Vec`/`Array` element store: `arr[idx] = val`! (ZERO call overhead in sieve/quicksort!)
+        if g_nk[lhs] == NK_INDEX {
+            let recv = g_na[lhs]; let idx = g_nb[lhs]
+            let rty = ty_strip_ref(g_nty[recv])
+            let elided = g_nflags[lhs] & PF_BOUNDS_ELIDED
+            var fast_store: i64 = 0
+            if g_nk[recv] == NK_IDENT && g_nk[idx] == NK_IDENT && cg_is_f64_expr(rhs) == 0 {
+                let rli = cg_find_local(g_na[recv], g_nb[recv])
+                let ili = cg_find_local(g_na[idx], g_nb[idx])
+                if rli >= 0 && ili >= 0 && g_cg_lcap[rli] < 0 && g_cg_lcap[ili] < 0 {
+                    if g_nk[rhs] == NK_INT {
+                        cg_load_local_i64(RCX, rli)
+                        cg_load_local_i64(RDX, ili)
+                        x_mov_ri64(R8, g_na[rhs])
+                        fast_store = 1
+                    } else if g_nk[rhs] == NK_IDENT {
+                        let vli = cg_find_local(g_na[rhs], g_nb[rhs])
+                        if vli >= 0 && g_cg_lcap[vli] < 0 && cg_is_agg_ty(g_cg_lty[vli]) == 0 {
+                            cg_load_local_i64(RCX, rli)
+                            cg_load_local_i64(RDX, ili)
+                            cg_load_local_i64(R8, vli)
+                            fast_store = 1
+                        }
+                    }
+                }
+            }
+            if fast_store == 0 {
+                cg_expr_i64(recv); let _ = cg_tmp_push(RAX)
+                cg_expr_i64(idx); let _ = cg_tmp_push(RAX)
+                if cg_is_f64_expr(rhs) != 0 { cg_expr_f64(rhs); x_movq_gx(R8, 0) }
+                else { cg_expr_i64(rhs); x_mov_rr(R8, RAX) }
+                cg_tmp_pop(RDX) // idx
+                cg_tmp_pop(RCX) // recv
+            }
+            if rty == TY_BYTES {
+                if elided == 0 {
+                    x_mov_rm64(R9, RCX, 8); x_cmp_rr(RDX, R9)
+                    let ok = x_jcc_rel32(CC_B)
+                    x_call_sym(sym_cstr("__rt_bounds_trap"))
+                    patch_rel(ok, cpos())
+                }
+                x_mov_rm64(R10, RCX, 0)
+                x_mov_mr8_sib(R10, RDX, R8)
+            } else if rty == TY_ARRAY {
+                x_mov_mr64_sib(RCX, RDX, 3, R8)
+            } else {
+                if elided == 0 {
+                    x_mov_rm64(R9, RCX, 8); x_cmp_rr(RDX, R9)
+                    let ok = x_jcc_rel32(CC_B)
+                    x_call_sym(sym_cstr("__rt_bounds_trap"))
+                    patch_rel(ok, cpos())
+                }
+                x_mov_rm64(R10, RCX, 0)
+                x_mov_mr64_sib(R10, RDX, 3, R8)
+            }
+            x_mov_ri64(RAX, 0); return
+        }
+        // Field store `s.f = v`
+        if g_nk[lhs] == NK_FIELD {
+            let recv = g_na[lhs]; let rty = ty_strip_ref(g_nty[recv])
+            cg_expr_i64(recv); let _ = cg_tmp_push(RAX)
+            if cg_is_f64_expr(rhs) != 0 { cg_expr_f64(rhs); x_movq_gx(RDX, 0) }
+            else { cg_expr_i64(rhs); x_mov_rr(RDX, RAX) }
+            cg_tmp_pop(RCX)
+            if rty >= TY_STRUCT_BASE && rty < TY_ENUM_BASE {
+                let fi = find_struct_field(rty - TY_STRUCT_BASE, g_nb[lhs], g_nc[lhs])
+                if fi >= 0 { x_mov_mr64(RCX, fi * 8, RDX) }
+            }
+            x_mov_ri64(RAX, 0); return
+        }
+        // Deref store `*p = v`
+        if g_nk[lhs] == NK_UNARY && g_na[lhs] == UN_DEREF {
+            cg_expr_i64(g_nb[lhs]); let _ = cg_tmp_push(RAX)
+            cg_expr_i64(rhs); x_mov_rr(RDX, RAX)
+            cg_tmp_pop(RCX)
+            x_mov_mr64(RCX, 0, RDX)
+            x_mov_ri64(RAX, 0); return
+        }
+        x_mov_ri64(RAX, 0); return
+    }
+
+    // Inline `Bytes`/`Vec`/`Array`/`Slice` Element Load: `arr[idx]`!
+    if k == NK_INDEX {
+        let recv = g_na[node]; let idx = g_nb[node]
+        let rty = ty_strip_ref(g_nty[recv])
+        let elided = g_nflags[node] & PF_BOUNDS_ELIDED
+        // Fast inline path when both recv and idx are non-captured locals (pinned OR stack — ZERO spills!)
+        var r_li: i64 = -1; var i_li: i64 = -1
+        if g_nk[recv] == NK_IDENT {
+            let li = cg_find_local(g_na[recv], g_nb[recv])
+            if li >= 0 && g_cg_lcap[li] < 0 { r_li = li }
+        }
+        if g_nk[idx] == NK_IDENT {
+            let li = cg_find_local(g_na[idx], g_nb[idx])
+            if li >= 0 && g_cg_lcap[li] < 0 { i_li = li }
+        }
+        var base_r = RCX
+        var idx_r = RDX
+        if r_li >= 0 && i_li >= 0 {
+            if g_cg_lreg[r_li] >= 0 && g_cg_lreg[r_li] < 16 { base_r = g_cg_lreg[r_li] }
+            else { cg_load_local_i64(RCX, r_li) }
+            if g_cg_lreg[i_li] >= 0 && g_cg_lreg[i_li] < 16 { idx_r = g_cg_lreg[i_li] }
+            else { cg_load_local_i64(RDX, i_li) }
+        } else {
+            cg_expr_i64(recv); let _ = cg_tmp_push(RAX)
+            cg_expr_i64(idx); x_mov_rr(RDX, RAX)
+            cg_tmp_pop(RCX)
+        }
+        if rty == TY_BYTES {
+            if elided == 0 {
+                x_mov_rm64(R8, base_r, 8); x_cmp_rr(idx_r, R8)
+                let ok = x_jcc_rel32(CC_B)
+                x_call_sym(sym_cstr("__rt_bounds_trap"))
+                patch_rel(ok, cpos())
+            }
+            x_mov_rm64(R10, base_r, 0)
+            x_movzx_rm8_sib(RAX, R10, idx_r)
+        } else if rty == TY_ARRAY {
+            x_mov_rm64_sib(RAX, base_r, idx_r, 3)
+        } else if rty == TY_SLICE {
+            // Slice fat ptr: +0 = len, +8 = data ptr
+            x_mov_rm64(R10, base_r, 8)
+            x_mov_rm64_sib(RAX, R10, idx_r, 3)
+        } else {
+            if elided == 0 {
+                x_mov_rm64(R8, base_r, 8); x_cmp_rr(idx_r, R8)
+                let ok = x_jcc_rel32(CC_B)
+                x_call_sym(sym_cstr("__rt_bounds_trap"))
+                patch_rel(ok, cpos())
+            }
+            x_mov_rm64(R10, base_r, 0)
+            x_mov_rm64_sib(RAX, R10, idx_r, 3)
+        }
+        return
+    }
+
+    if k == NK_SLICE {
+        let slot = cg_alloc_stack(16)
+        cg_expr_i64(g_na[node]); let _ = cg_tmp_push(RAX)
+        if g_nb[node] > 0 { cg_expr_i64(g_nb[node]) } else { x_mov_ri64(RAX, 0) }
+        let _ = cg_tmp_push(RAX)
+        if g_nc[node] > 0 { cg_expr_i64(g_nc[node]) } else { x_mov_ri64(RAX, 0) }
+        x_mov_rr(R8, RAX) // hi
+        cg_tmp_pop(RDX)   // lo
+        cg_tmp_pop(RCX)   // recv
+        x_sub_rr(R8, RDX) // len = hi - lo
+        x_mov_mr64(RBP, 0 - slot, R8)
+        let rty = ty_strip_ref(g_nty[g_na[node]])
+        if rty == TY_VEC_I64 || rty == TY_VEC_F64 { x_mov_rm64(RCX, RCX, 0) }
+        x_shl_imm(RDX, 3); x_add_rr(RCX, RDX)
+        x_mov_mr64(RBP, 0 - slot + 8, RCX)
+        x_lea_rm(RAX, RBP, 0 - slot)
+        return
+    }
+
+    if k == NK_FIELD {
+        let recv = g_na[node]; let rty = ty_strip_ref(g_nty[recv])
+        cg_expr_i64(recv)
+        if rty >= TY_STRUCT_BASE && rty < TY_ENUM_BASE {
+            let fi = find_struct_field(rty - TY_STRUCT_BASE, g_nb[node], g_nc[node])
+            if fi >= 0 { x_mov_rm64(RAX, RAX, fi * 8) }
+        }
+        return
+    }
+
+    if k == NK_TUP_IDX {
+        cg_expr_i64(g_na[node])
+        x_mov_rm64(RAX, RAX, g_nb[node] * 8)
+        return
+    }
+
+    if k == NK_STRUCT_LIT {
+        let sid = find_struct(g_na[node], g_nb[node])
+        let sz = if sid >= 0 { cg_ty_size(TY_STRUCT_BASE + sid) } else { 16 }
+        let slot = cg_alloc_stack(sz)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i + 2 < cl {
+            let fo = g_ch[co + i]; let fl = g_ch[co + i + 1]; let vn = g_ch[co + i + 2]
+            if cg_is_f64_expr(vn) != 0 { cg_expr_f64(vn); x_movq_gx(RAX, 0) }
+            else { cg_expr_i64(vn) }
+            let fi = if sid >= 0 { find_struct_field(sid, fo, fl) } else { i / 3 }
+            if fi >= 0 { x_mov_mr64(RBP, 0 - slot + fi * 8, RAX) }
+            i += 3
+        }
+        x_lea_rm(RAX, RBP, 0 - slot)
+        return
+    }
+
+    if k == NK_ENUM_LIT || k == NK_PATH {
+        let eid = find_enum(g_na[node], g_nb[node])
+        let vid = if eid >= 0 { find_enum_variant(eid, g_nc[node], g_nd[node]) } else { 0 }
+        let sz = if eid >= 0 { cg_ty_size(TY_ENUM_BASE + eid) } else { 16 }
+        let slot = cg_alloc_stack(sz)
+        x_mov_ri64(RAX, vid)
+        x_mov_mr64(RBP, 0 - slot, RAX)
+        if k == NK_ENUM_LIT {
+            let co = g_ch_off[node]; let cl = g_ch_len[node]
+            if g_ne[node] != 0 {
+                let vfstart = if eid >= 0 && vid >= 0 { g_env_fstart[g_en_vstart[eid] + vid] } else { 0 }
+                let vfcount = if eid >= 0 && vid >= 0 { g_env_fcount[g_en_vstart[eid] + vid] } else { 0 }
+                var i: i64 = 0
+                while i + 2 < cl {
+                    let fo = g_ch[co + i]; let fl = g_ch[co + i + 1]; let vn = g_ch[co + i + 2]
+                    if cg_is_f64_expr(vn) != 0 { cg_expr_f64(vn); x_movq_gx(RAX, 0) }
+                    else { cg_expr_i64(vn) }
+                    var fidx = i / 3
+                    var j: i64 = 0
+                    while j < vfcount {
+                        if slice_eq(g_envf_off[vfstart + j], g_envf_len[vfstart + j], fo, fl) != 0 { fidx = j; break }
+                        j += 1
+                    }
+                    x_mov_mr64(RBP, 0 - slot + 8 + fidx * 8, RAX)
+                    i += 3
+                }
+            } else {
+                var i: i64 = 0
+                while i < cl {
+                    let vn = g_ch[co + i]
+                    if cg_is_f64_expr(vn) != 0 { cg_expr_f64(vn); x_movq_gx(RAX, 0) }
+                    else { cg_expr_i64(vn) }
+                    x_mov_mr64(RBP, 0 - slot + 8 + i * 8, RAX)
+                    i += 1
+                }
+            }
+        }
+        x_lea_rm(RAX, RBP, 0 - slot)
+        return
+    }
+
+    if k == NK_TUPLE || k == NK_ARRAY {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        let sz = if cl > 0 { cl * 8 } else { 8 }
+        let slot = cg_alloc_stack(sz)
+        var i: i64 = 0
+        while i < cl {
+            cg_expr_i64(g_ch[co + i])
+            x_mov_mr64(RBP, 0 - slot + i * 8, RAX)
+            i += 1
+        }
+        x_lea_rm(RAX, RBP, 0 - slot)
+        return
+    }
+
+    if k == NK_ARR_REP {
+        let cnt = g_nb[node]
+        let slot = cg_alloc_stack(if cnt > 0 { cnt * 8 } else { 8 })
+        cg_expr_i64(g_na[node])
+        var i: i64 = 0
+        while i < cnt { x_mov_mr64(RBP, 0 - slot + i * 8, RAX); i += 1 }
+        x_lea_rm(RAX, RBP, 0 - slot)
+        return
+    }
+
+    // Block expression with deterministic LIFO RAII drops (ZERO temp spill when no drops!)
+    if k == NK_BLOCK {
+        let lmark = g_cg_loff.len()
+        let gpr_mark = g_cg_gpr_used
+        let xmm_mark = g_cg_xmm_used
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let st = g_ch[co + i]
+            let sk = g_nk[st]
+            if sk == NK_LET {
+                let pat = g_na[st]; let ann = g_nc[st]; let init = g_nd[st]
+                let vty = if ann != 0 { ann } else { g_nty[init] }
+                let can_drop = if g_nk[init] == NK_IDENT || g_nk[init] == NK_CAST || g_nk[init] == NK_INDEX { 0 } else { 1 }
+                if g_nk[pat] == NK_PAT_IDENT && vty == TY_F64 {
+                    cg_expr_f64(init)
+                    let li = cg_add_local(g_na[pat], g_nb[pat], TY_F64, 0)
+                    cg_store_local_f64(li, 0)
+                } else {
+                    cg_expr_i64(init)
+                    cg_bind_pattern(pat, vty, can_drop)
+                }
+            } else if sk == NK_ASSERT {
+                cg_expr_i64(g_na[st])
+                x_mov_rr(RCX, RAX); x_call_sym(sym_cstr("__rt_assert"))
+            } else if sk == NK_EXPR_STMT {
+                cg_expr_i64(g_na[st])
+            }
+            i += 1
+        }
+        var skip_li: i64 = -1
+        if g_na[node] > 0 {
+            let tail = g_na[node]
+            if g_nk[tail] == NK_IDENT {
+                let li = cg_find_local(g_na[tail], g_nb[tail])
+                if li >= lmark { skip_li = li }
+            }
+            if cg_is_f64_expr(tail) != 0 { cg_expr_f64(tail); x_movq_gx(RAX, 0) }
+            else { cg_expr_i64(tail) }
+        } else {
+            x_mov_ri64(RAX, 0)
+        }
+        // Only emit RAII drop spill/restore when this block actually owns live droppable locals!
+        var has_drops: i64 = 0
+        var di = g_cg_loff.len() - 1
+        while di >= lmark {
+            if di != skip_li && g_cg_ldrop[di] != 0 && g_cg_lmoved[di] == 0 { has_drops = 1; break }
+            di -= 1
+        }
+        if has_drops != 0 {
+            let _ = cg_tmp_push(RAX)
+            cg_emit_drops_from(lmark, skip_li)
+            cg_tmp_pop(RAX)
+        }
+        // Pop block locals & recycle non-escaped registers cleanly!
+        while g_cg_loff.len() > lmark {
+            let _ = g_cg_loff.pop(); let _ = g_cg_llen.pop(); let _ = g_cg_lty.pop()
+            let _ = g_cg_lreg.pop(); let _ = g_cg_lslot.pop(); let _ = g_cg_lsize.pop()
+            let _ = g_cg_ldrop.pop(); let _ = g_cg_lmoved.pop(); let _ = g_cg_lcap.pop()
+        }
+        g_cg_gpr_used = gpr_mark
+        g_cg_xmm_used = xmm_mark
+        return
+    }
+
+    if k == NK_IF {
+        let je = cg_emit_jcc_false(g_na[node])
+        cg_expr_i64(g_nb[node])
+        if g_nc[node] > 0 {
+            let jd = x_jmp_rel32()
+            patch_rel(je, cpos())
+            cg_expr_i64(g_nc[node])
+            patch_rel(jd, cpos())
+        } else {
+            patch_rel(je, cpos())
+        }
+        return
+    }
+
+    if k == NK_WHILE {
+        let ltop = cpos()
+        g_lp_cont.push(ltop)
+        g_lp_brk_start.push(g_lp_brks.len())
+        g_lp_raii_mark.push(g_cg_loff.len())
+        let jend = cg_emit_jcc_false(g_na[node])
+        cg_expr_i64(g_nb[node])
+        patch_rel(x_jmp_rel32(), ltop)
+        let end_p = cpos()
+        patch_rel(jend, end_p)
+        let bs = g_lp_brk_start.pop()
+        while g_lp_brks.len() > bs { patch_rel(g_lp_brks.pop(), end_p) }
+        let _ = g_lp_cont.pop(); let _ = g_lp_raii_mark.pop()
+        x_mov_ri64(RAX, 0); return
+    }
+
+    if k == NK_LOOP {
+        let ltop = cpos()
+        g_lp_cont.push(ltop)
+        g_lp_brk_start.push(g_lp_brks.len())
+        g_lp_raii_mark.push(g_cg_loff.len())
+        cg_expr_i64(g_na[node])
+        patch_rel(x_jmp_rel32(), ltop)
+        let end_p = cpos()
+        let bs = g_lp_brk_start.pop()
+        while g_lp_brks.len() > bs { patch_rel(g_lp_brks.pop(), end_p) }
+        let _ = g_lp_cont.pop(); let _ = g_lp_raii_mark.pop()
+        x_mov_ri64(RAX, 0); return
+    }
+
+    if k == NK_FOR {
+        let lmark = g_cg_loff.len()
+        let gpr_mark = g_cg_gpr_used
+        let xmm_mark = g_cg_xmm_used
+        cg_expr_i64(g_nc[node])
+        let iv = cg_add_local(g_na[node], g_nb[node], TY_I64, 0)
+        cg_store_local_i64(iv, RAX)
+        cg_expr_i64(g_nd[node])
+        let end_slot = cg_alloc_stack(8)
+        x_mov_mr64(RBP, 0 - end_slot, RAX)
+
+        let ltop = cpos()
+        cg_load_local_i64(RAX, iv)
+        x_mov_rm64(RCX, RBP, 0 - end_slot)
+        x_cmp_rr(RAX, RCX)
+        let jend = x_jcc_rel32(if g_ne[node] != 0 { CC_G } else { CC_GE })
+
+        // Reserve continue jump placeholder (patched to step block below!)
+        let jcont_placeholder_start = g_lp_brks.len()
+        g_lp_cont.push(-1)
+        g_lp_brk_start.push(g_lp_brks.len())
+        g_lp_raii_mark.push(g_cg_loff.len())
+        if g_ch_len[node] > 0 { cg_expr_i64(g_ch[g_ch_off[node]]) }
+
+        let step_p = cpos()
+        // Increment loop var directly in register if pinned!
+        if g_cg_lreg[iv] >= 0 && g_cg_lreg[iv] < 16 {
+            x_add_ri32(g_cg_lreg[iv], 1)
+        } else {
+            cg_load_local_i64(RAX, iv); x_add_ri32(RAX, 1); cg_store_local_i64(iv, RAX)
+        }
+        patch_rel(x_jmp_rel32(), ltop)
+        let end_p = cpos()
+        patch_rel(jend, end_p)
+        let bs = g_lp_brk_start.pop()
+        while g_lp_brks.len() > bs { patch_rel(g_lp_brks.pop(), end_p) }
+        let _ = g_lp_cont.pop(); let _ = g_lp_raii_mark.pop()
+        while g_cg_loff.len() > lmark {
+            let _ = g_cg_loff.pop(); let _ = g_cg_llen.pop(); let _ = g_cg_lty.pop()
+            let _ = g_cg_lreg.pop(); let _ = g_cg_lslot.pop(); let _ = g_cg_lsize.pop()
+            let _ = g_cg_ldrop.pop(); let _ = g_cg_lmoved.pop(); let _ = g_cg_lcap.pop()
+        }
+        g_cg_gpr_used = gpr_mark
+        g_cg_xmm_used = xmm_mark
+        x_mov_ri64(RAX, 0); return
+    }
+
+    if k == NK_BREAK {
+        if g_lp_raii_mark.len() > 0 {
+            cg_emit_drops_from(g_lp_raii_mark[g_lp_raii_mark.len() - 1], -1)
+        }
+        g_lp_brks.push(x_jmp_rel32())
+        return
+    }
+
+    if k == NK_CONT {
+        if g_lp_raii_mark.len() > 0 {
+            cg_emit_drops_from(g_lp_raii_mark[g_lp_raii_mark.len() - 1], -1)
+        }
+        if g_lp_cont.len() > 0 && g_lp_cont[g_lp_cont.len() - 1] >= 0 {
+            patch_rel(x_jmp_rel32(), g_lp_cont[g_lp_cont.len() - 1])
+        }
+        return
+    }
+
+    if k == NK_RETURN {
+        var skip_li: i64 = -1
+        if g_na[node] > 0 {
+            if g_nk[g_na[node]] == NK_IDENT {
+                skip_li = cg_find_local(g_na[g_na[node]], g_nb[g_na[node]])
+            }
+            if cg_is_f64_expr(g_na[node]) != 0 { cg_expr_f64(g_na[node]); x_movq_gx(RAX, 0) }
+            else { cg_expr_i64(g_na[node]) }
+        } else {
+            x_mov_ri64(RAX, 0)
+        }
+        let _ = cg_tmp_push(RAX)
+        cg_emit_drops_from(0, skip_li)
+        cg_tmp_pop(RAX)
+        g_ret_jumps.push(x_jmp_rel32())
+        return
+    }
+
+    // O(1) Self-Recursive `become` Tail-Call Loop Transformation!
+    if k == NK_BECOME {
+        let call = g_na[node]
+        if g_nk[call] == NK_CALL && g_nk[g_na[call]] == NK_IDENT {
+            let fi = find_fn(g_na[g_na[call]], g_nb[g_na[call]])
+            if fi == g_cg_cur_fn {
+                // Evaluate args into temps, store into param locals 0..pc-1, and `jmp g_cg_tail_pos`!
+                let co = g_ch_off[call]; let cl = g_ch_len[call]
+                let base_d = g_cg_tmp_d
+                var i: i64 = 0
+                while i < cl {
+                    cg_expr_i64(g_ch[co + i])
+                    let _ = cg_tmp_push(RAX)
+                    i += 1
+                }
+                i = 0
+                while i < cl && i < g_cg_loff.len() {
+                    x_mov_rm64(RAX, RBP, 0 - (CG_TEMP_BASE + (base_d + i) * 8))
+                    cg_store_local_i64(i, RAX)
+                    i += 1
+                }
+                g_cg_tmp_d = base_d
+                patch_rel(x_jmp_rel32(), g_cg_tail_pos)
+                return
+            }
+        }
+        cg_expr_i64(call)
+        g_ret_jumps.push(x_jmp_rel32())
+        return
+    }
+
+    if k == NK_MATCH {
+        let sty = ty_strip_ref(g_nty[g_na[node]])
+        let sval_slot = cg_alloc_stack(8)
+        cg_expr_i64(g_na[node])
+        x_mov_mr64(RBP, 0 - sval_slot, RAX)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var end_jmps: Vec[i64] = Vec.new()
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            let pat = g_na[arm]; let guard = g_nb[arm]; let body = g_nc[arm]
+            cg_test_pattern(pat, sval_slot)
+            x_test_rr(RAX, RAX)
+            let jnext = x_jcc_rel32(CC_E)
+            let lmark = g_cg_loff.len()
+            x_mov_rm64(RAX, RBP, 0 - sval_slot)
+            cg_bind_pattern(pat, sty, 0)
+            var jguard: i64 = -1
+            if guard > 0 {
+                cg_expr_i64(guard)
+                x_test_rr(RAX, RAX)
+                jguard = x_jcc_rel32(CC_E)
+            }
+            if cg_is_f64_expr(body) != 0 { cg_expr_f64(body); x_movq_gx(RAX, 0) }
+            else { cg_expr_i64(body) }
+            end_jmps.push(x_jmp_rel32())
+            if jguard >= 0 { patch_rel(jguard, cpos()) }
+            patch_rel(jnext, cpos())
+            while g_cg_loff.len() > lmark {
+                let _ = g_cg_loff.pop(); let _ = g_cg_llen.pop(); let _ = g_cg_lty.pop()
+                let _ = g_cg_lreg.pop(); let _ = g_cg_lslot.pop(); let _ = g_cg_lsize.pop()
+                let _ = g_cg_ldrop.pop(); let _ = g_cg_lmoved.pop(); let _ = g_cg_lcap.pop()
+            }
+            i += 1
+        }
+        x_mov_ri64(RAX, 0)
+        i = 0
+        while i < end_jmps.len() { patch_rel(end_jmps[i], cpos()); i += 1 }
+        return
+    }
+
+    // Algebraic Effect `perform Eff.op(args)`
+    if k == NK_PERFORM {
+        let eid = find_effect(g_na[node], g_nb[node])
+        let oid = if eid >= 0 { find_effect_op(eid, g_nc[node], g_nd[node]) } else { 0 }
+        let key = ((eid + 1) << 32) | (oid + 1)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        let base_d = g_cg_tmp_d
+        var i: i64 = 0
+        while i < cl && i < 3 {
+            cg_expr_i64(g_ch[co + i]); let _ = cg_tmp_push(RAX); i += 1
+        }
+        x_mov_ri64(RCX, key)
+        if cl >= 1 { x_mov_rm64(RDX, RBP, 0 - (CG_TEMP_BASE + base_d * 8)) } else { x_mov_ri64(RDX, 0) }
+        if cl >= 2 { x_mov_rm64(R8,  RBP, 0 - (CG_TEMP_BASE + (base_d + 1) * 8)) } else { x_mov_ri64(R8, 0) }
+        if cl >= 3 { x_mov_rm64(R9,  RBP, 0 - (CG_TEMP_BASE + (base_d + 2) * 8)) } else { x_mov_ri64(R9, 0) }
+        g_cg_tmp_d = base_d
+        x_call_sym(sym_cstr("__rt_eff_perform"))
+        let _ = cg_tmp_push(RAX)
+        cg_emit_abort_check()
+        cg_tmp_pop(RAX)
+        return
+    }
+
+    // Algebraic Effect `resume(val)`
+    if k == NK_RESUME {
+        cg_expr_i64(g_na[node])
+        g_ret_jumps.push(x_jmp_rel32())
+        return
+    }
+
+    // Algebraic Effect `handle { body } with { Eff.op(args) => ... }`
+    if k == NK_HANDLE {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        // Build stack capture env containing pointers to ALL current outer locals (so `s = v` mutates in place!)
+        let cap_cnt = g_cg_loff.len()
+        let env_slot = cg_alloc_stack(if cap_cnt > 0 { cap_cnt * 8 } else { 8 })
+        let cstart = g_lift_cap_off.len()
+        var ci: i64 = 0
+        while ci < cap_cnt {
+            cg_addr_local(R10, ci)
+            x_mov_mr64(RBP, 0 - env_slot + ci * 8, R10)
+            g_lift_cap_off.push(g_cg_loff[ci]); g_lift_cap_len.push(g_cg_llen[ci])
+            g_lift_cap_ty.push(g_cg_lty[ci]); g_lift_cap_byref.push(1)
+            ci += 1
+        }
+        // Push handler arms onto evidence stack
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            let eid = find_effect(g_na[arm], g_nb[arm])
+            let oid = if eid >= 0 { find_effect_op(eid, g_nc[arm], g_nd[arm]) } else { 0 }
+            let key = ((eid + 1) << 32) | (oid + 1)
+            g_lift_id += 1
+            let hst = sbuf_push_cstr("__eff_h_"); bytes_push_i64(g_sbuf, g_lift_id)
+            let hsym = find_or_add_sym(hst, g_sbuf.len() - hst)
+            let pstart = g_lift_poff.len()
+            let aco = g_ch_off[arm]; let acl = g_ch_len[arm]
+            var p: i64 = 0
+            while p + 1 < acl {
+                g_lift_poff.push(g_ch[aco + p]); g_lift_plen.push(g_ch[aco + p + 1]); g_lift_pty.push(TY_I64)
+                p += 2
+            }
+            g_lift_sym.push(hsym); g_lift_kind.push(2); g_lift_node.push(g_ne[arm])
+            g_lift_pstart.push(pstart); g_lift_pcount.push(acl / 2)
+            g_lift_cstart.push(cstart); g_lift_ccount.push(cap_cnt)
+
+            x_mov_ri64(RCX, key)
+            x_lea_fn(RDX, hsym)
+            x_lea_rm(R8, RBP, 0 - env_slot)
+            x_call_sym(sym_cstr("__rt_eff_push"))
+            i += 1
+        }
+        // Run handled body with an abort landing pad so abortive effects land right here!
+        g_hdl_raii_mark.push(g_cg_loff.len())
+        g_hdl_jmp_start.push(g_hdl_jmps.len())
+        cg_expr_i64(g_na[node])
+        let res_slot = cg_alloc_stack(8)
+        x_mov_mr64(RBP, 0 - res_slot, RAX)
+        // Patch any abort jumps from inside the handled body to land right here!
+        let ab_land = cpos()
+        let hjs = g_hdl_jmp_start.pop()
+        while g_hdl_jmps.len() > hjs { patch_rel(g_hdl_jmps.pop(), ab_land) }
+        let _ = g_hdl_raii_mark.pop()
+        x_mov_ri64(RCX, cl)
+        x_call_sym(sym_cstr("__rt_eff_pop"))
+        // If body aborted via non-resuming handler, clear abort & return abort value!
+        x_call_sym(sym_cstr("__rt_eff_is_aborted"))
+        x_test_rr(RAX, RAX)
+        let no_ab = x_jcc_rel32(CC_E)
+        x_call_sym(sym_cstr("__rt_eff_get_abort"))
+        x_mov_mr64(RBP, 0 - res_slot, RAX)
+        x_call_sym(sym_cstr("__rt_eff_clear_abort"))
+        patch_rel(no_ab, cpos())
+        x_mov_rm64(RAX, RBP, 0 - res_slot)
+        return
+    }
+
+    // Closure literal `|x, y| body` -> stack fat pointer [fn_ptr, env_ptr]
+    if k == NK_CLOSURE {
+        let cap_cnt = g_cg_loff.len()
+        let env_slot = cg_alloc_stack(if cap_cnt > 0 { cap_cnt * 8 } else { 8 })
+        let cstart = g_lift_cap_off.len()
+        var ci: i64 = 0
+        while ci < cap_cnt {
+            cg_load_local_i64(R10, ci)
+            x_mov_mr64(RBP, 0 - env_slot + ci * 8, R10)
+            g_lift_cap_off.push(g_cg_loff[ci]); g_lift_cap_len.push(g_cg_llen[ci])
+            g_lift_cap_ty.push(g_cg_lty[ci]); g_lift_cap_byref.push(0)
+            ci += 1
+        }
+        g_lift_id += 1
+        let cst = sbuf_push_cstr("__clos_"); bytes_push_i64(g_sbuf, g_lift_id)
+        let csym = find_or_add_sym(cst, g_sbuf.len() - cst)
+        let pstart = g_lift_poff.len()
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i + 2 < cl {
+            g_lift_poff.push(g_ch[co + i]); g_lift_plen.push(g_ch[co + i + 1]); g_lift_pty.push(g_ch[co + i + 2])
+            i += 3
+        }
+        g_lift_sym.push(csym); g_lift_kind.push(1); g_lift_node.push(g_na[node])
+        g_lift_pstart.push(pstart); g_lift_pcount.push(cl / 3)
+        g_lift_cstart.push(cstart); g_lift_ccount.push(cap_cnt)
+
+        let pair = cg_alloc_stack(16)
+        x_lea_fn(R10, csym); x_mov_mr64(RBP, 0 - pair, R10)
+        x_lea_rm(R10, RBP, 0 - env_slot); x_mov_mr64(RBP, 0 - pair + 8, R10)
+        x_lea_rm(RAX, RBP, 0 - pair)
+        return
+    }
+
+    // Native Win32 Multi-Core `spawn { ... }`
+    if k == NK_SPAWN {
+        let cap_cnt = g_cg_loff.len()
+        let env_sz = if cap_cnt > 0 { cap_cnt * 8 } else { 8 }
+        x_mov_ri64(RCX, env_sz); x_call_sym(sym_cstr("__rt_raw_alloc"))
+        let env_tmp = cg_alloc_stack(8); x_mov_mr64(RBP, 0 - env_tmp, RAX)
+        let cstart = g_lift_cap_off.len()
+        var ci: i64 = 0
+        while ci < cap_cnt {
+            cg_load_local_i64(R10, ci)
+            x_mov_rm64(R11, RBP, 0 - env_tmp)
+            x_mov_mr64(R11, ci * 8, R10)
+            g_lift_cap_off.push(g_cg_loff[ci]); g_lift_cap_len.push(g_cg_llen[ci])
+            g_lift_cap_ty.push(g_cg_lty[ci]); g_lift_cap_byref.push(0)
+            ci += 1
+        }
+        g_lift_id += 1
+        let sst = sbuf_push_cstr("__spawn_"); bytes_push_i64(g_sbuf, g_lift_id)
+        let ssym = find_or_add_sym(sst, g_sbuf.len() - sst)
+        g_lift_sym.push(ssym); g_lift_kind.push(3); g_lift_node.push(g_na[node])
+        g_lift_pstart.push(0); g_lift_pcount.push(0)
+        g_lift_cstart.push(cstart); g_lift_ccount.push(cap_cnt)
+
+        x_lea_fn(RCX, ssym)
+        x_mov_rm64(RDX, RBP, 0 - env_tmp)
+        x_call_sym(sym_cstr("__rt_spawn"))
+        return
+    }
+
+    // Native Win32 20-Thread `parallel_for i in lo..hi { ... }`
+    if k == NK_PARFOR {
+        let cap_cnt = g_cg_loff.len()
+        let env_slot = cg_alloc_stack(if cap_cnt > 0 { cap_cnt * 8 } else { 8 })
+        let cstart = g_lift_cap_off.len()
+        var ci: i64 = 0
+        while ci < cap_cnt {
+            cg_load_local_i64(R10, ci)
+            x_mov_mr64(RBP, 0 - env_slot + ci * 8, R10)
+            g_lift_cap_off.push(g_cg_loff[ci]); g_lift_cap_len.push(g_cg_llen[ci])
+            g_lift_cap_ty.push(g_cg_lty[ci]); g_lift_cap_byref.push(0)
+            ci += 1
+        }
+        g_lift_id += 1
+        let pst = sbuf_push_cstr("__parfor_"); bytes_push_i64(g_sbuf, g_lift_id)
+        let psym = find_or_add_sym(pst, g_sbuf.len() - pst)
+        let pstart = g_lift_poff.len()
+        g_lift_poff.push(g_na[node]); g_lift_plen.push(g_nb[node]); g_lift_pty.push(TY_I64)
+        g_lift_sym.push(psym); g_lift_kind.push(4)
+        g_lift_node.push(if g_ch_len[node] > 0 { g_ch[g_ch_off[node]] } else { 0 })
+        g_lift_pstart.push(pstart); g_lift_pcount.push(1)
+        g_lift_cstart.push(cstart); g_lift_ccount.push(cap_cnt)
+
+        cg_expr_i64(g_nc[node]); let _ = cg_tmp_push(RAX) // lo
+        cg_expr_i64(g_nd[node])
+        if g_ne[node] != 0 { x_add_ri32(RAX, 1) } // inclusive -> exclusive end
+        x_mov_rr(RDX, RAX)
+        cg_tmp_pop(RCX)
+        x_lea_fn(R8, psym)
+        x_lea_rm(R9, RBP, 0 - env_slot)
+        x_call_sym(sym_cstr("__rt_parallel_for"))
+        x_mov_ri64(RAX, 0)
+        return
+    }
+
+    // Function & Builtin Calls
+    if k == NK_CALL {
+        let callee = g_na[node]; let co = g_ch_off[node]; let cl = g_ch_len[node]
+        if g_nk[callee] == NK_IDENT {
+            let no = g_na[callee]; let nl = g_nb[callee]
+            // Builtin print / println / eprintln / panic
+            if slice_eq_str(no, nl, "print") != 0 || slice_eq_str(no, nl, "println") != 0 || slice_eq_str(no, nl, "eprintln") != 0 || slice_eq_str(no, nl, "panic") != 0 {
+                if cl >= 1 {
+                    let a0 = g_ch[co]
+                    let a0ty = g_nty[a0]
+                    if a0ty == TY_F64 { cg_expr_f64(a0); x_movq_gx(RCX, 0) }
+                    else { cg_expr_i64(a0); x_mov_rr(RCX, RAX) }
+                    if slice_eq_str(no, nl, "eprintln") != 0 { x_call_sym(sym_cstr("__rt_eprintln_str")) }
+                    else if slice_eq_str(no, nl, "panic") != 0 { x_call_sym(sym_cstr("__rt_panic_str")) }
+                    else if slice_eq_str(no, nl, "println") != 0 {
+                        if a0ty == TY_STR || a0ty == TY_OWNSTR { x_call_sym(sym_cstr("__rt_println_str")) }
+                        else if a0ty == TY_F64 { x_call_sym(sym_cstr("__rt_println_f64")) }
+                        else if a0ty == TY_BOOL { x_call_sym(sym_cstr("__rt_println_bool")) }
+                        else { x_call_sym(sym_cstr("__rt_println_i64")) }
+                    } else {
+                        if a0ty == TY_STR || a0ty == TY_OWNSTR { x_call_sym(sym_cstr("__rt_print_str")) }
+                        else if a0ty == TY_F64 { x_call_sym(sym_cstr("__rt_print_f64")) }
+                        else { x_call_sym(sym_cstr("__rt_print_i64")) }
+                    }
+                }
+                x_mov_ri64(RAX, 0); return
+            }
+            // Direct user function call (if not shadowed by a local closure var!)
+            let li = cg_find_local(no, nl)
+            if li < 0 {
+                let fi = find_fn(no, nl)
+                if fi >= 0 {
+                    cg_eval_and_pass_args(co, cl, 0)
+                    x_call_sym(find_or_add_sym(g_fn_off[fi], g_fn_len[fi]))
+                    if g_fn_eff_count[fi] > 0 {
+                        let _ = cg_tmp_push(RAX)
+                        cg_emit_abort_check()
+                        cg_tmp_pop(RAX)
+                    }
+                    return
+                }
+            }
+        }
+        // Indirect closure call: pair [fn_ptr, env_ptr]
+        cg_expr_i64(callee)
+        let cslot = cg_alloc_stack(8); x_mov_mr64(RBP, 0 - cslot, RAX)
+        x_mov_rm64(RAX, RAX, 8) // env_ptr as arg0!
+        let _ = cg_tmp_push(RAX)
+        cg_eval_and_pass_args(co, cl, 1)
+        x_mov_rm64(R11, RBP, 0 - cslot)
+        x_mov_rm64(R11, R11, 0) // fn_ptr
+        x_call_r(R11)
+        return
+    }
+
+    // Method & Static Namespace Calls
+    if k == NK_MCALL {
+        let recv = g_na[node]; let moff = g_nb[node]; let mlen = g_nc[node]
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        // Static namespace (`Vec.new`, `Bytes.zeroed`, `fs.*`, `sys.*`, `str.*`, `math.*`, `time.*`, `mem.*`, `Map.new`, `json.*`, `crypto.*`, `enc.*`, `hash.*`, `sort.*`, `Chan.new`)
+        if g_nk[recv] == NK_IDENT && cg_find_local(g_na[recv], g_nb[recv]) < 0 && find_global(g_na[recv], g_nb[recv]) < 0 {
+            let no = g_na[recv]; let nl = g_nb[recv]
+            // Inline `math.sqrt(x)` -> single SSE2 `sqrtsd`!
+            if slice_eq_str(no, nl, "math") != 0 && slice_eq_str(moff, mlen, "sqrt") != 0 && cl == 1 {
+                cg_expr_f64(g_ch[co]); x_sqrtsd_xx(0, 0); x_movq_gx(RAX, 0); return
+            }
+            cg_eval_and_pass_args(co, cl, 0)
+            // Route stdlib pure-Aether functions (`Map`, `BinaryHeap`, `sort`, `json`, `hash`, `crypto`, `enc`)
+            if slice_eq_str(no, nl, "Map") != 0 || slice_eq_str(no, nl, "HashMap") != 0 {
+                x_call_sym(sym_cstr("__std_map_new")); return
+            }
+            if slice_eq_str(no, nl, "BinaryHeap") != 0 { x_call_sym(sym_cstr("__std_heap_new")); return }
+            if slice_eq_str(no, nl, "sort") != 0 {
+                if slice_eq_str(moff, mlen, "is_sorted") != 0 { x_call_sym(sym_cstr("__std_sort_is_sorted")); return }
+                x_call_sym(sym_cstr("__std_sort_asc")); return
+            }
+            if slice_eq_str(no, nl, "json") != 0 {
+                if slice_eq_str(moff, mlen, "parse") != 0 { x_call_sym(sym_cstr("__std_json_parse")); return }
+                x_call_sym(sym_cstr("__std_json_is_valid_str")); return
+            }
+            if slice_eq_str(no, nl, "hash") != 0 {
+                if slice_eq_str(moff, mlen, "crc32c_bytes") != 0 { x_call_sym(sym_cstr("__std_crc32c_bytes")); return }
+                x_call_sym(sym_cstr("__std_crc32c")); return
+            }
+            if slice_eq_str(no, nl, "crypto") != 0 { x_call_sym(sym_cstr("__std_sha256")); return }
+            if slice_eq_str(no, nl, "enc") != 0 {
+                if slice_eq_str(moff, mlen, "base64_decode") != 0 { x_call_sym(sym_cstr("__std_base64_decode")); return }
+                x_call_sym(sym_cstr("__std_base64_encode")); return
+            }
+            // Build runtime stub name `__rt_<lower_ns>_<method>`
+            let st = sbuf_push_cstr("__rt_")
+            if slice_eq_str(no, nl, "Vec") != 0 { let _ = sbuf_push_cstr("vec_") }
+            else if slice_eq_str(no, nl, "Bytes") != 0 { let _ = sbuf_push_cstr("bytes_") }
+            else if slice_eq_str(no, nl, "StringBuilder") != 0 { let _ = sbuf_push_cstr("sb_") }
+            else if slice_eq_str(no, nl, "Arena") != 0 { let _ = sbuf_push_cstr("arena_") }
+            else if slice_eq_str(no, nl, "Chan") != 0 || slice_eq_str(no, nl, "chan") != 0 { let _ = sbuf_push_cstr("chan_") }
+            else { let _ = sbuf_push_slice(no, nl); g_sbuf.push(95) }
+            let _ = sbuf_push_slice(moff, mlen)
+            x_call_sym(find_or_add_sym(st, g_sbuf.len() - st))
+            return
+        }
+        // Instance method call: evaluate receiver as arg0
+        let rvty = ty_strip_ref(g_nty[recv])
+        cg_expr_i64(recv)
+        let _ = cg_tmp_push(RAX)
+        cg_eval_and_pass_args(co, cl, 1)
+        // User struct/enum `impl` method?
+        if rvty >= TY_STRUCT_BASE && rvty < TY_ENUM_BASE {
+            let sid = rvty - TY_STRUCT_BASE
+            let mn = make_method_name(g_st_off[sid], g_st_len[sid], moff, mlen)
+            x_call_sym(find_or_add_sym(mn, g_st_len[sid] + 2 + mlen))
+            return
+        }
+        if rvty >= TY_ENUM_BASE && rvty < TY_REF_BASE {
+            let eid = rvty - TY_ENUM_BASE
+            let mn = make_method_name(g_en_off[eid], g_en_len[eid], moff, mlen)
+            x_call_sym(find_or_add_sym(mn, g_en_len[eid] + 2 + mlen))
+            return
+        }
+        // Stdlib pure-Aether collection methods
+        if rvty == TY_MAP {
+            let st = sbuf_push_cstr("__std_map_"); let _ = sbuf_push_slice(moff, mlen)
+            x_call_sym(find_or_add_sym(st, g_sbuf.len() - st)); return
+        }
+        if rvty == TY_HEAP {
+            let st = sbuf_push_cstr("__std_heap_"); let _ = sbuf_push_slice(moff, mlen)
+            x_call_sym(find_or_add_sym(st, g_sbuf.len() - st)); return
+        }
+        if rvty == TY_JSON {
+            let st = sbuf_push_cstr("__std_json_"); let _ = sbuf_push_slice(moff, mlen)
+            x_call_sym(find_or_add_sym(st, g_sbuf.len() - st)); return
+        }
+        if rvty == TY_SLICE && slice_eq_str(moff, mlen, "len") != 0 {
+            x_mov_rm64(RAX, RCX, 0); return
+        }
+        // Runtime collection method: `__rt_<type>_<method>`
+        let st = sbuf_push_cstr("__rt_")
+        if rvty == TY_BYTES { let _ = sbuf_push_cstr("bytes_") }
+        else if rvty == TY_SB { let _ = sbuf_push_cstr("sb_") }
+        else if rvty == TY_CHAN { let _ = sbuf_push_cstr("chan_") }
+        else if rvty == TY_HANDLE { let _ = sbuf_push_cstr("thread_") }
+        else if rvty == TY_STR || rvty == TY_OWNSTR { let _ = sbuf_push_cstr("str_") }
+        else { let _ = sbuf_push_cstr("vec_") }
+        let _ = sbuf_push_slice(moff, mlen)
+        x_call_sym(find_or_add_sym(st, g_sbuf.len() - st))
+        return
+    }
+}
+
+// ===========================================================================
+// 3. Function & Lifted Closure/Handler/Thread Compilation
+// ===========================================================================
+pub fn cg_reset_fn_state() {
+    g_cg_loff = Vec.new(); g_cg_llen = Vec.new(); g_cg_lty = Vec.new()
+    g_cg_lreg = Vec.new(); g_cg_lslot = Vec.new(); g_cg_lsize = Vec.new()
+    g_cg_ldrop = Vec.new(); g_cg_lmoved = Vec.new(); g_cg_lcap = Vec.new()
+    g_cg_next_slot = CG_LOCAL_BASE
+    g_cg_tmp_d = 0
+    g_cg_gpr_used = 0
+    g_cg_xmm_used = 0
+    g_lp_cont = Vec.new(); g_lp_brk_start = Vec.new(); g_lp_brks = Vec.new(); g_lp_raii_mark = Vec.new()
+    g_ret_jumps = Vec.new()
+    g_hdl_raii_mark = Vec.new(); g_hdl_jmp_start = Vec.new(); g_hdl_jmps = Vec.new()
+    g_pin_forbid_off = Vec.new(); g_pin_forbid_len = Vec.new()
+}
+
+pub fn cg_emit_prologue() {
+    x_push(RBP); x_mov_rr(RBP, RSP)
+    x_push(RBX); x_push(R12); x_push(R13); x_push(R14); x_push(R15)
+    x_sub_ri32(RSP, CG_FRAME_SIZE)
+    // Save callee-saved XMM6..XMM15 (Win64 ABI compliance — all 10 non-volatile XMM regs!)
+    var xk: i64 = 0
+    while xk < 10 {
+        x_movsd_mx(RBP, 0 - (CG_XMM_SAVE + xk * 8), 6 + xk)
+        xk += 1
+    }
+}
+
+pub fn cg_emit_epilogue() {
+    var i: i64 = 0
+    while i < g_ret_jumps.len() { patch_rel(g_ret_jumps[i], cpos()); i += 1 }
+    var xk: i64 = 0
+    while xk < 10 {
+        x_movsd_xm(6 + xk, RBP, 0 - (CG_XMM_SAVE + xk * 8))
+        xk += 1
+    }
+    x_add_ri32(RSP, CG_FRAME_SIZE)
+    x_pop(R15); x_pop(R14); x_pop(R13); x_pop(R12); x_pop(RBX); x_pop(RBP)
+    x_ret()
+}
+
+pub fn cg_compile_user_fn(fi: i64) {
+    cg_reset_fn_state()
+    g_cg_cur_fn = fi
+    g_cg_in_env = 0
+    g_cg_is_handler = 0
+    let sym = find_or_add_sym(g_fn_off[fi], g_fn_len[fi])
+    g_sym_pos[sym] = cpos()
+
+    let body = g_fn_body[fi]
+    cg_scan_forbid_pin(body, 0)
+    cg_emit_prologue()
+
+    // Receive Win64 params: RCX, RDX, R8, R9, [rbp+48], [rbp+56]...
+    let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+    var p: i64 = 0
+    while p < pc {
+        let pty = g_fnp_ty[ps + p]
+        let li = cg_add_local(g_fnp_off[ps + p], g_fnp_len[ps + p], pty, 0)
+        if p == 0 { x_mov_rr(RAX, RCX) }
+        else if p == 1 { x_mov_rr(RAX, RDX) }
+        else if p == 2 { x_mov_rr(RAX, R8) }
+        else if p == 3 { x_mov_rr(RAX, R9) }
+        else { x_mov_rm64(RAX, RBP, 48 + (p - 4) * 8) }
+        cg_store_local_i64(li, RAX)
+        p += 1
+    }
+
+    g_cg_tail_pos = cpos()
+    if g_fn_ret[fi] == TY_F64 { cg_expr_f64(body); x_movq_gx(RAX, 0) }
+    else { cg_expr_i64(body) }
+
+    // If this is a `test "..."` function, return 0 cleanly
+    if g_fn_is_test[fi] != 0 { x_mov_ri64(RAX, 0) }
+    cg_emit_epilogue()
+}
+
+pub fn cg_compile_lifted(idx: i64) {
+    cg_reset_fn_state()
+    g_cg_cur_fn = -1
+    g_cg_in_env = 1
+    let kind = g_lift_kind[idx]
+    g_cg_is_handler = if kind == 2 { 1 } else { 0 }
+    let body = g_lift_node[idx]
+    let is_abortive = if kind == 2 && expr_has_resume(body) == 0 { 1 } else { 0 }
+    g_sym_pos[g_lift_sym[idx]] = cpos()
+
+    cg_emit_prologue()
+    // Save env_ptr (RCX) into [rbp - 48]!
+    x_mov_mr64(RBP, -48, RCX)
+
+    // Register captured outer variables from env_ptr
+    let cs = g_lift_cstart[idx]; let cc = g_lift_ccount[idx]
+    var ci: i64 = 0
+    while ci < cc {
+        g_cg_loff.push(g_lift_cap_off[cs + ci]); g_cg_llen.push(g_lift_cap_len[cs + ci])
+        g_cg_lty.push(g_lift_cap_ty[cs + ci]); g_cg_lreg.push(-1); g_cg_lslot.push(0)
+        g_cg_lsize.push(8); g_cg_ldrop.push(0); g_cg_lmoved.push(0)
+        g_cg_lcap.push(((ci * 8) << 1) | g_lift_cap_byref[cs + ci])
+        ci += 1
+    }
+
+    // Bind lifted params starting at arg1 (RDX, R8, R9, [rbp+48]...)
+    let ps = g_lift_pstart[idx]; let pc = g_lift_pcount[idx]
+    var p: i64 = 0
+    while p < pc {
+        let li = cg_add_local(g_lift_poff[ps + p], g_lift_plen[ps + p], g_lift_pty[ps + p], 0)
+        if p == 0 { x_mov_rr(RAX, RDX) }
+        else if p == 1 { x_mov_rr(RAX, R8) }
+        else if p == 2 { x_mov_rr(RAX, R9) }
+        else { x_mov_rm64(RAX, RBP, 48 + (p - 3) * 8) }
+        cg_store_local_i64(li, RAX)
+        p += 1
+    }
+
+    g_cg_tail_pos = cpos()
+    cg_expr_i64(body)
+    if is_abortive != 0 {
+        x_mov_rr(RCX, RAX)
+        x_call_sym(sym_cstr("__rt_eff_set_abort"))
+        x_mov_ri64(RAX, 0)
+    }
+    cg_emit_epilogue()
+}
+
+// ===========================================================================
+// 4. Whole-Module x86_64 Entry Points (`_start` for PE64/ELF64 & `__jit_entry` for JIT)
+// ===========================================================================
+pub fn emit_entry_body(call_exit_proc: i64, is_elf: i64) {
+    x_sub_ri32(RSP, 40)
+    // Initialize any string-initialized globals
+    var gi: i64 = 0
+    while gi < g_glob_off.len() {
+        if g_glob_is_str[gi] != 0 {
+            x_lea_str(RAX, g_glob_init[gi])
+            x_lea_glob(RCX, gi)
+            x_mov_mr64(RCX, 0, RAX)
+        }
+        gi += 1
+    }
+    if g_test_mode != 0 {
+        // Run all `test "..."` blocks and print PASS summary!
+        var tcnt: i64 = 0
+        var fi: i64 = 0
+        while fi < g_fn_nodes.len() {
+            if g_fn_is_test[fi] != 0 {
+                x_call_sym(find_or_add_sym(g_fn_off[fi], g_fn_len[fi]))
+                let pfx = intern_lit_cstr("  [PASS] ")
+                x_lea_str(RCX, pfx); x_call_sym(sym_cstr("__rt_print_str"))
+                let tlit = intern_lit(g_fn_tname_off[fi], g_fn_tname_len[fi])
+                x_lea_str(RCX, tlit); x_call_sym(sym_cstr("__rt_println_str"))
+                tcnt += 1
+            }
+            fi += 1
+        }
+        let ok_msg = intern_lit_cstr("Aether tests: ALL PASSED!")
+        x_lea_str(RCX, ok_msg); x_call_sym(sym_cstr("__rt_println_str"))
+        x_mov_ri64(RAX, 0)
+    } else {
+        let mfi = find_fn_str("main")
+        if mfi >= 0 { x_call_sym(find_or_add_sym(g_fn_off[mfi], g_fn_len[mfi])) }
+        else { x_mov_ri64(RAX, 0) }
+    }
+    if g_check_leaks != 0 {
+        x_mov_mr64(RSP, 32, RAX)
+        x_call_sym(sym_cstr("__rt_check_leaks"))
+        x_test_rr(RAX, RAX)
+        let lk_ok = x_jcc_rel32(CC_E)
+        x_mov_mr64(RSP, 32, RAX)
+        patch_rel(lk_ok, cpos())
+        x_mov_rm64(RAX, RSP, 32)
+    }
+    if call_exit_proc != 0 {
+        if is_elf != 0 {
+            // Linux x86_64 exit syscall: mov rdi, rax; mov eax, 60; syscall
+            x_mov_rr(RDI, RAX); x_mov_ri64(RAX, 60); e8(15); e8(5)
+        } else {
+            x_mov_rr(RCX, RAX); x_call_iat(IMP_EXIT_PROCESS)
+        }
+    }
+    x_add_ri32(RSP, 40)
+    x_ret()
+}
+
+pub fn compile_program_to_x64(is_elf: i64) {
+    g_code.clear()
+    g_rel_at.clear(); g_rel_kind.clear(); g_rel_idx.clear()
+    g_sym_off.clear(); g_sym_len.clear(); g_sym_pos.clear()
+    g_lift_sym = Vec.new(); g_lift_kind = Vec.new(); g_lift_node = Vec.new()
+    g_lift_pstart = Vec.new(); g_lift_pcount = Vec.new()
+    g_lift_cstart = Vec.new(); g_lift_ccount = Vec.new()
+    g_lift_cap_off = Vec.new(); g_lift_cap_len = Vec.new(); g_lift_cap_ty = Vec.new(); g_lift_cap_byref = Vec.new()
+    g_lift_poff = Vec.new(); g_lift_plen = Vec.new(); g_lift_pty = Vec.new()
+    g_lift_id = 0
+
+    // 1. Entry points: `_start` (PE64/ELF64) and `__jit_entry` (Native JIT)
+    let _ = def_sym_cstr("_start")
+    emit_entry_body(1, is_elf)
+
+    let _ = def_sym_cstr("__jit_entry")
+    emit_entry_body(0, 0)
+
+    // 2. Runtime helpers
+    emit_all_x64_runtime(is_elf)
+
+    // 3. All user & auto-loaded stdlib functions
+    var fi: i64 = 0
+    while fi < g_fn_nodes.len() {
+        cg_compile_user_fn(fi)
+        fi += 1
+    }
+
+    // 4. All lifted closures, effect handlers, spawn & parallel_for worker functions
+    var li: i64 = 0
+    while li < g_lift_sym.len() {
+        cg_compile_lifted(li)
+        li += 1
+    }
+}

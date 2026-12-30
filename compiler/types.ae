@@ -1,0 +1,883 @@
+// compiler/types.ae — Type Checker, Trait Conformance, Exhaustiveness, Algebraic Effect Rows & NLL Borrow Checker
+// Enforces:
+//   E0204: strict f64 vs i64 mismatch (no silent implicit coercion!)
+//   E0210: missing trait method in `impl Trait for Type`
+//   E0301: use-after-move (`take x`)
+//   E0302: assignment to immutable `let` binding
+//   E0303: `&x` + `&mut x` (or two `&mut x`) XOR mutability conflict
+//   E0304: mutating variable while borrowed
+//   E0305: returning reference to local stack variable
+//   E0306: unsynchronized data race in `parallel_for` (allows provably disjoint `arr[loop_var]`)
+//   E0401: unhandled algebraic effect `perform Eff.op(...)`
+//   E0402: `with pure` function calling impure `fs.*`/`sys.*` or effectful callee
+//   E0501: non-exhaustive `match` expression
+
+// Per-function local symbol & NLL borrow tables
+static mut g_tc_voff: Vec[i64] = 0
+static mut g_tc_vlen: Vec[i64] = 0
+static mut g_tc_vty: Vec[i64] = 0
+static mut g_tc_vmut: Vec[i64] = 0
+static mut g_tc_vmoved: Vec[i64] = 0
+static mut g_tc_vdepth: Vec[i64] = 0
+static mut g_tc_vis_param: Vec[i64] = 0
+static mut g_tc_vref_target: Vec[i64] = 0  // >=0 if local holds `&target` or `&mut target`
+static mut g_tc_vref_mut: Vec[i64] = 0     // 1 if `&mut`, 0 if `&`
+static mut g_tc_vref_last_use: Vec[i64] = 0
+
+// Active effect environment (declared by fn `with` or currently handled by `handle`)
+static mut g_tc_eff_off: Vec[i64] = 0
+static mut g_tc_eff_len: Vec[i64] = 0
+static mut g_tc_cur_pure: i64 = 0
+static mut g_tc_cur_fn: i64 = 0
+static mut g_tc_depth: i64 = 0
+static mut g_tc_par_depth: i64 = 0
+static mut g_tc_par_voff: i64 = 0
+static mut g_tc_par_vlen: i64 = 0
+static mut g_tc_par_outer_mark: i64 = 0
+
+pub fn ty_strip_ref(t: i64) -> i64 {
+    if t >= TY_MUTREF_BASE { return t - TY_MUTREF_BASE }
+    if t >= TY_REF_BASE { return t - TY_REF_BASE }
+    t
+}
+
+pub fn ty_is_ref(t: i64) -> i64 {
+    if t >= TY_REF_BASE { 1 } else { 0 }
+}
+
+pub fn tc_find_var(off: i64, len: i64) -> i64 {
+    var i = g_tc_voff.len() - 1
+    while i >= 0 {
+        if slice_eq(g_tc_voff[i], g_tc_vlen[i], off, len) != 0 { return i }
+        i -= 1
+    }
+    -1
+}
+
+pub fn tc_push_var(off: i64, len: i64, ty: i64, is_mut: i64, is_param: i64) -> i64 {
+    let idx = g_tc_voff.len()
+    g_tc_voff.push(off); g_tc_vlen.push(len)
+    g_tc_vty.push(ty); g_tc_vmut.push(is_mut)
+    g_tc_vmoved.push(0); g_tc_vdepth.push(g_tc_depth)
+    g_tc_vis_param.push(is_param)
+    g_tc_vref_target.push(-1); g_tc_vref_mut.push(0); g_tc_vref_last_use.push(0)
+    idx
+}
+
+pub fn tc_pop_scope(mark: i64) {
+    while g_tc_voff.len() > mark {
+        let _ = g_tc_voff.pop(); let _ = g_tc_vlen.pop()
+        let _ = g_tc_vty.pop(); let _ = g_tc_vmut.pop()
+        let _ = g_tc_vmoved.pop(); let _ = g_tc_vdepth.pop()
+        let _ = g_tc_vis_param.pop()
+        let _ = g_tc_vref_target.pop(); let _ = g_tc_vref_mut.pop(); let _ = g_tc_vref_last_use.pop()
+    }
+}
+
+pub fn tc_eff_in_scope(eoff: i64, elen: i64) -> i64 {
+    var i = g_tc_eff_off.len() - 1
+    while i >= 0 {
+        if slice_eq(g_tc_eff_off[i], g_tc_eff_len[i], eoff, elen) != 0 { return 1 }
+        i -= 1
+    }
+    0
+}
+
+// Compute last AST span where identifier (off, len) is referenced inside `node` (for NLL borrow liveness!)
+pub fn find_last_use_span(node: i64, off: i64, len: i64) -> i64 {
+    if node <= 0 { return 0 }
+    let k = g_nk[node]
+    var best: i64 = 0
+    if k == NK_IDENT {
+        if slice_eq(g_na[node], g_nb[node], off, len) != 0 { return g_nspan[node] }
+        return 0
+    }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let s = find_last_use_span(g_ch[co + i], off, len)
+            if s > best { best = s }
+            i += 1
+        }
+        let ts = find_last_use_span(g_na[node], off, len)
+        if ts > best { best = ts }
+        return best
+    }
+    if k == NK_LET { return find_last_use_span(g_nd[node], off, len) }
+    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_BECOME || k == NK_TAKE || k == NK_TRY || k == NK_RESUME || k == NK_LOOP || k == NK_SPAWN {
+        return find_last_use_span(g_na[node], off, len)
+    }
+    if k == NK_ASSERT || k == NK_INDEX || k == NK_CAST || k == NK_FIELD || k == NK_TUP_IDX {
+        let s1 = find_last_use_span(g_na[node], off, len)
+        let s2 = if k == NK_ASSERT || k == NK_INDEX { find_last_use_span(g_nb[node], off, len) } else { 0 }
+        return if s1 > s2 { s1 } else { s2 }
+    }
+    if k == NK_UNARY { return find_last_use_span(g_nb[node], off, len) }
+    if k == NK_BIN || k == NK_ASSIGN {
+        let s1 = find_last_use_span(g_nb[node], off, len)
+        let s2 = find_last_use_span(g_nc[node], off, len)
+        return if s1 > s2 { s1 } else { s2 }
+    }
+    if k == NK_IF {
+        let s1 = find_last_use_span(g_na[node], off, len)
+        let s2 = find_last_use_span(g_nb[node], off, len)
+        let s3 = find_last_use_span(g_nc[node], off, len)
+        best = if s1 > s2 { s1 } else { s2 }
+        if s3 > best { best = s3 }
+        return best
+    }
+    if k == NK_WHILE {
+        let s1 = find_last_use_span(g_na[node], off, len)
+        let s2 = find_last_use_span(g_nb[node], off, len)
+        return if s1 > s2 { s1 } else { s2 }
+    }
+    if k == NK_FOR || k == NK_PARFOR {
+        let s1 = find_last_use_span(g_nc[node], off, len)
+        let s2 = find_last_use_span(g_nd[node], off, len)
+        let s3 = if g_ch_len[node] > 0 { find_last_use_span(g_ch[g_ch_off[node]], off, len) } else { 0 }
+        best = if s1 > s2 { s1 } else { s2 }
+        if s3 > best { best = s3 }
+        return best
+    }
+    if k == NK_CALL || k == NK_MCALL {
+        best = find_last_use_span(g_na[node], off, len)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let s = find_last_use_span(g_ch[co + i], off, len)
+            if s > best { best = s }
+            i += 1
+        }
+        return best
+    }
+    if k == NK_PERFORM || k == NK_TUPLE || k == NK_ARRAY {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let s = find_last_use_span(g_ch[co + i], off, len)
+            if s > best { best = s }
+            i += 1
+        }
+        return best
+    }
+    if k == NK_MATCH {
+        best = find_last_use_span(g_na[node], off, len)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            let s1 = find_last_use_span(g_nb[arm], off, len)
+            let s2 = find_last_use_span(g_nc[arm], off, len)
+            if s1 > best { best = s1 }
+            if s2 > best { best = s2 }
+            i += 1
+        }
+        return best
+    }
+    if k == NK_HANDLE {
+        best = find_last_use_span(g_na[node], off, len)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let s = find_last_use_span(g_ne[g_ch[co + i]], off, len)
+            if s > best { best = s }
+            i += 1
+        }
+        return best
+    }
+    0
+}
+
+// Check if any currently live borrow targets `vid` at `cur_span`
+pub fn has_live_borrow(vid: i64, cur_span: i64, want_mut_conflict: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_tc_voff.len() {
+        if g_tc_vref_target[i] == vid {
+            // NLL: borrow is live iff this ref var is still used at or after cur_span!
+            if g_tc_vref_last_use[i] >= cur_span {
+                if want_mut_conflict != 0 || g_tc_vref_mut[i] != 0 {
+                    return 1
+                }
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+pub fn tc_bind_pattern(pat: i64, ty: i64, is_mut: i64) {
+    if pat <= 0 { return }
+    let pk = g_nk[pat]
+    if pk == NK_PAT_IDENT {
+        let m = if is_mut != 0 || g_nc[pat] != 0 { 1 } else { 0 }
+        let _ = tc_push_var(g_na[pat], g_nb[pat], ty, m, 0)
+        return
+    }
+    if pk == NK_PAT_TUPLE {
+        let co = g_ch_off[pat]; let cl = g_ch_len[pat]
+        var i: i64 = 0
+        while i < cl {
+            tc_bind_pattern(g_ch[co + i], TY_I64, is_mut)
+            i += 1
+        }
+        return
+    }
+    if pk == NK_PAT_ENUM {
+        let eid = find_enum(g_na[pat], g_nb[pat])
+        let vid = if eid >= 0 { find_enum_variant(eid, g_nc[pat], g_nd[pat]) } else { -1 }
+        let vfstart = if vid >= 0 { g_env_fstart[g_en_vstart[eid] + vid] } else { 0 }
+        let vfcount = if vid >= 0 { g_env_fcount[g_en_vstart[eid] + vid] } else { 0 }
+        let co = g_ch_off[pat]; let cl = g_ch_len[pat]
+        if g_ne[pat] != 0 {
+            // Struct variant pattern: interleaved [foff, flen, subpat]
+            var i: i64 = 0
+            while i + 2 < cl {
+                let fo = g_ch[co + i]; let fl = g_ch[co + i + 1]; let sp = g_ch[co + i + 2]
+                var fty: i64 = TY_I64
+                var j: i64 = 0
+                while j < vfcount {
+                    if slice_eq(g_envf_off[vfstart + j], g_envf_len[vfstart + j], fo, fl) != 0 {
+                        fty = g_envf_ty[vfstart + j]
+                        break
+                    }
+                    j += 1
+                }
+                tc_bind_pattern(sp, fty, is_mut)
+                i += 3
+            }
+        } else {
+            var i: i64 = 0
+            while i < cl {
+                let fty = if i < vfcount { g_envf_ty[vfstart + i] } else { TY_I64 }
+                tc_bind_pattern(g_ch[co + i], fty, is_mut)
+                i += 1
+            }
+        }
+        return
+    }
+    if pk == NK_PAT_STRUCT {
+        let sid = find_struct(g_na[pat], g_nb[pat])
+        let co = g_ch_off[pat]; let cl = g_ch_len[pat]
+        var i: i64 = 0
+        while i + 2 < cl {
+            let fo = g_ch[co + i]; let fl = g_ch[co + i + 1]; let sp = g_ch[co + i + 2]
+            var fty: i64 = TY_I64
+            if sid >= 0 {
+                let fi = find_struct_field(sid, fo, fl)
+                if fi >= 0 { fty = g_stf_ty[g_st_fstart[sid] + fi] }
+            }
+            tc_bind_pattern(sp, fty, is_mut)
+            i += 3
+        }
+    }
+}
+
+pub fn tc_check_exhaustiveness(node: i64, scrut_ty: i64) {
+    let base_ty = ty_strip_ref(scrut_ty)
+    let co = g_ch_off[node]; let cl = g_ch_len[node]
+    var has_wild: i64 = 0
+    var has_true: i64 = 0
+    var has_false: i64 = 0
+    var covered: Vec[i64] = Vec.new()
+    var i: i64 = 0
+    while i < cl {
+        let arm = g_ch[co + i]
+        let pat = g_na[arm]
+        let guard = g_nb[arm]
+        if guard == 0 {
+            let pk = g_nk[pat]
+            if pk == NK_PAT_WILD || pk == NK_PAT_IDENT { has_wild = 1 }
+            else if pk == NK_PAT_BOOL {
+                if g_na[pat] != 0 { has_true = 1 } else { has_false = 1 }
+            } else if pk == NK_PAT_ENUM {
+                let eid = find_enum(g_na[pat], g_nb[pat])
+                if eid >= 0 {
+                    let vid = find_enum_variant(eid, g_nc[pat], g_nd[pat])
+                    if vid >= 0 { covered.push(vid) }
+                }
+            }
+        }
+        i += 1
+    }
+    if has_wild != 0 { return }
+    if base_ty == TY_BOOL {
+        if has_true == 0 || has_false == 0 {
+            emit_diag("E0501", "non-exhaustive match on `bool`: missing `true` or `false` arm", g_nspan[node], 0, 0, 0, 0)
+        }
+        return
+    }
+    if base_ty >= TY_ENUM_BASE && base_ty < TY_REF_BASE {
+        let eid = base_ty - TY_ENUM_BASE
+        let vcnt = g_en_vcount[eid]
+        var v: i64 = 0
+        while v < vcnt {
+            var ok: i64 = 0
+            var j: i64 = 0
+            while j < covered.len() {
+                if covered[j] == v { ok = 1; break }
+                j += 1
+            }
+            if ok == 0 {
+                emit_diag("E0501", "non-exhaustive match on enum: not all variants are covered", g_nspan[node], 0, 0, 0, 0)
+                return
+            }
+            v += 1
+        }
+        return
+    }
+    if base_ty == TY_I64 {
+        emit_diag("E0501", "non-exhaustive match on `i64`: add a wildcard `_` arm", g_nspan[node], 0, 0, 0, 0)
+    }
+}
+
+pub fn tc_check_return_ref(val: i64, sp: i64) {
+    if val <= 0 { return }
+    if g_nk[val] == NK_UNARY && (g_na[val] == UN_REF || g_na[val] == UN_MUTREF) {
+        let inner = g_nb[val]
+        if g_nk[inner] == NK_IDENT {
+            let vid = tc_find_var(g_na[inner], g_nb[inner])
+            if vid >= 0 && g_tc_vis_param[vid] == 0 {
+                emit_diag("E0305", "cannot return reference to local stack variable (dangling pointer)", sp, 0, 0, 0, 0)
+            }
+        }
+        return
+    }
+    if g_nk[val] == NK_IDENT {
+        let vid = tc_find_var(g_na[val], g_nb[val])
+        if vid >= 0 && g_tc_vref_target[vid] >= 0 {
+            let tgt = g_tc_vref_target[vid]
+            if g_tc_vis_param[tgt] == 0 {
+                emit_diag("E0305", "cannot return reference borrowing local stack variable", sp, 0, 0, 0, 0)
+            }
+        }
+    }
+}
+
+pub fn tc_check_expr(node: i64, fn_body: i64) -> i64 {
+    if node <= 0 { return TY_UNIT }
+    let k = g_nk[node]
+    let sp = g_nspan[node]
+    var rty: i64 = TY_I64
+
+    if k == NK_INT { rty = TY_I64 }
+    else if k == NK_FLOAT { rty = TY_F64 }
+    else if k == NK_BOOL { rty = TY_BOOL }
+    else if k == NK_STR { rty = TY_STR }
+    else if k == NK_FSTR { rty = TY_OWNSTR }
+    else if k == NK_IDENT {
+        let off = g_na[node]; let len = g_nb[node]
+        let vid = tc_find_var(off, len)
+        if vid >= 0 {
+            if g_tc_vmoved[vid] != 0 {
+                emit_diag("E0301", "use of moved value (previously moved via `take`)", sp, off, len, 0, 0)
+            }
+            rty = g_tc_vty[vid]
+        } else {
+            let cid = find_const(off, len)
+            if cid >= 0 { rty = g_const_ty[cid] }
+            else {
+                let gid = find_global(off, len)
+                if gid >= 0 { rty = g_glob_ty[gid] }
+                else { rty = TY_I64 }
+            }
+        }
+    }
+    else if k == NK_TAKE {
+        let inner = g_na[node]
+        rty = tc_check_expr(inner, fn_body)
+        if g_nk[inner] == NK_IDENT {
+            let vid = tc_find_var(g_na[inner], g_nb[inner])
+            if vid >= 0 {
+                if has_live_borrow(vid, sp, 1) != 0 {
+                    emit_diag("E0304", "cannot move value via `take` while it is borrowed", sp, 0, 0, 0, 0)
+                }
+                g_tc_vmoved[vid] = 1
+            }
+        }
+    }
+    else if k == NK_UNARY {
+        let op = g_na[node]; let inner = g_nb[node]
+        let ity = tc_check_expr(inner, fn_body)
+        if op == UN_NOT { rty = TY_BOOL }
+        else if op == UN_REF {
+            if g_nk[inner] == NK_IDENT {
+                let vid = tc_find_var(g_na[inner], g_nb[inner])
+                if vid >= 0 && has_live_borrow(vid, sp, 0) != 0 {
+                    emit_diag("E0303", "cannot borrow immutably because variable is already mutably borrowed", sp, 0, 0, 0, 0)
+                }
+            }
+            rty = TY_REF_BASE + ity
+        } else if op == UN_MUTREF {
+            if g_nk[inner] == NK_IDENT {
+                let vid = tc_find_var(g_na[inner], g_nb[inner])
+                if vid >= 0 {
+                    if g_tc_vmut[vid] == 0 {
+                        emit_diag("E0302", "cannot take `&mut` borrow of immutable `let` binding", sp, 0, 0, 0, 0)
+                    }
+                    if has_live_borrow(vid, sp, 1) != 0 {
+                        emit_diag("E0303", "cannot borrow mutably because variable is already borrowed", sp, 0, 0, 0, 0)
+                    }
+                }
+            }
+            rty = TY_MUTREF_BASE + ity
+        } else if op == UN_DEREF {
+            rty = ty_strip_ref(ity)
+        } else {
+            rty = ity
+        }
+    }
+    else if k == NK_BIN {
+        let op = g_na[node]
+        let lt = tc_check_expr(g_nb[node], fn_body)
+        let rt = tc_check_expr(g_nc[node], fn_body)
+        let lb = ty_strip_ref(lt)
+        let rb = ty_strip_ref(rt)
+        // Strict numeric type check: forbid implicit f64 <-> i64 mixing!
+        if (lb == TY_F64 && rb == TY_I64) || (lb == TY_I64 && rb == TY_F64) {
+            emit_diag("E0204", "mismatched types: cannot mix `f64` and `i64` without explicit `as` cast", sp, 0, 0, 0, 0)
+        }
+        if op == TK_EQEQ || op == TK_NEQ || op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE || op == TK_ANDAND || op == TK_OROR {
+            rty = TY_BOOL
+        } else if lb == TY_F64 || rb == TY_F64 {
+            rty = TY_F64
+        } else {
+            rty = TY_I64
+        }
+    }
+    else if k == NK_ASSIGN {
+        let lhs = g_nb[node]; let rhs = g_nc[node]
+        let _ = tc_check_expr(rhs, fn_body)
+        if g_nk[lhs] == NK_IDENT {
+            let off = g_na[lhs]; let len = g_nb[lhs]
+            let vid = tc_find_var(off, len)
+            if vid >= 0 {
+                if g_tc_vmut[vid] == 0 {
+                    emit_diag("E0302", "cannot assign to immutable `let` binding (use `var` or `let mut`)", sp, off, len, 0, 0)
+                }
+                if has_live_borrow(vid, sp, 1) != 0 {
+                    emit_diag("E0304", "cannot mutate variable while an active borrow exists", sp, off, len, 0, 0)
+                }
+                if g_tc_par_depth > 0 && vid < g_tc_par_outer_mark {
+                    emit_diag("E0306", "data race in `parallel_for`: cannot mutate outer variable across threads", sp, off, len, 0, 0)
+                }
+                g_tc_vmoved[vid] = 0
+            }
+        } else if g_nk[lhs] == NK_INDEX {
+            let recv = g_na[lhs]; let idx = g_nb[lhs]
+            let _ = tc_check_expr(recv, fn_body)
+            let _ = tc_check_expr(idx, fn_body)
+            if g_tc_par_depth > 0 {
+                // Allow provably disjoint writes `arr[loop_var] = ...`; reject constant/shared index writes!
+                var disjoint: i64 = 0
+                if g_nk[idx] == NK_IDENT && slice_eq(g_na[idx], g_nb[idx], g_tc_par_voff, g_tc_par_vlen) != 0 {
+                    disjoint = 1
+                }
+                if disjoint == 0 {
+                    emit_diag("E0306", "data race in `parallel_for`: index write is not provably disjoint per iteration", sp, 0, 0, 0, 0)
+                }
+            }
+        } else {
+            let _ = tc_check_expr(lhs, fn_body)
+        }
+        rty = TY_UNIT
+    }
+    else if k == NK_CAST {
+        let _ = tc_check_expr(g_na[node], fn_body)
+        rty = g_nb[node]
+    }
+    else if k == NK_BLOCK {
+        let mark = g_tc_voff.len()
+        g_tc_depth += 1
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let st = g_ch[co + i]
+            let sk = g_nk[st]
+            if sk == NK_LET {
+                let pat = g_na[st]; let is_mut = g_nb[st]; let ann = g_nc[st]; let init = g_nd[st]
+                let ity = tc_check_expr(init, fn_body)
+                let vty = if ann != 0 { ann } else { ity }
+                let before = g_tc_voff.len()
+                tc_bind_pattern(pat, vty, is_mut)
+                // Track NLL borrow target if `let r = &x` or `let r = &mut x`!
+                if g_nk[pat] == NK_PAT_IDENT && g_nk[init] == NK_UNARY && (g_na[init] == UN_REF || g_na[init] == UN_MUTREF) {
+                    let inner = g_nb[init]
+                    if g_nk[inner] == NK_IDENT {
+                        let tid = tc_find_var(g_na[inner], g_nb[inner])
+                        if tid >= 0 && before < g_tc_voff.len() {
+                            g_tc_vref_target[before] = tid
+                            g_tc_vref_mut[before] = if g_na[init] == UN_MUTREF { 1 } else { 0 }
+                            g_tc_vref_last_use[before] = find_last_use_span(fn_body, g_na[pat], g_nb[pat])
+                        }
+                    }
+                }
+            } else if sk == NK_ASSERT {
+                let _ = tc_check_expr(g_na[st], fn_body)
+                if g_nb[st] > 0 { let _ = tc_check_expr(g_nb[st], fn_body) }
+            } else if sk == NK_EXPR_STMT {
+                let _ = tc_check_expr(g_na[st], fn_body)
+            }
+            i += 1
+        }
+        if g_na[node] > 0 {
+            rty = tc_check_expr(g_na[node], fn_body)
+            if node == fn_body {
+                tc_check_return_ref(g_na[node], g_nspan[g_na[node]])
+            }
+        }
+        else { rty = TY_UNIT }
+        tc_pop_scope(mark)
+        g_tc_depth -= 1
+    }
+    else if k == NK_IF {
+        let _ = tc_check_expr(g_na[node], fn_body)
+        let tt = tc_check_expr(g_nb[node], fn_body)
+        if g_nc[node] > 0 { let _ = tc_check_expr(g_nc[node], fn_body) }
+        rty = tt
+    }
+    else if k == NK_WHILE {
+        let _ = tc_check_expr(g_na[node], fn_body)
+        let _ = tc_check_expr(g_nb[node], fn_body)
+        rty = TY_UNIT
+    }
+    else if k == NK_FOR {
+        let _ = tc_check_expr(g_nc[node], fn_body)
+        let _ = tc_check_expr(g_nd[node], fn_body)
+        let mark = g_tc_voff.len()
+        g_tc_depth += 1
+        let _ = tc_push_var(g_na[node], g_nb[node], TY_I64, 0, 0)
+        if g_ch_len[node] > 0 { let _ = tc_check_expr(g_ch[g_ch_off[node]], fn_body) }
+        tc_pop_scope(mark)
+        g_tc_depth -= 1
+        rty = TY_UNIT
+    }
+    else if k == NK_PARFOR {
+        let _ = tc_check_expr(g_nc[node], fn_body)
+        let _ = tc_check_expr(g_nd[node], fn_body)
+        let mark = g_tc_voff.len()
+        let prev_pd = g_tc_par_depth
+        let prev_vo = g_tc_par_voff; let prev_vl = g_tc_par_vlen
+        let prev_om = g_tc_par_outer_mark
+        g_tc_par_depth += 1
+        g_tc_par_voff = g_na[node]; g_tc_par_vlen = g_nb[node]
+        g_tc_par_outer_mark = mark
+        g_tc_depth += 1
+        let _ = tc_push_var(g_na[node], g_nb[node], TY_I64, 0, 0)
+        if g_ch_len[node] > 0 { let _ = tc_check_expr(g_ch[g_ch_off[node]], fn_body) }
+        tc_pop_scope(mark)
+        g_tc_depth -= 1
+        g_tc_par_depth = prev_pd
+        g_tc_par_voff = prev_vo; g_tc_par_vlen = prev_vl
+        g_tc_par_outer_mark = prev_om
+        rty = TY_UNIT
+    }
+    else if k == NK_LOOP || k == NK_SPAWN {
+        let _ = tc_check_expr(g_na[node], fn_body)
+        rty = if k == NK_SPAWN { TY_HANDLE } else { TY_UNIT }
+    }
+    else if k == NK_RETURN {
+        if g_na[node] > 0 {
+            let _ = tc_check_expr(g_na[node], fn_body)
+            tc_check_return_ref(g_na[node], sp)
+        }
+        rty = TY_UNIT
+    }
+    else if k == NK_BECOME {
+        rty = tc_check_expr(g_na[node], fn_body)
+    }
+    else if k == NK_MATCH {
+        let sty = tc_check_expr(g_na[node], fn_body)
+        tc_check_exhaustiveness(node, sty)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var arm_ty: i64 = TY_UNIT
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            let mark = g_tc_voff.len()
+            g_tc_depth += 1
+            tc_bind_pattern(g_na[arm], ty_strip_ref(sty), 0)
+            if g_nb[arm] > 0 { let _ = tc_check_expr(g_nb[arm], fn_body) }
+            arm_ty = tc_check_expr(g_nc[arm], fn_body)
+            tc_pop_scope(mark)
+            g_tc_depth -= 1
+            i += 1
+        }
+        rty = arm_ty
+    }
+    else if k == NK_PERFORM {
+        let eoff = g_na[node]; let elen = g_nb[node]
+        let ooff = g_nc[node]; let olen = g_nd[node]
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { let _ = tc_check_expr(g_ch[co + i], fn_body); i += 1 }
+        if g_tc_cur_pure != 0 {
+            emit_diag("E0402", "pure function (`with pure`) cannot `perform` algebraic effect", sp, eoff, elen, 0, 0)
+        } else if tc_eff_in_scope(eoff, elen) == 0 {
+            emit_diag("E0401", "unhandled algebraic effect: declare in `with ...` or wrap in `handle`", sp, eoff, elen, 0, 0)
+        }
+        let eid = find_effect(eoff, elen)
+        if eid >= 0 {
+            let oid = find_effect_op(eid, ooff, olen)
+            if oid >= 0 { rty = g_efo_rty[g_ef_ostart[eid] + oid] }
+        }
+    }
+    else if k == NK_HANDLE {
+        let emark = g_tc_eff_off.len()
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            g_tc_eff_off.push(g_na[arm]); g_tc_eff_len.push(g_nb[arm])
+            i += 1
+        }
+        let bty = tc_check_expr(g_na[node], fn_body)
+        while g_tc_eff_off.len() > emark {
+            let _ = g_tc_eff_off.pop(); let _ = g_tc_eff_len.pop()
+        }
+        // Check handler arm bodies
+        i = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            let vmark = g_tc_voff.len()
+            g_tc_depth += 1
+            let aco = g_ch_off[arm]; let acl = g_ch_len[arm]
+            var p: i64 = 0
+            while p + 1 < acl {
+                let _ = tc_push_var(g_ch[aco + p], g_ch[aco + p + 1], TY_I64, 0, 0)
+                p += 2
+            }
+            let _ = tc_check_expr(g_ne[arm], fn_body)
+            tc_pop_scope(vmark)
+            g_tc_depth -= 1
+            i += 1
+        }
+        rty = bty
+    }
+    else if k == NK_RESUME {
+        rty = tc_check_expr(g_na[node], fn_body)
+    }
+    else if k == NK_CALL {
+        let callee = g_na[node]
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { let _ = tc_check_expr(g_ch[co + i], fn_body); i += 1 }
+        if g_nk[callee] == NK_IDENT {
+            let fi = find_fn(g_na[callee], g_nb[callee])
+            if fi >= 0 {
+                // Check callee effects against caller's effect row / `with pure`!
+                let es = g_fn_eff_start[fi]; let ec = g_fn_eff_count[fi]
+                var ei: i64 = 0
+                while ei < ec {
+                    let eo = g_fn_eff_off[es + ei]; let el = g_fn_eff_len[es + ei]
+                    if g_tc_cur_pure != 0 {
+                        emit_diag("E0402", "pure function (`with pure`) cannot call effectful function", sp, eo, el, 0, 0)
+                    } else if tc_eff_in_scope(eo, el) == 0 {
+                        emit_diag("E0401", "callee performs unhandled algebraic effect", sp, eo, el, 0, 0)
+                    }
+                    ei += 1
+                }
+                rty = g_fn_ret[fi]
+            } else {
+                let _ = tc_check_expr(callee, fn_body)
+                rty = TY_I64
+            }
+        } else {
+            let _ = tc_check_expr(callee, fn_body)
+            rty = TY_I64
+        }
+    }
+    else if k == NK_MCALL {
+        let recv = g_na[node]; let moff = g_nb[node]; let mlen = g_nc[node]
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { let _ = tc_check_expr(g_ch[co + i], fn_body); i += 1 }
+        // Static namespace calls: `fs.*`, `sys.*`, `math.*`, `Vec.*`, `Bytes.*`, etc.
+        if g_nk[recv] == NK_IDENT && tc_find_var(g_na[recv], g_nb[recv]) < 0 && find_global(g_na[recv], g_nb[recv]) < 0 {
+            let no = g_na[recv]; let nl = g_nb[recv]
+            if g_tc_cur_pure != 0 && (slice_eq_str(no, nl, "fs") != 0 || slice_eq_str(no, nl, "sys") != 0) {
+                emit_diag("E0402", "pure function (`with pure`) cannot perform IO (`fs`/`sys`)", sp, no, nl, 0, 0)
+            }
+            if slice_eq_str(no, nl, "math") != 0 { rty = TY_F64 }
+            else if slice_eq_str(no, nl, "Vec") != 0 { rty = TY_VEC_I64 }
+            else if slice_eq_str(no, nl, "Bytes") != 0 { rty = TY_BYTES }
+            else if slice_eq_str(no, nl, "Map") != 0 || slice_eq_str(no, nl, "HashMap") != 0 { rty = TY_MAP }
+            else if slice_eq_str(no, nl, "BinaryHeap") != 0 { rty = TY_HEAP }
+            else if slice_eq_str(no, nl, "StringBuilder") != 0 { rty = TY_SB }
+            else if slice_eq_str(no, nl, "Arena") != 0 { rty = TY_ARENA }
+            else if slice_eq_str(no, nl, "Chan") != 0 || slice_eq_str(no, nl, "chan") != 0 { rty = TY_CHAN }
+            else if slice_eq_str(no, nl, "json") != 0 { rty = if slice_eq_str(moff, mlen, "parse") != 0 { TY_JSON } else { TY_I64 } }
+            else if slice_eq_str(no, nl, "crypto") != 0 || slice_eq_str(no, nl, "enc") != 0 { rty = TY_OWNSTR }
+            else if slice_eq_str(no, nl, "fs") != 0 {
+                if slice_eq_str(moff, mlen, "read_text") != 0 { rty = TY_OWNSTR }
+                else if slice_eq_str(moff, mlen, "read_bytes") != 0 { rty = TY_BYTES }
+                else { rty = TY_BOOL }
+            }
+            else if slice_eq_str(no, nl, "sys") != 0 {
+                if slice_eq_str(moff, mlen, "arg") != 0 { rty = TY_STR } else { rty = TY_I64 }
+            }
+            else if slice_eq_str(no, nl, "str") != 0 {
+                if slice_eq_str(moff, mlen, "eq") != 0 || slice_eq_str(moff, mlen, "contains") != 0 || slice_eq_str(moff, mlen, "starts_with") != 0 { rty = TY_BOOL }
+                else if slice_eq_str(moff, mlen, "concat") != 0 || slice_eq_str(moff, mlen, "from_i64") != 0 || slice_eq_str(moff, mlen, "slice") != 0 { rty = TY_OWNSTR }
+                else { rty = TY_I64 }
+            } else { rty = TY_I64 }
+        } else {
+            let rvty = tc_check_expr(recv, fn_body)
+            let bty = ty_strip_ref(rvty)
+            if bty >= TY_STRUCT_BASE && bty < TY_ENUM_BASE {
+                let sid = bty - TY_STRUCT_BASE
+                let mn = make_method_name(g_st_off[sid], g_st_len[sid], moff, mlen)
+                let fi = find_fn(mn, g_st_len[sid] + 2 + mlen)
+                if fi >= 0 { rty = g_fn_ret[fi] } else { rty = TY_I64 }
+            } else if bty >= TY_ENUM_BASE && bty < TY_REF_BASE {
+                let eid = bty - TY_ENUM_BASE
+                let mn = make_method_name(g_en_off[eid], g_en_len[eid], moff, mlen)
+                let fi = find_fn(mn, g_en_len[eid] + 2 + mlen)
+                if fi >= 0 { rty = g_fn_ret[fi] } else { rty = TY_I64 }
+            } else if bty == TY_VEC_F64 && (slice_eq_str(moff, mlen, "pop") != 0 || slice_eq_str(moff, mlen, "get") != 0) {
+                rty = TY_F64
+            } else if bty == TY_JSON && (slice_eq_str(moff, mlen, "get_str") != 0 || slice_eq_str(moff, mlen, "as_str") != 0) {
+                rty = TY_OWNSTR
+            } else if bty == TY_JSON && slice_eq_str(moff, mlen, "is_valid") != 0 {
+                rty = TY_BOOL
+            } else if bty == TY_SB && slice_eq_str(moff, mlen, "build") != 0 {
+                rty = TY_OWNSTR
+            } else {
+                rty = TY_I64
+            }
+        }
+    }
+    else if k == NK_INDEX {
+        let rvty = tc_check_expr(g_na[node], fn_body)
+        let _ = tc_check_expr(g_nb[node], fn_body)
+        let bty = ty_strip_ref(rvty)
+        rty = if bty == TY_VEC_F64 { TY_F64 } else { TY_I64 }
+    }
+    else if k == NK_FIELD {
+        let rvty = tc_check_expr(g_na[node], fn_body)
+        let bty = ty_strip_ref(rvty)
+        if bty >= TY_STRUCT_BASE && bty < TY_ENUM_BASE {
+            let sid = bty - TY_STRUCT_BASE
+            let fi = find_struct_field(sid, g_nb[node], g_nc[node])
+            if fi >= 0 { rty = g_stf_ty[g_st_fstart[sid] + fi] }
+        }
+    }
+    else if k == NK_STRUCT_LIT {
+        let sid = find_struct(g_na[node], g_nb[node])
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i + 2 < cl {
+            let _ = tc_check_expr(g_ch[co + i + 2], fn_body)
+            i += 3
+        }
+        rty = if sid >= 0 { TY_STRUCT_BASE + sid } else { TY_I64 }
+    }
+    else if k == NK_ENUM_LIT || k == NK_PATH {
+        let eid = find_enum(g_na[node], g_nb[node])
+        if k == NK_ENUM_LIT {
+            let co = g_ch_off[node]; let cl = g_ch_len[node]
+            if g_ne[node] != 0 {
+                var i: i64 = 0
+                while i + 2 < cl { let _ = tc_check_expr(g_ch[co + i + 2], fn_body); i += 3 }
+            } else {
+                var i: i64 = 0
+                while i < cl { let _ = tc_check_expr(g_ch[co + i], fn_body); i += 1 }
+            }
+        }
+        rty = if eid >= 0 { TY_ENUM_BASE + eid } else { TY_I64 }
+    }
+    else if k == NK_TUPLE || k == NK_ARRAY {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { let _ = tc_check_expr(g_ch[co + i], fn_body); i += 1 }
+        rty = if k == NK_TUPLE { TY_TUPLE } else { TY_ARRAY }
+    }
+    else if k == NK_ARR_REP {
+        let _ = tc_check_expr(g_na[node], fn_body)
+        rty = TY_ARRAY
+    }
+    else if k == NK_CLOSURE {
+        let mark = g_tc_voff.len()
+        g_tc_depth += 1
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i + 2 < cl {
+            let _ = tc_push_var(g_ch[co + i], g_ch[co + i + 1], g_ch[co + i + 2], 0, 1)
+            i += 3
+        }
+        let _ = tc_check_expr(g_na[node], fn_body)
+        tc_pop_scope(mark)
+        g_tc_depth -= 1
+        rty = TY_FN
+    }
+    else if k == NK_SLICE {
+        let _ = tc_check_expr(g_na[node], fn_body)
+        if g_nb[node] > 0 { let _ = tc_check_expr(g_nb[node], fn_body) }
+        if g_nc[node] > 0 { let _ = tc_check_expr(g_nc[node], fn_body) }
+        rty = TY_SLICE
+    }
+    else if k == NK_TUP_IDX || k == NK_TRY {
+        let _ = tc_check_expr(g_na[node], fn_body)
+        rty = TY_I64
+    }
+
+    g_nty[node] = rty
+    rty
+}
+
+pub fn check_all_types_and_borrows() {
+    // 1. Check Trait Conformance (`impl Trait for Type` must implement every required trait method!)
+    var ii: i64 = 0
+    while ii < g_impl_tr_off.len() {
+        let tid = find_trait(g_impl_tr_off[ii], g_impl_tr_len[ii])
+        if tid >= 0 {
+            let ms = g_tr_mstart[tid]; let mc = g_tr_mcount[tid]
+            var m: i64 = 0
+            while m < mc {
+                let mn = make_method_name(g_impl_ty_off[ii], g_impl_ty_len[ii], g_trm_off[ms + m], g_trm_len[ms + m])
+                let mlen = g_impl_ty_len[ii] + 2 + g_trm_len[ms + m]
+                if find_fn(mn, mlen) < 0 {
+                    emit_diag("E0210", "missing required trait method in `impl` block", g_impl_span[ii], g_trm_off[ms + m], g_trm_len[ms + m], 0, 0)
+                }
+                m += 1
+            }
+        }
+        ii += 1
+    }
+
+    // 2. Check every function body (types, effects, exhaustiveness, NLL borrows, concurrency data races)
+    g_tc_voff = Vec.new(); g_tc_vlen = Vec.new(); g_tc_vty = Vec.new()
+    g_tc_vmut = Vec.new(); g_tc_vmoved = Vec.new(); g_tc_vdepth = Vec.new()
+    g_tc_vis_param = Vec.new(); g_tc_vref_target = Vec.new()
+    g_tc_vref_mut = Vec.new(); g_tc_vref_last_use = Vec.new()
+    g_tc_eff_off = Vec.new(); g_tc_eff_len = Vec.new()
+
+    var fi: i64 = 0
+    while fi < g_fn_nodes.len() {
+        g_tc_cur_fn = fi
+        g_tc_cur_pure = g_fn_is_pure[fi]
+        g_tc_depth = 0
+        g_tc_par_depth = 0
+        g_tc_voff.clear(); g_tc_vlen.clear(); g_tc_vty.clear()
+        g_tc_vmut.clear(); g_tc_vmoved.clear(); g_tc_vdepth.clear()
+        g_tc_vis_param.clear(); g_tc_vref_target.clear()
+        g_tc_vref_mut.clear(); g_tc_vref_last_use.clear()
+        g_tc_eff_off.clear(); g_tc_eff_len.clear()
+
+        let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+        var p: i64 = 0
+        while p < pc {
+            let _ = tc_push_var(g_fnp_off[ps + p], g_fnp_len[ps + p], g_fnp_ty[ps + p], g_fnp_mut[ps + p], 1)
+            p += 1
+        }
+        let es = g_fn_eff_start[fi]; let ec = g_fn_eff_count[fi]
+        var e: i64 = 0
+        while e < ec {
+            g_tc_eff_off.push(g_fn_eff_off[es + e]); g_tc_eff_len.push(g_fn_eff_len[es + e])
+            e += 1
+        }
+        let body = g_fn_body[fi]
+        let _ = tc_check_expr(body, body)
+        fi += 1
+    }
+}

@@ -1,0 +1,1437 @@
+// compiler/parser.ae — Full Aether 1.0 Recursive-Descent & Pratt Parser + Cycle-Safe Multi-File `use` Loader
+
+static mut g_no_struct_lit: i64 = 0
+static mut g_last_refid: i64 = -1
+
+pub fn tk_k() -> i64 { g_tk_k[g_tpos] }
+pub fn tk_off() -> i64 { g_tk_off[g_tpos] }
+pub fn tk_len() -> i64 { g_tk_len[g_tpos] }
+pub fn tk_val() -> i64 { g_tk_val[g_tpos] }
+pub fn tk_nl() -> i64 { g_tk_nl[g_tpos] }
+
+pub fn tk_is_kw(s: str) -> i64 {
+    if tk_k() != TK_IDENT { return 0 }
+    slice_eq_str(tk_off(), tk_len(), s)
+}
+
+pub fn tk_peek_k(delta: i64) -> i64 {
+    let idx = g_tpos + delta
+    if idx < 0 || idx >= g_tk_k.len() { return TK_EOF }
+    g_tk_k[idx]
+}
+
+pub fn tk_eat(k: i64) -> i64 {
+    if tk_k() == k {
+        g_tpos += 1
+        return 1
+    }
+    0
+}
+
+pub fn tk_eat_kw(s: str) -> i64 {
+    if tk_is_kw(s) != 0 {
+        g_tpos += 1
+        return 1
+    }
+    0
+}
+
+pub fn tk_expect(k: i64, msg: str) {
+    if tk_k() == k {
+        g_tpos += 1
+        return
+    }
+    emit_diag("E0102", msg, tk_off(), 0, 0, 0, 0)
+    if tk_k() != TK_EOF { g_tpos += 1 }
+}
+
+// Check if current `a[...]` looks like generic type args followed by `(` or `::` or `{`
+pub fn looks_like_type_args() -> i64 {
+    if tk_k() != TK_LBRACK { return 0 }
+    var d: i64 = 0
+    var p = g_tpos
+    while p < g_tk_k.len() {
+        let k = g_tk_k[p]
+        if k == TK_LBRACK { d += 1 }
+        else if k == TK_RBRACK {
+            d -= 1
+            if d == 0 {
+                let nxt = if p + 1 < g_tk_k.len() { g_tk_k[p + 1] } else { TK_EOF }
+                if nxt == TK_LPAREN || nxt == TK_COLON2 { return 1 }
+                if g_no_struct_lit == 0 && nxt == TK_LBRACE { return 1 }
+                return 0
+            }
+        } else if k == TK_EOF || k == TK_SEMI || k == TK_RBRACE { return 0 }
+        p += 1
+    }
+    0
+}
+
+pub fn skip_brackets() {
+    if tk_k() != TK_LBRACK { return }
+    var d: i64 = 0
+    while tk_k() != TK_EOF {
+        if tk_k() == TK_LBRACK { d += 1 }
+        else if tk_k() == TK_RBRACK {
+            d -= 1
+            g_tpos += 1
+            if d == 0 { return }
+            continue
+        }
+        g_tpos += 1
+    }
+}
+
+// ===========================================================================
+// Type Expression Parser -> compact TY_* encoding + sets g_last_refid
+// ===========================================================================
+pub fn parse_type() -> i64 {
+    g_last_refid = -1
+    // Reference `&T`, `&mut T`
+    if tk_eat(TK_AMP) != 0 {
+        let is_mut = tk_eat_kw("mut")
+        let inner = parse_type()
+        if is_mut != 0 { return TY_MUTREF_BASE + inner }
+        return TY_REF_BASE + inner
+    }
+    // Slice `[T]` or fixed array `[T; N]`
+    if tk_eat(TK_LBRACK) != 0 {
+        let _ = parse_type()
+        if tk_eat(TK_SEMI) != 0 {
+            let _ = parse_expr()
+            tk_expect(TK_RBRACK, "expected `]` after array type")
+            return TY_ARRAY
+        }
+        tk_expect(TK_RBRACK, "expected `]` after slice type")
+        return TY_SLICE
+    }
+    // Unit `()` or Tuple `(T1, T2)`
+    if tk_eat(TK_LPAREN) != 0 {
+        if tk_eat(TK_RPAREN) != 0 { return TY_UNIT }
+        var cnt: i64 = 0
+        var first_ty: i64 = TY_I64
+        while tk_k() != TK_RPAREN && tk_k() != TK_EOF {
+            let t = parse_type()
+            if cnt == 0 { first_ty = t }
+            cnt += 1
+            if tk_eat(TK_COMMA) == 0 { break }
+        }
+        tk_expect(TK_RPAREN, "expected `)` in tuple type")
+        if cnt == 1 { return first_ty }
+        return TY_TUPLE
+    }
+    // Inline refinement type `{ x: Base | pred }`
+    if tk_eat(TK_LBRACE) != 0 {
+        let voff = tk_off()
+        let vlen = tk_len()
+        if tk_k() == TK_IDENT { g_tpos += 1 }
+        tk_expect(TK_COLON, "expected `:` in refinement type")
+        let base = parse_type()
+        tk_expect(TK_PIPE, "expected `|` in refinement type")
+        let prev_ns = g_no_struct_lit
+        g_no_struct_lit = 0
+        let pred = parse_expr()
+        g_no_struct_lit = prev_ns
+        tk_expect(TK_RBRACE, "expected `}` closing refinement type")
+        let rid = g_ref_off.len()
+        g_ref_off.push(voff); g_ref_len.push(0)
+        g_ref_voff.push(voff); g_ref_vlen.push(vlen)
+        g_ref_base.push(base); g_ref_pred.push(pred)
+        g_last_refid = rid
+        return base
+    }
+    // Function type `fn(T1, T2) -> R with Eff`
+    if tk_eat_kw("fn") != 0 {
+        tk_expect(TK_LPAREN, "expected `(` in fn type")
+        while tk_k() != TK_RPAREN && tk_k() != TK_EOF {
+            let _ = parse_type()
+            if tk_eat(TK_COMMA) == 0 { break }
+        }
+        tk_expect(TK_RPAREN, "expected `)` in fn type")
+        if tk_eat(TK_ARROW) != 0 { let _ = parse_type() }
+        if tk_eat_kw("with") != 0 {
+            while tk_k() == TK_IDENT {
+                g_tpos += 1
+                if tk_eat(TK_COMMA) == 0 { break }
+            }
+        }
+        return TY_FN
+    }
+    // `dyn Trait`
+    if tk_eat_kw("dyn") != 0 {
+        if tk_k() == TK_IDENT { g_tpos += 1 }
+        return TY_PTR
+    }
+    // Named type
+    if tk_k() == TK_IDENT {
+        let off = tk_off()
+        let len = tk_len()
+        g_tpos += 1
+        var arg0_ty: i64 = TY_I64
+        if tk_k() == TK_LBRACK {
+            g_tpos += 1
+            if tk_k() != TK_RBRACK {
+                arg0_ty = parse_type()
+                while tk_eat(TK_COMMA) != 0 {
+                    let _ = parse_type()
+                }
+            }
+            tk_expect(TK_RBRACK, "expected `]` after type arguments")
+        }
+        if slice_eq_str(off, len, "i64") != 0 || slice_eq_str(off, len, "i32") != 0 || slice_eq_str(off, len, "i16") != 0 || slice_eq_str(off, len, "i8") != 0 || slice_eq_str(off, len, "u64") != 0 || slice_eq_str(off, len, "u32") != 0 || slice_eq_str(off, len, "u16") != 0 || slice_eq_str(off, len, "u8") != 0 || slice_eq_str(off, len, "usize") != 0 || slice_eq_str(off, len, "isize") != 0 || slice_eq_str(off, len, "char") != 0 {
+            return TY_I64
+        }
+        if slice_eq_str(off, len, "f64") != 0 || slice_eq_str(off, len, "f32") != 0 { return TY_F64 }
+        if slice_eq_str(off, len, "bool") != 0 { return TY_BOOL }
+        if slice_eq_str(off, len, "str") != 0 { return TY_STR }
+        if slice_eq_str(off, len, "String") != 0 { return TY_OWNSTR }
+        if slice_eq_str(off, len, "Vec") != 0 {
+            if arg0_ty == TY_F64 { return TY_VEC_F64 }
+            return TY_VEC_I64
+        }
+        if slice_eq_str(off, len, "Bytes") != 0 { return TY_BYTES }
+        if slice_eq_str(off, len, "Map") != 0 || slice_eq_str(off, len, "HashMap") != 0 { return TY_MAP }
+        if slice_eq_str(off, len, "BinaryHeap") != 0 { return TY_HEAP }
+        if slice_eq_str(off, len, "JsonDoc") != 0 { return TY_JSON }
+        if slice_eq_str(off, len, "StringBuilder") != 0 { return TY_SB }
+        if slice_eq_str(off, len, "Arena") != 0 { return TY_ARENA }
+        if slice_eq_str(off, len, "Chan") != 0 { return TY_CHAN }
+        if slice_eq_str(off, len, "JoinHandle") != 0 { return TY_HANDLE }
+        if slice_eq_str(off, len, "Ptr") != 0 { return TY_PTR }
+        let rid = find_refinement(off, len)
+        if rid >= 0 {
+            g_last_refid = rid
+            return g_ref_base[rid]
+        }
+        let sid = find_struct(off, len)
+        if sid >= 0 { return TY_STRUCT_BASE + sid }
+        let eid = find_enum(off, len)
+        if eid >= 0 { return TY_ENUM_BASE + eid }
+        return TY_I64
+    }
+    TY_I64
+}
+
+// ===========================================================================
+// Pattern Parser (Wildcard, Ident, Int, Bool, Range, Or, Tuple, Enum, Struct)
+// ===========================================================================
+pub fn parse_pattern() -> i64 {
+    let first = parse_pattern_atom()
+    if tk_k() == TK_PIPE {
+        var subs: Vec[i64] = Vec.new()
+        subs.push(first)
+        while tk_eat(TK_PIPE) != 0 {
+            subs.push(parse_pattern_atom())
+        }
+        let node = new_node(NK_PAT_OR, 0, 0, 0, 0, g_nspan[first])
+        set_children(node, subs)
+        return node
+    }
+    first
+}
+
+pub fn parse_signed_int_lit() -> i64 {
+    let neg = tk_eat(TK_MINUS)
+    var v: i64 = 0
+    if tk_k() == TK_INT {
+        v = tk_val()
+        g_tpos += 1
+    }
+    if neg != 0 { 0 - v } else { v }
+}
+
+pub fn parse_pattern_atom() -> i64 {
+    let sp = tk_off()
+    if tk_eat(TK_LPAREN) != 0 {
+        var subs: Vec[i64] = Vec.new()
+        while tk_k() != TK_RPAREN && tk_k() != TK_EOF {
+            subs.push(parse_pattern())
+            if tk_eat(TK_COMMA) == 0 { break }
+        }
+        tk_expect(TK_RPAREN, "expected `)` in tuple pattern")
+        if subs.len() == 1 { return subs[0] }
+        let n = new_node(NK_PAT_TUPLE, 0, 0, 0, 0, sp)
+        set_children(n, subs)
+        return n
+    }
+    if tk_k() == TK_MINUS || tk_k() == TK_INT {
+        let lo = parse_signed_int_lit()
+        if tk_eat(TK_DOTDOTEQ) != 0 {
+            let hi = parse_signed_int_lit()
+            return new_node(NK_PAT_RANGE, lo, hi, 1, 0, sp)
+        }
+        if tk_eat(TK_DOTDOT) != 0 {
+            let hi = parse_signed_int_lit()
+            return new_node(NK_PAT_RANGE, lo, hi, 0, 0, sp)
+        }
+        return new_node(NK_PAT_INT, lo, 0, 0, 0, sp)
+    }
+    if tk_eat_kw("true") != 0 { return new_node(NK_PAT_BOOL, 1, 0, 0, 0, sp) }
+    if tk_eat_kw("false") != 0 { return new_node(NK_PAT_BOOL, 0, 0, 0, 0, sp) }
+    let is_mut = tk_eat_kw("mut")
+    if tk_k() == TK_IDENT {
+        let off = tk_off()
+        let len = tk_len()
+        g_tpos += 1
+        if slice_eq_str(off, len, "_") != 0 { return new_node(NK_PAT_WILD, 0, 0, 0, 0, sp) }
+        // Enum variant pattern: `Shape::Circle(r)` or `Shape::Rect { w, h }`
+        if tk_eat(TK_COLON2) != 0 {
+            let voff = tk_off()
+            let vlen = tk_len()
+            if tk_k() == TK_IDENT { g_tpos += 1 }
+            let n = new_node(NK_PAT_ENUM, off, len, voff, vlen, sp)
+            if tk_eat(TK_LPAREN) != 0 {
+                var subs: Vec[i64] = Vec.new()
+                while tk_k() != TK_RPAREN && tk_k() != TK_EOF {
+                    subs.push(parse_pattern())
+                    if tk_eat(TK_COMMA) == 0 { break }
+                }
+                tk_expect(TK_RPAREN, "expected `)` in enum pattern")
+                set_children(n, subs)
+            } else if tk_eat(TK_LBRACE) != 0 {
+                g_ne[n] = 1
+                var flds: Vec[i64] = Vec.new()
+                while tk_k() != TK_RBRACE && tk_k() != TK_EOF {
+                    let foff = tk_off()
+                    let flen = tk_len()
+                    if tk_k() == TK_IDENT { g_tpos += 1 }
+                    var pnode: i64 = 0
+                    if tk_eat(TK_COLON) != 0 {
+                        pnode = parse_pattern()
+                    } else {
+                        pnode = new_node(NK_PAT_IDENT, foff, flen, 0, 0, foff)
+                    }
+                    flds.push(foff); flds.push(flen); flds.push(pnode)
+                    if tk_eat(TK_COMMA) == 0 { break }
+                }
+                tk_expect(TK_RBRACE, "expected `}` in struct-enum pattern")
+                set_children(n, flds)
+            }
+            return n
+        }
+        // Struct pattern `Point { x, y }`
+        if tk_k() == TK_LBRACE && g_sbuf[off] >= 65 && g_sbuf[off] <= 90 {
+            g_tpos += 1
+            let n = new_node(NK_PAT_STRUCT, off, len, 0, 0, sp)
+            var flds: Vec[i64] = Vec.new()
+            while tk_k() != TK_RBRACE && tk_k() != TK_EOF {
+                let foff = tk_off()
+                let flen = tk_len()
+                if tk_k() == TK_IDENT { g_tpos += 1 }
+                var pnode: i64 = 0
+                if tk_eat(TK_COLON) != 0 {
+                    pnode = parse_pattern()
+                } else {
+                    pnode = new_node(NK_PAT_IDENT, foff, flen, 0, 0, foff)
+                }
+                flds.push(foff); flds.push(flen); flds.push(pnode)
+                if tk_eat(TK_COMMA) == 0 { break }
+            }
+            tk_expect(TK_RBRACE, "expected `}` in struct pattern")
+            set_children(n, flds)
+            return n
+        }
+        return new_node(NK_PAT_IDENT, off, len, is_mut, 0, sp)
+    }
+    new_node(NK_PAT_WILD, 0, 0, 0, 0, sp)
+}
+
+// ===========================================================================
+// Block & Statement Parser
+// ===========================================================================
+pub fn parse_block() -> i64 {
+    let sp = tk_off()
+    tk_expect(TK_LBRACE, "expected `{`")
+    var stmts: Vec[i64] = Vec.new()
+    var tail: i64 = 0
+    while tk_k() != TK_RBRACE && tk_k() != TK_EOF {
+        if tk_eat(TK_SEMI) != 0 { continue }
+        if tk_is_kw("let") != 0 || tk_is_kw("var") != 0 {
+            let lsp = tk_off()
+            let is_var = tk_is_kw("var")
+            g_tpos += 1
+            var is_mut = is_var
+            if tk_eat_kw("mut") != 0 { is_mut = 1 }
+            let pat = parse_pattern()
+            var ann_ty: i64 = 0
+            var ann_ref: i64 = -1
+            if tk_eat(TK_COLON) != 0 {
+                ann_ty = parse_type()
+                ann_ref = g_last_refid
+            }
+            tk_expect(TK_EQ, "expected `=` in let/var binding")
+            let init = parse_expr()
+            let _ = tk_eat(TK_SEMI)
+            let node = new_node(NK_LET, pat, is_mut, ann_ty, init, lsp)
+            g_ne[node] = ann_ref
+            stmts.push(node)
+            continue
+        }
+        if tk_eat_kw("assert") != 0 {
+            let asp = tk_off()
+            let cond = parse_expr()
+            var msg: i64 = 0
+            if tk_eat(TK_COMMA) != 0 { msg = parse_expr() }
+            let _ = tk_eat(TK_SEMI)
+            stmts.push(new_node(NK_ASSERT, cond, msg, 0, 0, asp))
+            continue
+        }
+        let expr = parse_expr()
+        let has_semi = tk_eat(TK_SEMI)
+        if has_semi == 0 && tk_k() == TK_RBRACE {
+            tail = expr
+            break
+        }
+        stmts.push(new_node(NK_EXPR_STMT, expr, 0, 0, 0, g_nspan[expr]))
+    }
+    tk_expect(TK_RBRACE, "expected `}`")
+    let blk = new_node(NK_BLOCK, tail, 0, 0, 0, sp)
+    set_children(blk, stmts)
+    blk
+}
+
+// ===========================================================================
+// Pratt Expression Parser (Precedence 1..13 + Newline Safety!)
+// ===========================================================================
+pub fn is_assign_tk(k: i64) -> i64 {
+    if k == TK_EQ || (k >= TK_PLUSEQ && k <= TK_SHREQ) { 1 } else { 0 }
+}
+
+pub fn bin_prec(k: i64) -> i64 {
+    if is_assign_tk(k) != 0 { return 1 }
+    if k == TK_PIPEGT { return 2 }
+    if k == TK_OROR { return 3 }
+    if k == TK_ANDAND { return 4 }
+    if k == TK_EQEQ || k == TK_NEQ { return 5 }
+    if k == TK_LT || k == TK_LE || k == TK_GT || k == TK_GE { return 6 }
+    if k == TK_PIPE { return 7 }
+    if k == TK_CARET { return 8 }
+    if k == TK_AMP { return 9 }
+    if k == TK_SHL || k == TK_SHR { return 10 }
+    if k == TK_PLUS || k == TK_MINUS { return 11 }
+    if k == TK_STAR || k == TK_SLASH || k == TK_PCT { return 12 }
+    0
+}
+
+pub fn parse_expr() -> i64 {
+    parse_bin(1)
+}
+
+pub fn parse_bin(min_p: i64) -> i64 {
+    var lhs = parse_unary()
+    while true {
+        // `as Type` cast (precedence 13)
+        if min_p <= 13 && tk_eat_kw("as") != 0 {
+            let tty = parse_type()
+            lhs = new_node(NK_CAST, lhs, tty, 0, 0, g_nspan[lhs])
+            continue
+        }
+        // Newline-leading `&`, `-`, `*` starts a fresh unary statement/tail expression!
+        let k = tk_k()
+        if tk_nl() != 0 && (k == TK_AMP || k == TK_MINUS || k == TK_STAR) {
+            break
+        }
+        let prec = bin_prec(k)
+        if prec == 0 || prec < min_p { break }
+        g_tpos += 1
+        let next_min = if is_assign_tk(k) != 0 { prec } else { prec + 1 }
+        let rhs = parse_bin(next_min)
+        if is_assign_tk(k) != 0 {
+            lhs = new_node(NK_ASSIGN, k, lhs, rhs, 0, g_nspan[lhs])
+        } else if k == TK_PIPEGT {
+            // Desugar `a |> f(b)` -> `f(a, b)`, `a |> f` -> `f(a)`
+            if g_nk[rhs] == NK_CALL {
+                var new_args: Vec[i64] = Vec.new()
+                new_args.push(lhs)
+                let co = g_ch_off[rhs]
+                let cl = g_ch_len[rhs]
+                var i: i64 = 0
+                while i < cl { new_args.push(g_ch[co + i]); i += 1 }
+                let call = new_node(NK_CALL, g_na[rhs], 0, 0, 0, g_nspan[lhs])
+                set_children(call, new_args)
+                lhs = call
+            } else {
+                var new_args: Vec[i64] = Vec.new()
+                new_args.push(lhs)
+                let call = new_node(NK_CALL, rhs, 0, 0, 0, g_nspan[lhs])
+                set_children(call, new_args)
+                lhs = call
+            }
+        } else {
+            lhs = new_node(NK_BIN, k, lhs, rhs, 0, g_nspan[lhs])
+        }
+    }
+    lhs
+}
+
+pub fn parse_unary() -> i64 {
+    let sp = tk_off()
+    if tk_eat(TK_MINUS) != 0 {
+        let inner = parse_unary()
+        if g_nk[inner] == NK_INT {
+            g_na[inner] = 0 - g_na[inner]
+            return inner
+        }
+        if g_nk[inner] == NK_FLOAT {
+            // Flip IEEE-754 sign bit (bit 63)!
+            g_na[inner] = g_na[inner] ^ (-9223372036854775807 - 1)
+            return inner
+        }
+        return new_node(NK_UNARY, UN_NEG, inner, 0, 0, sp)
+    }
+    if tk_eat(TK_BANG) != 0 {
+        let inner = parse_unary()
+        return new_node(NK_UNARY, UN_NOT, inner, 0, 0, sp)
+    }
+    if tk_eat(TK_TILDE) != 0 {
+        let inner = parse_unary()
+        return new_node(NK_UNARY, UN_BITNOT, inner, 0, 0, sp)
+    }
+    if tk_eat(TK_AMP) != 0 {
+        let is_mut = tk_eat_kw("mut")
+        let inner = parse_unary()
+        return new_node(NK_UNARY, if is_mut != 0 { UN_MUTREF } else { UN_REF }, inner, 0, 0, sp)
+    }
+    if tk_eat(TK_STAR) != 0 {
+        let inner = parse_unary()
+        return new_node(NK_UNARY, UN_DEREF, inner, 0, 0, sp)
+    }
+    if tk_eat_kw("take") != 0 {
+        let inner = parse_unary()
+        return new_node(NK_TAKE, inner, 0, 0, 0, sp)
+    }
+    parse_postfix()
+}
+
+pub fn parse_call_args() -> Vec[i64] {
+    tk_expect(TK_LPAREN, "expected `(`")
+    var args: Vec[i64] = Vec.new()
+    let prev = g_no_struct_lit
+    g_no_struct_lit = 0
+    while tk_k() != TK_RPAREN && tk_k() != TK_EOF {
+        args.push(parse_expr())
+        if tk_eat(TK_COMMA) == 0 { break }
+    }
+    g_no_struct_lit = prev
+    tk_expect(TK_RPAREN, "expected `)`")
+    args
+}
+
+pub fn parse_postfix() -> i64 {
+    var expr = parse_primary()
+    while true {
+        // Newline-leading `(` or `[` starts a fresh statement/tail expression, NEVER a call/index!
+        if tk_nl() != 0 && (tk_k() == TK_LPAREN || tk_k() == TK_LBRACK) {
+            break
+        }
+        if tk_k() == TK_LPAREN {
+            let args = parse_call_args()
+            if g_nk[expr] == NK_PATH {
+                let n = new_node(NK_ENUM_LIT, g_na[expr], g_nb[expr], g_nc[expr], g_nd[expr], g_nspan[expr])
+                g_ne[n] = 0
+                set_children(n, args)
+                expr = n
+            } else {
+                let n = new_node(NK_CALL, expr, 0, 0, 0, g_nspan[expr])
+                set_children(n, args)
+                expr = n
+            }
+            continue
+        }
+        if tk_eat(TK_DOT) != 0 {
+            if tk_k() == TK_INT {
+                let idx = tk_val()
+                g_tpos += 1
+                expr = new_node(NK_TUP_IDX, expr, idx, 0, 0, g_nspan[expr])
+                continue
+            }
+            let moff = tk_off()
+            let mlen = tk_len()
+            if tk_k() == TK_IDENT { g_tpos += 1 }
+            if looks_like_type_args() != 0 { skip_brackets() }
+            if tk_k() == TK_LPAREN {
+                let args = parse_call_args()
+                let n = new_node(NK_MCALL, expr, moff, mlen, 0, g_nspan[expr])
+                set_children(n, args)
+                expr = n
+            } else {
+                expr = new_node(NK_FIELD, expr, moff, mlen, 0, g_nspan[expr])
+            }
+            continue
+        }
+        if tk_k() == TK_LBRACK {
+            // Generic call `Foo[T](...)` on PascalCase ident
+            if g_nk[expr] == NK_IDENT && g_sbuf[g_na[expr]] >= 65 && g_sbuf[g_na[expr]] <= 90 && looks_like_type_args() != 0 {
+                skip_brackets()
+                continue
+            }
+            g_tpos += 1
+            let prev = g_no_struct_lit
+            g_no_struct_lit = 0
+            if tk_eat(TK_DOTDOT) != 0 {
+                var hi: i64 = 0
+                if tk_k() != TK_RBRACK { hi = parse_expr() }
+                g_no_struct_lit = prev
+                tk_expect(TK_RBRACK, "expected `]`")
+                expr = new_node(NK_SLICE, expr, 0, hi, 0, g_nspan[expr])
+                continue
+            }
+            let idx = parse_expr()
+            if tk_eat(TK_DOTDOT) != 0 {
+                var hi: i64 = 0
+                if tk_k() != TK_RBRACK { hi = parse_expr() }
+                g_no_struct_lit = prev
+                tk_expect(TK_RBRACK, "expected `]`")
+                expr = new_node(NK_SLICE, expr, idx, hi, 0, g_nspan[expr])
+                continue
+            }
+            g_no_struct_lit = prev
+            tk_expect(TK_RBRACK, "expected `]`")
+            expr = new_node(NK_INDEX, expr, idx, 0, 0, g_nspan[expr])
+            continue
+        }
+        if tk_eat(TK_QUESTION) != 0 {
+            expr = new_node(NK_TRY, expr, 0, 0, 0, g_nspan[expr])
+            continue
+        }
+        break
+    }
+    expr
+}
+
+pub fn parse_struct_fields() -> Vec[i64] {
+    tk_expect(TK_LBRACE, "expected `{`")
+    var flds: Vec[i64] = Vec.new()
+    let prev = g_no_struct_lit
+    g_no_struct_lit = 0
+    while tk_k() != TK_RBRACE && tk_k() != TK_EOF {
+        let foff = tk_off()
+        let flen = tk_len()
+        if tk_k() == TK_IDENT { g_tpos += 1 }
+        var val: i64 = 0
+        if tk_eat(TK_COLON) != 0 {
+            val = parse_expr()
+        } else {
+            val = new_node(NK_IDENT, foff, flen, 0, 0, foff)
+        }
+        flds.push(foff); flds.push(flen); flds.push(val)
+        if tk_eat(TK_COMMA) == 0 { break }
+    }
+    g_no_struct_lit = prev
+    tk_expect(TK_RBRACE, "expected `}`")
+    flds
+}
+
+pub fn parse_primary() -> i64 {
+    let sp = tk_off()
+    if tk_k() == TK_INT {
+        let v = tk_val()
+        g_tpos += 1
+        return new_node(NK_INT, v, 0, 0, 0, sp)
+    }
+    if tk_k() == TK_FLOAT {
+        let bits = tk_val()
+        g_tpos += 1
+        return new_node(NK_FLOAT, bits, 0, 0, 0, sp)
+    }
+    if tk_k() == TK_STR {
+        let off = tk_off()
+        let len = tk_len()
+        g_tpos += 1
+        return new_node(NK_STR, off, len, 0, 0, sp)
+    }
+    if tk_k() == TK_FSTR {
+        let off = tk_off()
+        let len = tk_len()
+        g_tpos += 1
+        return new_node(NK_FSTR, off, len, 0, 0, sp)
+    }
+    if tk_eat_kw("true") != 0 { return new_node(NK_BOOL, 1, 0, 0, 0, sp) }
+    if tk_eat_kw("false") != 0 { return new_node(NK_BOOL, 0, 0, 0, 0, sp) }
+
+    // Parenthesized expr / tuple
+    if tk_eat(TK_LPAREN) != 0 {
+        let prev = g_no_struct_lit
+        g_no_struct_lit = 0
+        if tk_eat(TK_RPAREN) != 0 {
+            g_no_struct_lit = prev
+            return new_node(NK_INT, 0, 0, 0, 0, sp)
+        }
+        let first = parse_expr()
+        if tk_eat(TK_COMMA) != 0 {
+            var elems: Vec[i64] = Vec.new()
+            elems.push(first)
+            while tk_k() != TK_RPAREN && tk_k() != TK_EOF {
+                elems.push(parse_expr())
+                if tk_eat(TK_COMMA) == 0 { break }
+            }
+            g_no_struct_lit = prev
+            tk_expect(TK_RPAREN, "expected `)` in tuple")
+            let n = new_node(NK_TUPLE, 0, 0, 0, 0, sp)
+            set_children(n, elems)
+            return n
+        }
+        g_no_struct_lit = prev
+        tk_expect(TK_RPAREN, "expected `)`")
+        return first
+    }
+
+    // Array literal `[a, b, c]` or `[v; N]`
+    if tk_eat(TK_LBRACK) != 0 {
+        let prev = g_no_struct_lit
+        g_no_struct_lit = 0
+        var elems: Vec[i64] = Vec.new()
+        if tk_k() != TK_RBRACK {
+            let first = parse_expr()
+            if tk_eat(TK_SEMI) != 0 {
+                var cnt: i64 = 0
+                if tk_k() == TK_INT { cnt = tk_val(); g_tpos += 1 }
+                g_no_struct_lit = prev
+                tk_expect(TK_RBRACK, "expected `]`")
+                return new_node(NK_ARR_REP, first, cnt, 0, 0, sp)
+            }
+            elems.push(first)
+            while tk_eat(TK_COMMA) != 0 && tk_k() != TK_RBRACK {
+                elems.push(parse_expr())
+            }
+        }
+        g_no_struct_lit = prev
+        tk_expect(TK_RBRACK, "expected `]`")
+        let n = new_node(NK_ARRAY, 0, 0, 0, 0, sp)
+        set_children(n, elems)
+        return n
+    }
+
+    // Block expression
+    if tk_k() == TK_LBRACE { return parse_block() }
+
+    // Closure `|x, y| body` or `|| body`
+    if tk_k() == TK_PIPE || tk_k() == TK_OROR {
+        var params: Vec[i64] = Vec.new()
+        if tk_eat(TK_OROR) == 0 {
+            g_tpos += 1 // `|`
+            while tk_k() != TK_PIPE && tk_k() != TK_EOF {
+                let poff = tk_off()
+                let plen = tk_len()
+                if tk_k() == TK_IDENT { g_tpos += 1 }
+                var pty: i64 = TY_I64
+                if tk_eat(TK_COLON) != 0 { pty = parse_type() }
+                params.push(poff); params.push(plen); params.push(pty)
+                if tk_eat(TK_COMMA) == 0 { break }
+            }
+            tk_expect(TK_PIPE, "expected `|` closing closure params")
+        }
+        if tk_eat(TK_ARROW) != 0 { let _ = parse_type() }
+        let body = parse_expr()
+        let n = new_node(NK_CLOSURE, body, 0, 0, 0, sp)
+        set_children(n, params)
+        return n
+    }
+
+    // `if cond { ... } else ...`
+    if tk_eat_kw("if") != 0 {
+        let prev = g_no_struct_lit
+        g_no_struct_lit = 1
+        let cond = parse_expr()
+        g_no_struct_lit = prev
+        let then_b = parse_block()
+        var else_b: i64 = 0
+        if tk_eat_kw("else") != 0 {
+            if tk_is_kw("if") != 0 { else_b = parse_primary() }
+            else { else_b = parse_block() }
+        }
+        return new_node(NK_IF, cond, then_b, else_b, 0, sp)
+    }
+
+    // `while cond [invariant ...] { ... }`
+    if tk_eat_kw("while") != 0 {
+        let prev = g_no_struct_lit
+        g_no_struct_lit = 1
+        let cond = parse_expr()
+        var inv: i64 = 0
+        if tk_eat_kw("invariant") != 0 { inv = parse_expr() }
+        g_no_struct_lit = prev
+        let body = parse_block()
+        return new_node(NK_WHILE, cond, body, inv, 0, sp)
+    }
+
+    // `for x in lo..hi [invariant ...] { ... }`
+    if tk_eat_kw("for") != 0 {
+        let voff = tk_off()
+        let vlen = tk_len()
+        if tk_k() == TK_IDENT { g_tpos += 1 }
+        let _ = tk_eat_kw("in")
+        let prev = g_no_struct_lit
+        g_no_struct_lit = 1
+        let lo = parse_expr()
+        var incl: i64 = 0
+        if tk_eat(TK_DOTDOTEQ) != 0 { incl = 1 }
+        else { tk_expect(TK_DOTDOT, "expected `..` or `..=` in for loop") }
+        let hi = parse_expr()
+        var inv: i64 = 0
+        if tk_eat_kw("invariant") != 0 { inv = parse_expr() }
+        g_no_struct_lit = prev
+        let body = parse_block()
+        let n = new_node(NK_FOR, voff, vlen, lo, hi, sp)
+        g_ne[n] = incl
+        var ch: Vec[i64] = Vec.new()
+        ch.push(body); ch.push(inv)
+        set_children(n, ch)
+        return n
+    }
+
+    // `loop { ... }`
+    if tk_eat_kw("loop") != 0 {
+        return new_node(NK_LOOP, parse_block(), 0, 0, 0, sp)
+    }
+
+    // `match scrut { pat [if guard] => body, ... }`
+    if tk_eat_kw("match") != 0 {
+        let prev = g_no_struct_lit
+        g_no_struct_lit = 1
+        let scrut = parse_expr()
+        g_no_struct_lit = prev
+        tk_expect(TK_LBRACE, "expected `{` in match")
+        var arms: Vec[i64] = Vec.new()
+        while tk_k() != TK_RBRACE && tk_k() != TK_EOF {
+            let asp = tk_off()
+            let pat = parse_pattern()
+            var guard: i64 = 0
+            if tk_eat_kw("if") != 0 { guard = parse_expr() }
+            tk_expect(TK_FATARROW, "expected `=>` in match arm")
+            let body = parse_expr()
+            let _ = tk_eat(TK_COMMA)
+            arms.push(new_node(NK_MATCH_ARM, pat, guard, body, 0, asp))
+        }
+        tk_expect(TK_RBRACE, "expected `}` closing match")
+        let n = new_node(NK_MATCH, scrut, 0, 0, 0, sp)
+        set_children(n, arms)
+        return n
+    }
+
+    // `handle { ... } with { Eff.op(args) => body, ... }`
+    if tk_eat_kw("handle") != 0 {
+        let body = parse_block()
+        let _ = tk_eat_kw("with")
+        tk_expect(TK_LBRACE, "expected `{` in handle with")
+        var arms: Vec[i64] = Vec.new()
+        while tk_k() != TK_RBRACE && tk_k() != TK_EOF {
+            let asp = tk_off()
+            let eoff = tk_off(); let elen = tk_len()
+            if tk_k() == TK_IDENT { g_tpos += 1 }
+            tk_expect(TK_DOT, "expected `.` in handle arm")
+            let ooff = tk_off(); let olen = tk_len()
+            if tk_k() == TK_IDENT { g_tpos += 1 }
+            var pinfo: Vec[i64] = Vec.new()
+            tk_expect(TK_LPAREN, "expected `(` in handle arm")
+            while tk_k() != TK_RPAREN && tk_k() != TK_EOF {
+                let poff = tk_off(); let plen = tk_len()
+                if tk_k() == TK_IDENT { g_tpos += 1 }
+                pinfo.push(poff); pinfo.push(plen)
+                if tk_eat(TK_COMMA) == 0 { break }
+            }
+            tk_expect(TK_RPAREN, "expected `)` in handle arm")
+            tk_expect(TK_FATARROW, "expected `=>` in handle arm")
+            let abody = parse_expr()
+            let _ = tk_eat(TK_COMMA)
+            let arm = new_node(NK_HANDLE_ARM, eoff, elen, ooff, olen, asp)
+            g_ne[arm] = abody
+            set_children(arm, pinfo)
+            arms.push(arm)
+        }
+        tk_expect(TK_RBRACE, "expected `}` closing handle")
+        let n = new_node(NK_HANDLE, body, 0, 0, 0, sp)
+        set_children(n, arms)
+        return n
+    }
+
+    // `perform Eff.op(args)`
+    if tk_eat_kw("perform") != 0 {
+        let eoff = tk_off(); let elen = tk_len()
+        if tk_k() == TK_IDENT { g_tpos += 1 }
+        tk_expect(TK_DOT, "expected `.` in perform")
+        let ooff = tk_off(); let olen = tk_len()
+        if tk_k() == TK_IDENT { g_tpos += 1 }
+        let args = parse_call_args()
+        let n = new_node(NK_PERFORM, eoff, elen, ooff, olen, sp)
+        set_children(n, args)
+        return n
+    }
+
+    // `resume(val)`
+    if tk_eat_kw("resume") != 0 {
+        let args = parse_call_args()
+        let val = if args.len() > 0 { args[0] } else { new_node(NK_INT, 0, 0, 0, 0, sp) }
+        return new_node(NK_RESUME, val, 0, 0, 0, sp)
+    }
+
+    // `return [val]`
+    if tk_eat_kw("return") != 0 {
+        if tk_k() == TK_RBRACE || tk_k() == TK_SEMI || tk_k() == TK_EOF || tk_nl() != 0 {
+            return new_node(NK_RETURN, 0, 0, 0, 0, sp)
+        }
+        return new_node(NK_RETURN, parse_expr(), 0, 0, 0, sp)
+    }
+
+    // `break` / `continue` / `become`
+    if tk_eat_kw("break") != 0 { return new_node(NK_BREAK, 0, 0, 0, 0, sp) }
+    if tk_eat_kw("continue") != 0 { return new_node(NK_CONT, 0, 0, 0, 0, sp) }
+    if tk_eat_kw("become") != 0 { return new_node(NK_BECOME, parse_expr(), 0, 0, 0, sp) }
+
+    // `spawn { ... }`
+    if tk_eat_kw("spawn") != 0 { return new_node(NK_SPAWN, parse_block(), 0, 0, 0, sp) }
+
+    // `parallel_for i in lo..hi { ... }`
+    if tk_eat_kw("parallel_for") != 0 {
+        let voff = tk_off(); let vlen = tk_len()
+        if tk_k() == TK_IDENT { g_tpos += 1 }
+        let _ = tk_eat_kw("in")
+        let prev = g_no_struct_lit
+        g_no_struct_lit = 1
+        let lo = parse_expr()
+        var incl: i64 = 0
+        if tk_eat(TK_DOTDOTEQ) != 0 { incl = 1 }
+        else { tk_expect(TK_DOTDOT, "expected `..` in parallel_for") }
+        let hi = parse_expr()
+        g_no_struct_lit = prev
+        let body = parse_block()
+        let n = new_node(NK_PARFOR, voff, vlen, lo, hi, sp)
+        g_ne[n] = incl
+        var ch: Vec[i64] = Vec.new()
+        ch.push(body)
+        set_children(n, ch)
+        return n
+    }
+
+    // Identifier / Path `Enum::Variant` / Struct Literal `Point { x: 1, y: 2 }`
+    if tk_k() == TK_IDENT {
+        let off = tk_off()
+        let len = tk_len()
+        g_tpos += 1
+        // `Enum::Variant` (optionally followed by `{ ... }`)
+        if tk_eat(TK_COLON2) != 0 {
+            let voff = tk_off(); let vlen = tk_len()
+            if tk_k() == TK_IDENT { g_tpos += 1 }
+            if g_no_struct_lit == 0 && tk_k() == TK_LBRACE {
+                let flds = parse_struct_fields()
+                let n = new_node(NK_ENUM_LIT, off, len, voff, vlen, sp)
+                g_ne[n] = 1
+                set_children(n, flds)
+                return n
+            }
+            return new_node(NK_PATH, off, len, voff, vlen, sp)
+        }
+        // Struct literal `Name { ... }` (only on PascalCase when allowed)
+        if g_no_struct_lit == 0 && tk_k() == TK_LBRACE && g_sbuf[off] >= 65 && g_sbuf[off] <= 90 {
+            let flds = parse_struct_fields()
+            let n = new_node(NK_STRUCT_LIT, off, len, 0, 0, sp)
+            set_children(n, flds)
+            return n
+        }
+        return new_node(NK_IDENT, off, len, 0, 0, sp)
+    }
+
+    emit_diag("E0103", "expected expression", sp, 0, 0, 0, 0)
+    if tk_k() != TK_EOF && tk_k() != TK_RBRACE { g_tpos += 1 }
+    new_node(NK_INT, 0, 0, 0, 0, sp)
+}
+
+// ===========================================================================
+// Top-Level Item Parser + Cycle-Safe Multi-File `use` Loader
+// ===========================================================================
+pub fn is_file_loaded(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_loaded_off.len() {
+        if slice_eq(g_loaded_off[i], g_loaded_len[i], off, len) != 0 { return 1 }
+        i += 1
+    }
+    0
+}
+
+pub fn load_and_parse_file(path_off: i64, path_len: i64) -> i64 {
+    if is_file_loaded(path_off, path_len) != 0 { return 1 }
+    // Create NUL-terminated path copy in g_sbuf to pass to fs.exists / fs.read_bytes
+    let pcopy = sbuf_push_slice(path_off, path_len)
+    g_sbuf.push(0)
+    let pstr: i64 = g_sbuf.data() + pcopy
+    if fs.exists(pstr) == false { return 0 }
+
+    g_loaded_off.push(path_off)
+    g_loaded_len.push(path_len)
+
+    let raw = fs.read_bytes(pstr)
+    let fstart = g_sbuf.len()
+    var i: i64 = 0
+    while i < raw.len() {
+        g_sbuf.push(raw[i])
+        i += 1
+    }
+    let fend = g_sbuf.len()
+    g_sbuf.push(10)
+    g_file_start.push(fstart)
+    g_file_end.push(fend)
+    g_file_name_off.push(path_off)
+    g_file_name_len.push(path_len)
+
+    // Save current token cursor only; lex_range appends tokens so recursive `use` never touches parent's slice!
+    let saved_pos = g_tpos
+    lex_range(fstart, fend)
+    parse_program_tokens()
+    g_tpos = saved_pos
+    1
+}
+
+pub fn parse_fn_decl(is_pub: i64, owner_off: i64, owner_len: i64) {
+    let sp = tk_off()
+    let raw_off = tk_off(); let raw_len = tk_len()
+    if tk_k() == TK_IDENT { g_tpos += 1 }
+    var name_off = raw_off
+    var name_len = raw_len
+    if owner_len > 0 {
+        name_off = make_method_name(owner_off, owner_len, raw_off, raw_len)
+        name_len = owner_len + 2 + raw_len
+    }
+    if tk_k() == TK_LBRACK { skip_brackets() }
+
+    let pstart = g_fnp_off.len()
+    var pcount: i64 = 0
+    tk_expect(TK_LPAREN, "expected `(` in fn params")
+    while tk_k() != TK_RPAREN && tk_k() != TK_EOF {
+        var is_mut: i64 = 0
+        if tk_eat_kw("mut") != 0 { is_mut = 1 }
+        // `&self` / `&mut self` / `self`
+        var is_ref_self: i64 = 0
+        if tk_eat(TK_AMP) != 0 {
+            if tk_eat_kw("mut") != 0 { is_ref_self = 2 } else { is_ref_self = 1 }
+        }
+        let poff = tk_off(); let plen = tk_len()
+        if tk_k() == TK_IDENT { g_tpos += 1 }
+        var pty: i64 = TY_I64
+        var pref: i64 = -1
+        if slice_eq_str(poff, plen, "self") != 0 && tk_k() != TK_COLON {
+            let sid = find_struct(owner_off, owner_len)
+            let eid = find_enum(owner_off, owner_len)
+            let base = if sid >= 0 { TY_STRUCT_BASE + sid } else if eid >= 0 { TY_ENUM_BASE + eid } else { TY_I64 }
+            if is_ref_self == 2 { pty = TY_MUTREF_BASE + base }
+            else if is_ref_self == 1 { pty = TY_REF_BASE + base }
+            else { pty = base }
+        } else {
+            tk_expect(TK_COLON, "expected `:` after param name")
+            pty = parse_type()
+            pref = g_last_refid
+        }
+        g_fnp_off.push(poff); g_fnp_len.push(plen); g_fnp_ty.push(pty)
+        g_fnp_mut.push(is_mut); g_fnp_refid.push(pref)
+        pcount += 1
+        if tk_eat(TK_COMMA) == 0 { break }
+    }
+    tk_expect(TK_RPAREN, "expected `)` after fn params")
+
+    var ret_ty: i64 = TY_UNIT
+    if tk_eat(TK_ARROW) != 0 { ret_ty = parse_type() }
+
+    // Clauses: `with ...`, `requires ...`, `ensures ...` in any order
+    var is_pure: i64 = 0
+    let eff_start = g_fn_eff_off.len()
+    var eff_count: i64 = 0
+    let req_start = g_fn_contracts.len()
+    var req_count: i64 = 0
+    var ens_start_tmp: Vec[i64] = Vec.new()
+
+    let prev_ns = g_no_struct_lit
+    g_no_struct_lit = 1
+    while tk_k() != TK_LBRACE && tk_k() != TK_SEMI && tk_k() != TK_EOF {
+        if tk_eat_kw("with") != 0 {
+            while tk_k() == TK_IDENT {
+                let eo = tk_off(); let el = tk_len()
+                g_tpos += 1
+                if slice_eq_str(eo, el, "pure") != 0 { is_pure = 1 }
+                else {
+                    g_fn_eff_off.push(eo); g_fn_eff_len.push(el)
+                    eff_count += 1
+                }
+                if tk_eat(TK_COMMA) == 0 { break }
+            }
+            continue
+        }
+        if tk_eat_kw("requires") != 0 {
+            while true {
+                g_fn_contracts.push(parse_expr())
+                req_count += 1
+                if tk_eat(TK_COMMA) == 0 { break }
+            }
+            continue
+        }
+        if tk_eat_kw("ensures") != 0 {
+            while true {
+                ens_start_tmp.push(parse_expr())
+                if tk_eat(TK_COMMA) == 0 { break }
+            }
+            continue
+        }
+        break
+    }
+    g_no_struct_lit = prev_ns
+
+    let ens_start = g_fn_contracts.len()
+    var ei: i64 = 0
+    while ei < ens_start_tmp.len() {
+        g_fn_contracts.push(ens_start_tmp[ei])
+        ei += 1
+    }
+    let ens_count = ens_start_tmp.len()
+
+    let body = parse_block()
+    let fn_node = new_node(NK_FN, g_fn_nodes.len(), body, 0, 0, sp)
+    g_fn_nodes.push(fn_node)
+    g_fn_off.push(name_off); g_fn_len.push(name_len)
+    g_fn_ret.push(ret_ty); g_fn_is_pub.push(is_pub)
+    g_fn_is_pure.push(is_pure); g_fn_is_test.push(0)
+    g_fn_tname_off.push(0); g_fn_tname_len.push(0)
+    g_fn_pstart.push(pstart); g_fn_pcount.push(pcount)
+    g_fn_req_start.push(req_start); g_fn_req_count.push(req_count)
+    g_fn_ens_start.push(ens_start); g_fn_ens_count.push(ens_count)
+    g_fn_eff_start.push(eff_start); g_fn_eff_count.push(eff_count)
+    g_fn_body.push(body); g_fn_span.push(sp)
+}
+
+pub fn parse_program_tokens() {
+    while tk_k() != TK_EOF {
+        if tk_eat(TK_SEMI) != 0 { continue }
+        let is_pub = tk_eat_kw("pub")
+
+        // `use a.b.c [as alias]`
+        if tk_eat_kw("use") != 0 {
+            var segs_off: Vec[i64] = Vec.new()
+            var segs_len: Vec[i64] = Vec.new()
+            while tk_k() == TK_IDENT {
+                segs_off.push(tk_off()); segs_len.push(tk_len())
+                g_tpos += 1
+                if tk_eat(TK_DOT) == 0 && tk_eat(TK_COLON2) == 0 { break }
+            }
+            if tk_eat_kw("as") != 0 && tk_k() == TK_IDENT { g_tpos += 1 }
+            let _ = tk_eat(TK_SEMI)
+            if segs_off.len() > 0 {
+                // Candidate 1: <entry_dir>/<seg0>/<seg1>.ae
+                let p1 = g_sbuf.len()
+                if g_entry_dir_len > 0 {
+                    let _ = sbuf_push_slice(g_entry_dir_off, g_entry_dir_len)
+                    g_sbuf.push(47)
+                }
+                var k: i64 = 0
+                while k < segs_off.len() {
+                    if k > 0 { g_sbuf.push(47) }
+                    let _ = sbuf_push_slice(segs_off[k], segs_len[k])
+                    k += 1
+                }
+                let _ = sbuf_push_cstr(".ae")
+                let p1_len = g_sbuf.len() - p1
+                if load_and_parse_file(p1, p1_len) == 0 {
+                    // Candidate 2: workspace-relative <seg0>/<seg1>.ae
+                    let p2 = g_sbuf.len()
+                    var k2: i64 = 0
+                    while k2 < segs_off.len() {
+                        if k2 > 0 { g_sbuf.push(47) }
+                        let _ = sbuf_push_slice(segs_off[k2], segs_len[k2])
+                        k2 += 1
+                    }
+                    let _ = sbuf_push_cstr(".ae")
+                    let p2_len = g_sbuf.len() - p2
+                    let _ = load_and_parse_file(p2, p2_len)
+                }
+            }
+            continue
+        }
+
+        // `const NAME: Type = val`
+        if tk_eat_kw("const") != 0 {
+            let off = tk_off(); let len = tk_len()
+            if tk_k() == TK_IDENT { g_tpos += 1 }
+            var cty: i64 = TY_I64
+            if tk_eat(TK_COLON) != 0 { cty = parse_type() }
+            tk_expect(TK_EQ, "expected `=` in const")
+            let expr = parse_expr()
+            var val: i64 = 0
+            if g_nk[expr] == NK_INT || g_nk[expr] == NK_FLOAT || g_nk[expr] == NK_BOOL {
+                val = g_na[expr]
+            }
+            let _ = tk_eat(TK_SEMI)
+            g_const_off.push(off); g_const_len.push(len)
+            g_const_val.push(val); g_const_ty.push(cty)
+            continue
+        }
+
+        // `static mut NAME: Type = init`
+        if tk_eat_kw("static") != 0 {
+            let _ = tk_eat_kw("mut")
+            let off = tk_off(); let len = tk_len()
+            if tk_k() == TK_IDENT { g_tpos += 1 }
+            var gty: i64 = TY_I64
+            if tk_eat(TK_COLON) != 0 { gty = parse_type() }
+            tk_expect(TK_EQ, "expected `=` in static")
+            let expr = parse_expr()
+            var val: i64 = 0
+            var is_s: i64 = 0
+            if g_nk[expr] == NK_INT || g_nk[expr] == NK_FLOAT || g_nk[expr] == NK_BOOL {
+                val = g_na[expr]
+            } else if g_nk[expr] == NK_STR {
+                val = intern_lit(g_na[expr], g_nb[expr])
+                is_s = 1
+            }
+            let _ = tk_eat(TK_SEMI)
+            g_glob_off.push(off); g_glob_len.push(len)
+            g_glob_init.push(val); g_glob_ty.push(gty)
+            g_glob_rva.push(0); g_glob_is_str.push(is_s)
+            continue
+        }
+
+        // `type Name = { var: Base | pred }` or type alias
+        if tk_eat_kw("type") != 0 {
+            let off = tk_off(); let len = tk_len()
+            if tk_k() == TK_IDENT { g_tpos += 1 }
+            if tk_k() == TK_LBRACK { skip_brackets() }
+            tk_expect(TK_EQ, "expected `=` in type alias")
+            let ty = parse_type()
+            if g_last_refid >= 0 {
+                g_ref_off[g_last_refid] = off
+                g_ref_len[g_last_refid] = len
+            }
+            let _ = tk_eat(TK_SEMI)
+            continue
+        }
+
+        // `struct Name { f: T, ... }`
+        if tk_eat_kw("struct") != 0 {
+            let off = tk_off(); let len = tk_len()
+            if tk_k() == TK_IDENT { g_tpos += 1 }
+            if tk_k() == TK_LBRACK { skip_brackets() }
+            let fstart = g_stf_off.len()
+            var fcount: i64 = 0
+            tk_expect(TK_LBRACE, "expected `{` in struct")
+            while tk_k() != TK_RBRACE && tk_k() != TK_EOF {
+                let _ = tk_eat_kw("pub")
+                let foff = tk_off(); let flen = tk_len()
+                if tk_k() == TK_IDENT { g_tpos += 1 }
+                tk_expect(TK_COLON, "expected `:` in struct field")
+                let fty = parse_type()
+                g_stf_off.push(foff); g_stf_len.push(flen); g_stf_ty.push(fty)
+                fcount += 1
+                let _ = tk_eat(TK_COMMA)
+            }
+            tk_expect(TK_RBRACE, "expected `}` closing struct")
+            g_st_off.push(off); g_st_len.push(len)
+            g_st_fstart.push(fstart); g_st_fcount.push(fcount)
+            continue
+        }
+
+        // `enum Name { A, B(i64), C { x: f64, y: f64 } }`
+        if tk_eat_kw("enum") != 0 {
+            let off = tk_off(); let len = tk_len()
+            if tk_k() == TK_IDENT { g_tpos += 1 }
+            if tk_k() == TK_LBRACK { skip_brackets() }
+            let vstart = g_env_off.len()
+            var vcount: i64 = 0
+            tk_expect(TK_LBRACE, "expected `{` in enum")
+            while tk_k() != TK_RBRACE && tk_k() != TK_EOF {
+                let voff = tk_off(); let vlen = tk_len()
+                if tk_k() == TK_IDENT { g_tpos += 1 }
+                let vfstart = g_envf_off.len()
+                var vfcount: i64 = 0
+                if tk_eat(TK_LPAREN) != 0 {
+                    while tk_k() != TK_RPAREN && tk_k() != TK_EOF {
+                        let fty = parse_type()
+                        g_envf_off.push(0); g_envf_len.push(0); g_envf_ty.push(fty)
+                        vfcount += 1
+                        if tk_eat(TK_COMMA) == 0 { break }
+                    }
+                    tk_expect(TK_RPAREN, "expected `)` in enum variant")
+                } else if tk_eat(TK_LBRACE) != 0 {
+                    while tk_k() != TK_RBRACE && tk_k() != TK_EOF {
+                        let foff = tk_off(); let flen = tk_len()
+                        if tk_k() == TK_IDENT { g_tpos += 1 }
+                        tk_expect(TK_COLON, "expected `:` in enum struct variant")
+                        let fty = parse_type()
+                        g_envf_off.push(foff); g_envf_len.push(flen); g_envf_ty.push(fty)
+                        vfcount += 1
+                        let _ = tk_eat(TK_COMMA)
+                    }
+                    tk_expect(TK_RBRACE, "expected `}` in enum struct variant")
+                }
+                g_env_off.push(voff); g_env_len.push(vlen)
+                g_env_fstart.push(vfstart); g_env_fcount.push(vfcount)
+                vcount += 1
+                let _ = tk_eat(TK_COMMA)
+            }
+            tk_expect(TK_RBRACE, "expected `}` closing enum")
+            g_en_off.push(off); g_en_len.push(len)
+            g_en_vstart.push(vstart); g_en_vcount.push(vcount)
+            continue
+        }
+
+        // `trait Name { fn m(...) -> ... }`
+        if tk_eat_kw("trait") != 0 {
+            let off = tk_off(); let len = tk_len()
+            if tk_k() == TK_IDENT { g_tpos += 1 }
+            let mstart = g_trm_off.len()
+            var mcount: i64 = 0
+            tk_expect(TK_LBRACE, "expected `{` in trait")
+            while tk_k() != TK_RBRACE && tk_k() != TK_EOF {
+                let _ = tk_eat_kw("pub")
+                if tk_eat_kw("fn") != 0 {
+                    let moff = tk_off(); let mlen = tk_len()
+                    if tk_k() == TK_IDENT { g_tpos += 1 }
+                    g_trm_off.push(moff); g_trm_len.push(mlen)
+                    mcount += 1
+                    // Skip signature up to `;` or `{...}`
+                    while tk_k() != TK_SEMI && tk_k() != TK_LBRACE && tk_k() != TK_RBRACE && tk_k() != TK_EOF {
+                        if tk_is_kw("fn") != 0 { break }
+                        g_tpos += 1
+                    }
+                    if tk_k() == TK_LBRACE { let _ = parse_block() }
+                    else { let _ = tk_eat(TK_SEMI) }
+                } else {
+                    g_tpos += 1
+                }
+            }
+            tk_expect(TK_RBRACE, "expected `}` closing trait")
+            g_tr_off.push(off); g_tr_len.push(len)
+            g_tr_mstart.push(mstart); g_tr_mcount.push(mcount)
+            continue
+        }
+
+        // `impl [Trait for] Type { fn ... }`
+        if tk_eat_kw("impl") != 0 {
+            let isp = tk_off()
+            if tk_k() == TK_LBRACK { skip_brackets() }
+            let o1 = tk_off(); let l1 = tk_len()
+            if tk_k() == TK_IDENT { g_tpos += 1 }
+            if tk_k() == TK_LBRACK { skip_brackets() }
+            var tr_off: i64 = 0; var tr_len: i64 = 0
+            var ty_off = o1; var ty_len = l1
+            if tk_eat_kw("for") != 0 {
+                tr_off = o1; tr_len = l1
+                ty_off = tk_off(); ty_len = tk_len()
+                if tk_k() == TK_IDENT { g_tpos += 1 }
+                if tk_k() == TK_LBRACK { skip_brackets() }
+            }
+            let mstart = g_fn_nodes.len()
+            tk_expect(TK_LBRACE, "expected `{` in impl")
+            while tk_k() != TK_RBRACE && tk_k() != TK_EOF {
+                let mpub = tk_eat_kw("pub")
+                if tk_eat_kw("fn") != 0 {
+                    parse_fn_decl(mpub, ty_off, ty_len)
+                } else {
+                    g_tpos += 1
+                }
+            }
+            tk_expect(TK_RBRACE, "expected `}` closing impl")
+            if tr_len > 0 {
+                g_impl_tr_off.push(tr_off); g_impl_tr_len.push(tr_len)
+                g_impl_ty_off.push(ty_off); g_impl_ty_len.push(ty_len)
+                g_impl_mstart.push(mstart); g_impl_mcount.push(g_fn_nodes.len() - mstart)
+                g_impl_span.push(isp)
+            }
+            continue
+        }
+
+        // `effect Name { op name(args) -> Ret }`
+        if tk_eat_kw("effect") != 0 {
+            let off = tk_off(); let len = tk_len()
+            if tk_k() == TK_IDENT { g_tpos += 1 }
+            let ostart = g_efo_off.len()
+            var ocount: i64 = 0
+            tk_expect(TK_LBRACE, "expected `{` in effect")
+            while tk_k() != TK_RBRACE && tk_k() != TK_EOF {
+                let _ = tk_eat_kw("op")
+                let _ = tk_eat_kw("fn")
+                let ooff = tk_off(); let olen = tk_len()
+                if tk_k() == TK_IDENT { g_tpos += 1 }
+                var pcnt: i64 = 0
+                tk_expect(TK_LPAREN, "expected `(` in effect op")
+                while tk_k() != TK_RPAREN && tk_k() != TK_EOF {
+                    if tk_k() == TK_IDENT { g_tpos += 1 }
+                    if tk_eat(TK_COLON) != 0 { let _ = parse_type() }
+                    pcnt += 1
+                    if tk_eat(TK_COMMA) == 0 { break }
+                }
+                tk_expect(TK_RPAREN, "expected `)` in effect op")
+                var rty: i64 = TY_UNIT
+                if tk_eat(TK_ARROW) != 0 { rty = parse_type() }
+                let _ = tk_eat(TK_SEMI)
+                g_efo_off.push(ooff); g_efo_len.push(olen)
+                g_efo_pcount.push(pcnt); g_efo_rty.push(rty)
+                ocount += 1
+            }
+            tk_expect(TK_RBRACE, "expected `}` closing effect")
+            g_ef_off.push(off); g_ef_len.push(len)
+            g_ef_ostart.push(ostart); g_ef_ocount.push(ocount)
+            continue
+        }
+
+        // `test "name" { ... }`
+        if tk_eat_kw("test") != 0 {
+            let sp = tk_off()
+            var tnoff: i64 = 0; var tnlen: i64 = 0
+            if tk_k() == TK_STR {
+                tnoff = tk_off(); tnlen = tk_len()
+                g_tpos += 1
+            }
+            let body = parse_block()
+            let tnum = g_fn_nodes.len()
+            let nstart = sbuf_push_cstr("__test_")
+            bytes_push_i64(g_sbuf, tnum)
+            let nlen = g_sbuf.len() - nstart
+            let fn_node = new_node(NK_FN, tnum, body, 0, 0, sp)
+            g_fn_nodes.push(fn_node)
+            g_fn_off.push(nstart); g_fn_len.push(nlen)
+            g_fn_ret.push(TY_I64); g_fn_is_pub.push(0)
+            g_fn_is_pure.push(0); g_fn_is_test.push(1)
+            g_fn_tname_off.push(tnoff); g_fn_tname_len.push(tnlen)
+            g_fn_pstart.push(g_fnp_off.len()); g_fn_pcount.push(0)
+            g_fn_req_start.push(g_fn_contracts.len()); g_fn_req_count.push(0)
+            g_fn_ens_start.push(g_fn_contracts.len()); g_fn_ens_count.push(0)
+            g_fn_eff_start.push(g_fn_eff_off.len()); g_fn_eff_count.push(0)
+            g_fn_body.push(body); g_fn_span.push(sp)
+            continue
+        }
+
+        // `fn name(...) ... { ... }`
+        if tk_eat_kw("fn") != 0 {
+            parse_fn_decl(is_pub, 0, 0)
+            continue
+        }
+
+        emit_diag("E0104", "unexpected top-level token", tk_off(), 0, 0, 0, 0)
+        g_tpos += 1
+    }
+}
+
+pub fn parse_entry_file(path: str) -> i64 {
+    let poff = sbuf_push_cstr(path)
+    let plen = g_sbuf.len() - poff
+    // Compute directory prefix for relative `use` imports
+    var last_sep: i64 = -1
+    var i: i64 = 0
+    while i < plen {
+        let b = g_sbuf[poff + i]
+        if b == 47 || b == 92 { last_sep = i }
+        i += 1
+    }
+    if last_sep > 0 {
+        g_entry_dir_off = poff
+        g_entry_dir_len = last_sep
+    } else {
+        g_entry_dir_off = 0
+        g_entry_dir_len = 0
+    }
+    load_and_parse_file(poff, plen)
+}
+
+pub fn parse_source_str(src_off: i64, src_end: i64) {
+    g_file_start.push(src_off)
+    g_file_end.push(src_end)
+    g_file_name_off.push(0)
+    g_file_name_len.push(0)
+    lex_range(src_off, src_end)
+    parse_program_tokens()
+}

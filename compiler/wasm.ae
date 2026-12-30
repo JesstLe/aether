@@ -1,0 +1,835 @@
+// compiler/wasm.ae — Pure-Aether Direct Zero-Dep WebAssembly 1.0 Emitter + Built-in Spec VM!
+// ZERO wasm-ld · ZERO LLVM · Emits valid WebAssembly 1.0 `.wasm` directly (validated by V8)!
+
+// LEB128 encoders
+pub fn w_uleb(mut dst: Bytes, v0: i64) {
+    var v = v0
+    while true {
+        var b = v & 127
+        v = (v >> 7) & 144115188075855871
+        if v != 0 { b = b | 128 }
+        dst.push(b)
+        if v == 0 { break }
+    }
+}
+
+pub fn w_sleb(mut dst: Bytes, v0: i64) {
+    var v = v0
+    while true {
+        let b = v & 127
+        v = v >> 7
+        let done = if (v == 0 && (b & 64) == 0) || (v == -1 && (b & 64) != 0) { 1 } else { 0 }
+        if done != 0 { dst.push(b); break }
+        dst.push(b | 128)
+    }
+}
+
+pub fn w_sec(mut out: Bytes, id: i64, payload: Bytes) {
+    out.push(id)
+    w_uleb(out, payload.len())
+    var i: i64 = 0
+    while i < payload.len() { out.push(payload[i]); i += 1 }
+}
+
+pub fn w_valtype(ty: i64) -> i64 {
+    if ty == TY_F64 { return 124 } // 0x7C f64
+    126 // 0x7E i64
+}
+
+// Per-function Wasm local state
+static mut g_w_loff: Vec[i64] = 0
+static mut g_w_llen: Vec[i64] = 0
+static mut g_w_lty: Vec[i64] = 0
+static mut g_w_str_base: i64 = 65536
+static mut g_w_str_addrs: Vec[i64] = 0
+static mut g_w_blk_depth: i64 = 0
+static mut g_w_loop_brk_d: Vec[i64] = 0
+static mut g_w_loop_cont_d: Vec[i64] = 0
+
+pub fn w_find_local(off: i64, len: i64) -> i64 {
+    var i = g_w_loff.len() - 1
+    while i >= 0 {
+        if slice_eq(g_w_loff[i], g_w_llen[i], off, len) != 0 { return i }
+        i -= 1
+    }
+    -1
+}
+
+pub fn w_add_local(off: i64, len: i64, ty: i64) -> i64 {
+    let idx = g_w_loff.len()
+    g_w_loff.push(off); g_w_llen.push(len); g_w_lty.push(ty)
+    idx
+}
+
+pub fn w_collect_locals(node: i64) {
+    if node <= 0 { return }
+    let k = g_nk[node]
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { w_collect_locals(g_ch[co + i]); i += 1 }
+        w_collect_locals(g_na[node]); return
+    }
+    if k == NK_LET {
+        let pat = g_na[node]; let ann = g_nc[node]; let init = g_nd[node]
+        let vty = if ann != 0 { ann } else { g_nty[init] }
+        if g_nk[pat] == NK_PAT_IDENT && w_find_local(g_na[pat], g_nb[pat]) < 0 {
+            let _ = w_add_local(g_na[pat], g_nb[pat], vty)
+        }
+        w_collect_locals(init); return
+    }
+    if k == NK_FOR {
+        // Allocate loop induction var + synthetic end-bound local
+        let _ = w_add_local(g_na[node], g_nb[node], TY_I64)
+        let _ = w_add_local(0, 0, TY_I64)
+        if g_ch_len[node] > 0 { w_collect_locals(g_ch[g_ch_off[node]]) }
+        return
+    }
+    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_LOOP { w_collect_locals(g_na[node]); return }
+    if k == NK_IF { w_collect_locals(g_nb[node]); w_collect_locals(g_nc[node]); return }
+    if k == NK_WHILE { w_collect_locals(g_nb[node]) }
+}
+
+pub fn w_emit_expr(mut buf: Bytes, node: i64, want_f64: i64) {
+    if node <= 0 {
+        if want_f64 != 0 { buf.push(68); bytes_push_u64(buf, 0) }
+        else { buf.push(66); w_sleb(buf, 0) }
+        return
+    }
+    let k = g_nk[node]
+    if k == NK_INT || k == NK_BOOL {
+        buf.push(66); w_sleb(buf, g_na[node])
+        if want_f64 != 0 { buf.push(185) } // f64.convert_i64_s
+        return
+    }
+    if k == NK_FLOAT {
+        buf.push(68); bytes_push_u64(buf, g_na[node])
+        if want_f64 == 0 { buf.push(189) } // i64.reinterpret_f64
+        return
+    }
+    if k == NK_STR {
+        let lid = intern_lit(g_na[node], g_nb[node])
+        let addr = if lid < g_w_str_addrs.len() { g_w_str_addrs[lid] } else { g_w_str_base }
+        buf.push(66); w_sleb(buf, addr)
+        return
+    }
+    if k == NK_IDENT {
+        let li = w_find_local(g_na[node], g_nb[node])
+        if li >= 0 {
+            buf.push(32); w_uleb(buf, li) // local.get
+            if want_f64 != 0 && g_w_lty[li] != TY_F64 { buf.push(191) } // f64.reinterpret_i64
+            if want_f64 == 0 && g_w_lty[li] == TY_F64 { buf.push(189) } // i64.reinterpret_f64
+            return
+        }
+        let cid = find_const(g_na[node], g_nb[node])
+        if cid >= 0 {
+            if g_const_ty[cid] == TY_F64 {
+                buf.push(68); bytes_push_u64(buf, g_const_val[cid])
+                if want_f64 == 0 { buf.push(189) }
+            } else {
+                buf.push(66); w_sleb(buf, g_const_val[cid])
+                if want_f64 != 0 { buf.push(191) }
+            }
+            return
+        }
+        let gi = find_global(g_na[node], g_nb[node])
+        if gi >= 0 {
+            buf.push(35); w_uleb(buf, gi) // global.get
+            return
+        }
+        buf.push(66); w_sleb(buf, 0); return
+    }
+    if k == NK_CAST {
+        let to_ty = g_nb[node]
+        if to_ty == TY_F64 {
+            w_emit_expr(buf, g_na[node], 0)
+            buf.push(185) // f64.convert_i64_s (0xB9)
+            if want_f64 == 0 { buf.push(189) }
+        } else if cg_is_f64_expr(g_na[node]) != 0 {
+            w_emit_expr(buf, g_na[node], 1)
+            buf.push(176) // i64.trunc_f64_s (0xB0)
+        } else {
+            w_emit_expr(buf, g_na[node], want_f64)
+        }
+        return
+    }
+    if k == NK_UNARY {
+        let op = g_na[node]
+        if op == UN_NEG {
+            if want_f64 != 0 || cg_is_f64_expr(g_nb[node]) != 0 {
+                w_emit_expr(buf, g_nb[node], 1); buf.push(154) // f64.neg (0x9A)
+                if want_f64 == 0 { buf.push(189) }
+            } else {
+                buf.push(66); w_sleb(buf, 0)
+                w_emit_expr(buf, g_nb[node], 0); buf.push(125) // i64.sub (0x7D)
+            }
+            return
+        }
+        if op == UN_NOT {
+            w_emit_expr(buf, g_nb[node], 0)
+            buf.push(80) // i64.eqz (0x50) -> i32
+            buf.push(173) // i64.extend_i32_u (0xAD)
+            return
+        }
+        w_emit_expr(buf, g_nb[node], want_f64); return
+    }
+    if k == NK_BIN {
+        let op = g_na[node]; let l = g_nb[node]; let r = g_nc[node]
+        let is_f = if cg_is_f64_expr(l) != 0 || cg_is_f64_expr(r) != 0 { 1 } else { 0 }
+        if is_f != 0 {
+            w_emit_expr(buf, l, 1); w_emit_expr(buf, r, 1)
+            if op == TK_PLUS { buf.push(160) }      // f64.add 0xA0
+            else if op == TK_MINUS { buf.push(161) }// f64.sub 0xA1
+            else if op == TK_STAR { buf.push(162) } // f64.mul 0xA2
+            else if op == TK_SLASH { buf.push(163) }// f64.div 0xA3
+            else {
+                if op == TK_EQEQ { buf.push(97) }
+                else if op == TK_NEQ { buf.push(98) }
+                else if op == TK_LT { buf.push(99) }
+                else if op == TK_GT { buf.push(100) }
+                else if op == TK_LE { buf.push(101) }
+                else { buf.push(102) }
+                buf.push(173) // i64.extend_i32_u
+                return
+            }
+            if want_f64 == 0 { buf.push(189) }
+            return
+        }
+        if op == TK_ANDAND || op == TK_OROR {
+            w_emit_expr(buf, l, 0); buf.push(66); w_sleb(buf, 0); buf.push(82) // i64.ne -> i32
+            w_emit_expr(buf, r, 0); buf.push(66); w_sleb(buf, 0); buf.push(82)
+            buf.push(if op == TK_ANDAND { 113 } else { 114 }) // i32.and / i32.or
+            buf.push(173); return
+        }
+        w_emit_expr(buf, l, 0); w_emit_expr(buf, r, 0)
+        if op == TK_PLUS { buf.push(124) }      // i64.add 0x7C
+        else if op == TK_MINUS { buf.push(125) }// i64.sub 0x7D
+        else if op == TK_STAR { buf.push(126) } // i64.mul 0x7E
+        else if op == TK_SLASH { buf.push(127) }// i64.div_s 0x7F
+        else if op == TK_PCT { buf.push(129) }  // i64.rem_s 0x81
+        else if op == TK_AMP { buf.push(131) }  // i64.and 0x83
+        else if op == TK_PIPE { buf.push(132) } // i64.or 0x84
+        else if op == TK_CARET { buf.push(133) }// i64.xor 0x85
+        else if op == TK_SHL { buf.push(134) }  // i64.shl 0x86
+        else if op == TK_SHR { buf.push(135) }  // i64.shr_s 0x87
+        else {
+            if op == TK_EQEQ { buf.push(81) }
+            else if op == TK_NEQ { buf.push(82) }
+            else if op == TK_LT { buf.push(83) }
+            else if op == TK_GT { buf.push(85) }
+            else if op == TK_LE { buf.push(87) }
+            else { buf.push(89) }
+            buf.push(173) // i64.extend_i32_u
+        }
+        return
+    }
+    if k == NK_ASSIGN {
+        let op = g_na[node]; let lhs = g_nb[node]; let rhs = g_nc[node]
+        if g_nk[lhs] == NK_IDENT {
+            let li = w_find_local(g_na[lhs], g_nb[lhs])
+            if li >= 0 {
+                let lf = if g_w_lty[li] == TY_F64 { 1 } else { 0 }
+                if op == TK_EQ { w_emit_expr(buf, rhs, lf) }
+                else {
+                    buf.push(32); w_uleb(buf, li)
+                    w_emit_expr(buf, rhs, lf)
+                    if lf != 0 {
+                        if op == TK_PLUSEQ { buf.push(160) } else if op == TK_MINUSEQ { buf.push(161) } else { buf.push(162) }
+                    } else {
+                        if op == TK_PLUSEQ { buf.push(124) } else if op == TK_MINUSEQ { buf.push(125) } else { buf.push(126) }
+                    }
+                }
+                buf.push(33); w_uleb(buf, li) // local.set
+                buf.push(66); w_sleb(buf, 0); return
+            }
+            let gi = find_global(g_na[lhs], g_nb[lhs])
+            if gi >= 0 {
+                if op == TK_EQ { w_emit_expr(buf, rhs, 0) }
+                else {
+                    buf.push(35); w_uleb(buf, gi)
+                    w_emit_expr(buf, rhs, 0)
+                    buf.push(if op == TK_PLUSEQ { 124 } else { 125 })
+                }
+                buf.push(36); w_uleb(buf, gi) // global.set
+                buf.push(66); w_sleb(buf, 0); return
+            }
+        }
+        buf.push(66); w_sleb(buf, 0); return
+    }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let st = g_ch[co + i]
+            let sk = g_nk[st]
+            if sk == NK_LET {
+                let pat = g_na[st]; let init = g_nd[st]
+                if g_nk[pat] == NK_PAT_IDENT {
+                    let li = w_find_local(g_na[pat], g_nb[pat])
+                    if li >= 0 {
+                        w_emit_expr(buf, init, if g_w_lty[li] == TY_F64 { 1 } else { 0 })
+                        buf.push(33); w_uleb(buf, li)
+                    } else {
+                        w_emit_expr(buf, init, 0); buf.push(26) // drop
+                    }
+                } else {
+                    w_emit_expr(buf, init, 0); buf.push(26)
+                }
+            } else if sk == NK_EXPR_STMT {
+                w_emit_expr(buf, g_na[st], 0); buf.push(26)
+            }
+            i += 1
+        }
+        if g_na[node] > 0 { w_emit_expr(buf, g_na[node], want_f64) }
+        else {
+            if want_f64 != 0 { buf.push(68); bytes_push_u64(buf, 0) }
+            else { buf.push(66); w_sleb(buf, 0) }
+        }
+        return
+    }
+    if k == NK_IF {
+        w_emit_expr(buf, g_na[node], 0)
+        buf.push(66); w_sleb(buf, 0); buf.push(82) // i64.ne 0 -> i32
+        buf.push(4); buf.push(if want_f64 != 0 { 124 } else { 126 }) // if (result i64/f64)
+        g_w_blk_depth += 1
+        w_emit_expr(buf, g_nb[node], want_f64)
+        buf.push(5) // else
+        if g_nc[node] > 0 { w_emit_expr(buf, g_nc[node], want_f64) }
+        else if want_f64 != 0 { buf.push(68); bytes_push_u64(buf, 0) }
+        else { buf.push(66); w_sleb(buf, 0) }
+        buf.push(11) // end
+        g_w_blk_depth -= 1
+        return
+    }
+    if k == NK_WHILE {
+        buf.push(2); buf.push(64) // block (void)
+        buf.push(3); buf.push(64) // loop (void)
+        let brk_d = g_w_blk_depth + 1
+        let cont_d = g_w_blk_depth + 2
+        g_w_blk_depth += 2
+        g_w_loop_brk_d.push(brk_d); g_w_loop_cont_d.push(cont_d)
+        w_emit_expr(buf, g_na[node], 0)
+        buf.push(80) // i64.eqz -> i32
+        buf.push(13); w_uleb(buf, 1) // br_if 1 (break block)
+        w_emit_expr(buf, g_nb[node], 0); buf.push(26) // drop
+        buf.push(12); w_uleb(buf, 0) // br 0 (continue loop)
+        buf.push(11); buf.push(11) // end loop, end block
+        g_w_blk_depth -= 2
+        let _ = g_w_loop_brk_d.pop(); let _ = g_w_loop_cont_d.pop()
+        buf.push(66); w_sleb(buf, 0); return
+    }
+    if k == NK_FOR {
+        let li = w_find_local(g_na[node], g_nb[node])
+        let end_li = li + 1
+        w_emit_expr(buf, g_nc[node], 0)
+        buf.push(33); w_uleb(buf, li) // local.set iv = start
+        w_emit_expr(buf, g_nd[node], 0)
+        buf.push(33); w_uleb(buf, end_li) // local.set end
+        buf.push(2); buf.push(64) // block (void)
+        buf.push(3); buf.push(64) // loop (void)
+        let brk_d = g_w_blk_depth + 1
+        let cont_d = g_w_blk_depth + 2
+        g_w_blk_depth += 2
+        g_w_loop_brk_d.push(brk_d); g_w_loop_cont_d.push(cont_d)
+        buf.push(32); w_uleb(buf, li)
+        buf.push(32); w_uleb(buf, end_li)
+        buf.push(if g_ne[node] != 0 { 85 } else { 89 }) // i64.gt_s (incl) or i64.ge_s (excl) -> i32
+        buf.push(13); w_uleb(buf, 1) // br_if 1 (exit)
+        if g_ch_len[node] > 0 { w_emit_expr(buf, g_ch[g_ch_off[node]], 0); buf.push(26) }
+        buf.push(32); w_uleb(buf, li); buf.push(66); w_sleb(buf, 1); buf.push(124) // iv + 1
+        buf.push(33); w_uleb(buf, li)
+        buf.push(12); w_uleb(buf, 0) // br 0
+        buf.push(11); buf.push(11)
+        g_w_blk_depth -= 2
+        let _ = g_w_loop_brk_d.pop(); let _ = g_w_loop_cont_d.pop()
+        buf.push(66); w_sleb(buf, 0); return
+    }
+    if k == NK_BREAK {
+        if g_w_loop_brk_d.len() > 0 {
+            let d = g_w_blk_depth - g_w_loop_brk_d[g_w_loop_brk_d.len() - 1]
+            buf.push(12); w_uleb(buf, d)
+        }
+        buf.push(66); w_sleb(buf, 0); return
+    }
+    if k == NK_CONT {
+        if g_w_loop_cont_d.len() > 0 {
+            let d = g_w_blk_depth - g_w_loop_cont_d[g_w_loop_cont_d.len() - 1]
+            buf.push(12); w_uleb(buf, d)
+        }
+        buf.push(66); w_sleb(buf, 0); return
+    }
+    if k == NK_RETURN {
+        if g_na[node] > 0 { w_emit_expr(buf, g_na[node], want_f64) }
+        else { buf.push(66); w_sleb(buf, 0) }
+        buf.push(15) // return (0x0F)
+        return
+    }
+    if k == NK_CALL {
+        let callee = g_na[node]; let co = g_ch_off[node]; let cl = g_ch_len[node]
+        if g_nk[callee] == NK_IDENT {
+            let fi = find_fn(g_na[callee], g_nb[callee])
+            if fi >= 0 {
+                let ps = g_fn_pstart[fi]
+                var i: i64 = 0
+                while i < cl {
+                    let pty = if i < g_fn_pcount[fi] { g_fnp_ty[ps + i] } else { TY_I64 }
+                    w_emit_expr(buf, g_ch[co + i], if pty == TY_F64 { 1 } else { 0 })
+                    i += 1
+                }
+                buf.push(16); w_uleb(buf, fi) // call fi
+                if g_fn_ret[fi] == TY_UNIT { buf.push(66); w_sleb(buf, 0) }
+                return
+            }
+        }
+        buf.push(66); w_sleb(buf, 0); return
+    }
+    // `mem.store32(addr, val)` / `mem.load32(addr)` / `mem.store8` / `mem.load8` / `str.byte_at`!
+    if k == NK_MCALL {
+        let recv = g_na[node]; let moff = g_nb[node]; let mlen = g_nc[node]
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        if g_nk[recv] == NK_IDENT && slice_eq_str(g_na[recv], g_nb[recv], "mem") != 0 {
+            if slice_eq_str(moff, mlen, "store32") != 0 && cl >= 2 {
+                w_emit_expr(buf, g_ch[co], 0); buf.push(167) // i32.wrap_i64 (0xA7)
+                w_emit_expr(buf, g_ch[co + 1], 0)
+                buf.push(62); buf.push(2); buf.push(0) // i64.store32 align=2 off=0 (0x3E)
+                buf.push(66); w_sleb(buf, 0); return
+            }
+            if slice_eq_str(moff, mlen, "load32") != 0 && cl >= 1 {
+                w_emit_expr(buf, g_ch[co], 0); buf.push(167)
+                buf.push(53); buf.push(2); buf.push(0) // i64.load32_u (0x35)
+                return
+            }
+            if slice_eq_str(moff, mlen, "store8") != 0 && cl >= 2 {
+                w_emit_expr(buf, g_ch[co], 0); buf.push(167)
+                w_emit_expr(buf, g_ch[co + 1], 0)
+                buf.push(60); buf.push(0); buf.push(0) // i64.store8 (0x3C)
+                buf.push(66); w_sleb(buf, 0); return
+            }
+            if slice_eq_str(moff, mlen, "load8") != 0 && cl >= 1 {
+                w_emit_expr(buf, g_ch[co], 0); buf.push(167)
+                buf.push(49); buf.push(0); buf.push(0) // i64.load8_u (0x31)
+                return
+            }
+        }
+        buf.push(66); w_sleb(buf, 0); return
+    }
+    buf.push(66); w_sleb(buf, 0)
+}
+
+pub fn w_collect_all_strings(node: i64) {
+    if node <= 0 { return }
+    let k = g_nk[node]
+    if k == NK_STR { let _ = intern_lit(g_na[node], g_nb[node]); return }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { w_collect_all_strings(g_ch[co + i]); i += 1 }
+        w_collect_all_strings(g_na[node]); return
+    }
+    if k == NK_LET { w_collect_all_strings(g_nd[node]); return }
+    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_LOOP { w_collect_all_strings(g_na[node]); return }
+    if k == NK_IF { w_collect_all_strings(g_na[node]); w_collect_all_strings(g_nb[node]); w_collect_all_strings(g_nc[node]); return }
+    if k == NK_WHILE { w_collect_all_strings(g_na[node]); w_collect_all_strings(g_nb[node]); return }
+    if k == NK_CALL || k == NK_MCALL {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { w_collect_all_strings(g_ch[co + i]); i += 1 }
+    }
+}
+
+pub fn emit_wasm32_bytes() -> Bytes {
+    g_lit_off.clear(); g_lit_len.clear(); g_lit_rva.clear()
+    g_w_str_addrs = Vec.new()
+    var fi: i64 = 0
+    while fi < g_fn_nodes.len() { w_collect_all_strings(g_fn_body[fi]); fi += 1 }
+
+    // Layout strings in linear memory starting at 65536 (64 KiB)
+    var data_blob = Bytes.with_capacity(2048)
+    var li: i64 = 0
+    while li < g_lit_off.len() {
+        g_w_str_addrs.push(g_w_str_base + data_blob.len())
+        bytes_push_slice(data_blob, g_lit_off[li], g_lit_len[li])
+        data_blob.push(0)
+        li += 1
+    }
+
+    var out = Bytes.with_capacity(16384)
+    // Magic `\0asm` + version 1
+    out.push(0); out.push(97); out.push(115); out.push(109)
+    out.push(1); out.push(0); out.push(0); out.push(0)
+
+    // 1. Type Section (1 type per function)
+    var sec_ty = Bytes.with_capacity(256)
+    w_uleb(sec_ty, g_fn_nodes.len())
+    fi = 0
+    while fi < g_fn_nodes.len() {
+        sec_ty.push(96) // func type 0x60
+        let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+        w_uleb(sec_ty, pc)
+        var p: i64 = 0
+        while p < pc { sec_ty.push(w_valtype(g_fnp_ty[ps + p])); p += 1 }
+        if g_fn_ret[fi] == TY_UNIT { w_uleb(sec_ty, 0) }
+        else { w_uleb(sec_ty, 1); sec_ty.push(w_valtype(g_fn_ret[fi])) }
+        fi += 1
+    }
+    w_sec(out, 1, sec_ty)
+
+    // 2. Function Section
+    var sec_fn = Bytes.with_capacity(128)
+    w_uleb(sec_fn, g_fn_nodes.len())
+    fi = 0
+    while fi < g_fn_nodes.len() { w_uleb(sec_fn, fi); fi += 1 }
+    w_sec(out, 3, sec_fn)
+
+    // 3. Memory Section (16 pages = 1 MiB, ample for 480x240 RGBA framebuffer at 524288!)
+    var sec_mem = Bytes.new()
+    w_uleb(sec_mem, 1); sec_mem.push(0); w_uleb(sec_mem, 16)
+    w_sec(out, 5, sec_mem)
+
+    // 4. Global Section
+    if g_glob_off.len() > 0 {
+        var sec_gl = Bytes.with_capacity(256)
+        w_uleb(sec_gl, g_glob_off.len())
+        var gi: i64 = 0
+        while gi < g_glob_off.len() {
+            sec_gl.push(126) // i64
+            sec_gl.push(1)   // mutable
+            sec_gl.push(66); w_sleb(sec_gl, g_glob_init[gi])
+            sec_gl.push(11)  // end
+            gi += 1
+        }
+        w_sec(out, 6, sec_gl)
+    }
+
+    // 5. Export Section (`memory` + all `pub fn` & `main`)
+    var exp_cnt: i64 = 1
+    fi = 0
+    while fi < g_fn_nodes.len() {
+        if g_fn_is_pub[fi] != 0 || slice_eq_str(g_fn_off[fi], g_fn_len[fi], "main") != 0 { exp_cnt += 1 }
+        fi += 1
+    }
+    var sec_ex = Bytes.with_capacity(256)
+    w_uleb(sec_ex, exp_cnt)
+    w_uleb(sec_ex, 6); bytes_push_str(sec_ex, "memory"); sec_ex.push(2); w_uleb(sec_ex, 0)
+    fi = 0
+    while fi < g_fn_nodes.len() {
+        if g_fn_is_pub[fi] != 0 || slice_eq_str(g_fn_off[fi], g_fn_len[fi], "main") != 0 {
+            w_uleb(sec_ex, g_fn_len[fi])
+            bytes_push_slice(sec_ex, g_fn_off[fi], g_fn_len[fi])
+            sec_ex.push(0); w_uleb(sec_ex, fi)
+        }
+        fi += 1
+    }
+    w_sec(out, 7, sec_ex)
+
+    // 6. Code Section
+    var sec_cd = Bytes.with_capacity(8192)
+    w_uleb(sec_cd, g_fn_nodes.len())
+    fi = 0
+    while fi < g_fn_nodes.len() {
+        g_w_loff = Vec.new(); g_w_llen = Vec.new(); g_w_lty = Vec.new()
+        g_w_blk_depth = 0; g_w_loop_brk_d = Vec.new(); g_w_loop_cont_d = Vec.new()
+        let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+        var p: i64 = 0
+        while p < pc { let _ = w_add_local(g_fnp_off[ps + p], g_fnp_len[ps + p], g_fnp_ty[ps + p]); p += 1 }
+        w_collect_locals(g_fn_body[fi])
+
+        var fbuf = Bytes.with_capacity(512)
+        let extra = g_w_loff.len() - pc
+        w_uleb(fbuf, extra)
+        var ei = pc
+        while ei < g_w_loff.len() {
+            w_uleb(fbuf, 1); fbuf.push(w_valtype(g_w_lty[ei]))
+            ei += 1
+        }
+        let rf = if g_fn_ret[fi] == TY_F64 { 1 } else { 0 }
+        w_emit_expr(fbuf, g_fn_body[fi], rf)
+        if g_fn_ret[fi] == TY_UNIT { fbuf.push(26) } // drop
+        fbuf.push(11) // end
+        w_uleb(sec_cd, fbuf.len())
+        var b: i64 = 0
+        while b < fbuf.len() { sec_cd.push(fbuf[b]); b += 1 }
+        fi += 1
+    }
+    w_sec(out, 10, sec_cd)
+
+    // 7. Data Section (strings at offset 65536)
+    if data_blob.len() > 0 {
+        var sec_dt = Bytes.with_capacity(data_blob.len() + 32)
+        w_uleb(sec_dt, 1) // 1 active segment
+        sec_dt.push(0)    // memidx 0
+        sec_dt.push(65); w_sleb(sec_dt, g_w_str_base); sec_dt.push(11) // i32.const base; end
+        w_uleb(sec_dt, data_blob.len())
+        var b: i64 = 0
+        while b < data_blob.len() { sec_dt.push(data_blob[b]); b += 1 }
+        w_sec(out, 11, sec_dt)
+    }
+    out
+}
+
+// ===========================================================================
+// Built-in Pure-Aether Wasm32 Spec Interpreter VM (`aether wasm-run <file.wasm> <fn> [args...]`)
+// ===========================================================================
+static mut g_vm_bin: Bytes = 0
+static mut g_vm_pos: i64 = 0
+static mut g_vm_mem: Bytes = 0
+static mut g_vm_globs: Vec[i64] = 0
+static mut g_vm_fn_off: Vec[i64] = 0
+static mut g_vm_fn_end: Vec[i64] = 0
+static mut g_vm_fn_pcnt: Vec[i64] = 0
+static mut g_vm_fn_rcnt: Vec[i64] = 0
+static mut g_vm_exp_off: Vec[i64] = 0
+static mut g_vm_exp_len: Vec[i64] = 0
+static mut g_vm_exp_idx: Vec[i64] = 0
+
+pub fn vm_uleb() -> i64 {
+    var r: i64 = 0; var sh: i64 = 0
+    while g_vm_pos < g_vm_bin.len() {
+        let b = g_vm_bin[g_vm_pos]; g_vm_pos += 1
+        r = r | ((b & 127) << sh)
+        if (b & 128) == 0 { break }
+        sh += 7
+    }
+    r
+}
+
+pub fn vm_sleb() -> i64 {
+    var r: i64 = 0; var sh: i64 = 0
+    while g_vm_pos < g_vm_bin.len() {
+        let b = g_vm_bin[g_vm_pos]; g_vm_pos += 1
+        r = r | ((b & 127) << sh)
+        sh += 7
+        if (b & 128) == 0 {
+            if sh < 64 && (b & 64) != 0 { r = r | ((-1) << sh) }
+            break
+        }
+    }
+    r
+}
+
+pub fn vm_skip_to_end(start: i64, end: i64, stop_on_else: i64) -> i64 {
+    var p = start; var d: i64 = 0
+    while p < end {
+        let op = g_vm_bin[p]; p += 1
+        if op == 2 || op == 3 || op == 4 { d += 1; p += 1 }
+        else if op == 5 && d == 0 && stop_on_else != 0 { return p }
+        else if op == 11 { if d == 0 { return p }; d -= 1 }
+        else if op == 12 || op == 13 || op == 16 || op == 32 || op == 33 || op == 34 || op == 35 || op == 36 {
+            g_vm_pos = p; let _ = vm_uleb(); p = g_vm_pos
+        } else if op == 65 || op == 66 {
+            g_vm_pos = p; let _ = vm_sleb(); p = g_vm_pos
+        } else if op == 68 { p += 8 }
+        else if op == 49 || op == 53 || op == 60 || op == 62 {
+            g_vm_pos = p; let _ = vm_uleb(); let _ = vm_uleb(); p = g_vm_pos
+        }
+    }
+    end
+}
+
+pub fn vm_exec_fn(fi: i64, args: Vec[i64]) -> i64 {
+    var locals: Vec[i64] = Vec.new()
+    var i: i64 = 0
+    while i < args.len() { locals.push(args[i]); i += 1 }
+    g_vm_pos = g_vm_fn_off[fi]
+    let end = g_vm_fn_end[fi]
+    let decls = vm_uleb()
+    i = 0
+    while i < decls {
+        let cnt = vm_uleb(); let _ = g_vm_bin[g_vm_pos]; g_vm_pos += 1
+        var k: i64 = 0
+        while k < cnt { locals.push(0); k += 1 }
+        i += 1
+    }
+    var stk: Vec[i64] = Vec.new()
+    var ctrl_kind: Vec[i64] = Vec.new() // 2=block, 3=loop, 4=if
+    var ctrl_start: Vec[i64] = Vec.new()
+    var ctrl_end: Vec[i64] = Vec.new()
+    var p = g_vm_pos
+
+    while p < end {
+        let op = g_vm_bin[p]; p += 1
+        if op == 1 { continue } // nop
+        if op == 2 || op == 3 {
+            let _ = g_vm_bin[p]; p += 1
+            let bend = vm_skip_to_end(p, end, 0)
+            ctrl_kind.push(op); ctrl_start.push(p); ctrl_end.push(bend); continue
+        }
+        if op == 4 {
+            let _ = g_vm_bin[p]; p += 1
+            let cond = stk.pop()
+            let else_p = vm_skip_to_end(p, end, 1)
+            let end_p = vm_skip_to_end(p, end, 0)
+            ctrl_kind.push(4); ctrl_start.push(p); ctrl_end.push(end_p)
+            if cond == 0 { p = else_p }
+            continue
+        }
+        if op == 5 {
+            if ctrl_end.len() > 0 { p = ctrl_end[ctrl_end.len() - 1] }
+            if ctrl_kind.len() > 0 { let _ = ctrl_kind.pop(); let _ = ctrl_start.pop(); let _ = ctrl_end.pop() }
+            continue
+        }
+        if op == 11 {
+            if ctrl_kind.len() > 0 { let _ = ctrl_kind.pop(); let _ = ctrl_start.pop(); let _ = ctrl_end.pop() }
+            continue
+        }
+        if op == 12 || op == 13 {
+            g_vm_pos = p; let lbl = vm_uleb(); p = g_vm_pos
+            var do_take: i64 = 1
+            if op == 13 { do_take = if stk.pop() != 0 { 1 } else { 0 } }
+            if do_take != 0 {
+                let target_idx = ctrl_kind.len() - 1 - lbl
+                if target_idx < 0 { break }
+                let tk = ctrl_kind[target_idx]
+                let ts = ctrl_start[target_idx]; let te = ctrl_end[target_idx]
+                while ctrl_kind.len() > target_idx + 1 { let _ = ctrl_kind.pop(); let _ = ctrl_start.pop(); let _ = ctrl_end.pop() }
+                if tk == 3 { p = ts }
+                else { let _ = ctrl_kind.pop(); let _ = ctrl_start.pop(); let _ = ctrl_end.pop(); p = te }
+            }
+            continue
+        }
+        if op == 15 { break } // return
+        if op == 16 {
+            g_vm_pos = p; let cfi = vm_uleb(); p = g_vm_pos
+            let pc = g_vm_fn_pcnt[cfi]
+            var cargs: Vec[i64] = Vec.new()
+            var k: i64 = 0
+            while k < pc { cargs.push(0); k += 1 }
+            k = pc - 1
+            while k >= 0 { cargs[k] = stk.pop(); k -= 1 }
+            let res = vm_exec_fn(cfi, cargs)
+            if g_vm_fn_rcnt[cfi] > 0 { stk.push(res) }
+            continue
+        }
+        if op == 26 { let _ = stk.pop(); continue }
+        if op == 32 { g_vm_pos = p; let li = vm_uleb(); p = g_vm_pos; stk.push(locals[li]); continue }
+        if op == 33 { g_vm_pos = p; let li = vm_uleb(); p = g_vm_pos; locals[li] = stk.pop(); continue }
+        if op == 35 { g_vm_pos = p; let gi = vm_uleb(); p = g_vm_pos; stk.push(g_vm_globs[gi]); continue }
+        if op == 36 { g_vm_pos = p; let gi = vm_uleb(); p = g_vm_pos; g_vm_globs[gi] = stk.pop(); continue }
+        if op == 65 || op == 66 { g_vm_pos = p; stk.push(vm_sleb()); p = g_vm_pos; continue }
+        if op == 68 {
+            var bits: i64 = 0; var bi: i64 = 0
+            while bi < 8 { bits = bits | (g_vm_bin[p + bi] << (bi * 8)); bi += 1 }
+            p += 8; stk.push(bits); continue
+        }
+        if op == 80 { stk.push(if stk.pop() == 0 { 1 } else { 0 }); continue }
+        if op == 81 { let b = stk.pop(); let a = stk.pop(); stk.push(if a == b { 1 } else { 0 }); continue }
+        if op == 82 { let b = stk.pop(); let a = stk.pop(); stk.push(if a != b { 1 } else { 0 }); continue }
+        if op == 83 { let b = stk.pop(); let a = stk.pop(); stk.push(if a < b { 1 } else { 0 }); continue }
+        if op == 85 { let b = stk.pop(); let a = stk.pop(); stk.push(if a > b { 1 } else { 0 }); continue }
+        if op == 87 { let b = stk.pop(); let a = stk.pop(); stk.push(if a <= b { 1 } else { 0 }); continue }
+        if op == 89 { let b = stk.pop(); let a = stk.pop(); stk.push(if a >= b { 1 } else { 0 }); continue }
+        if op == 113 { let b = stk.pop(); let a = stk.pop(); stk.push(a & b); continue }
+        if op == 114 { let b = stk.pop(); let a = stk.pop(); stk.push(a | b); continue }
+        if op == 124 { let b = stk.pop(); let a = stk.pop(); stk.push(a + b); continue }
+        if op == 125 { let b = stk.pop(); let a = stk.pop(); stk.push(a - b); continue }
+        if op == 126 { let b = stk.pop(); let a = stk.pop(); stk.push(a * b); continue }
+        if op == 127 { let b = stk.pop(); let a = stk.pop(); stk.push(a / b); continue }
+        if op == 129 { let b = stk.pop(); let a = stk.pop(); stk.push(a % b); continue }
+        if op == 131 { let b = stk.pop(); let a = stk.pop(); stk.push(a & b); continue }
+        if op == 132 { let b = stk.pop(); let a = stk.pop(); stk.push(a | b); continue }
+        if op == 133 { let b = stk.pop(); let a = stk.pop(); stk.push(a ^ b); continue }
+        if op == 134 { let b = stk.pop(); let a = stk.pop(); stk.push(a << (b & 63)); continue }
+        if op == 135 { let b = stk.pop(); let a = stk.pop(); stk.push(a >> (b & 63)); continue }
+        if op == 167 || op == 173 || op == 189 || op == 191 { continue }
+        if op == 62 {
+            g_vm_pos = p; let _ = vm_uleb(); let off = vm_uleb(); p = g_vm_pos
+            let val = stk.pop(); let addr = stk.pop() + off
+            if addr >= 0 && addr + 4 <= g_vm_mem.len() { bytes_patch_u32(g_vm_mem, addr, val) }
+            continue
+        }
+        if op == 53 {
+            g_vm_pos = p; let _ = vm_uleb(); let off = vm_uleb(); p = g_vm_pos
+            let addr = stk.pop() + off
+            let v = g_vm_mem[addr] | (g_vm_mem[addr + 1] << 8) | (g_vm_mem[addr + 2] << 16) | (g_vm_mem[addr + 3] << 24)
+            stk.push(v); continue
+        }
+    }
+    if stk.len() > 0 { stk[stk.len() - 1] } else { 0 }
+}
+
+pub fn wasm_run_file(path: str, fn_name: str, args: Vec[i64]) -> i64 {
+    g_vm_bin = fs.read_bytes(path)
+    g_vm_pos = 8 // skip \0asm + version
+    g_vm_mem = Bytes.zeroed(1048576)
+    g_vm_globs = Vec.new()
+    g_vm_fn_off = Vec.new(); g_vm_fn_end = Vec.new()
+    g_vm_fn_pcnt = Vec.new(); g_vm_fn_rcnt = Vec.new()
+    g_vm_exp_off = Vec.new(); g_vm_exp_len = Vec.new(); g_vm_exp_idx = Vec.new()
+    var ty_pcnt: Vec[i64] = Vec.new()
+    var ty_rcnt: Vec[i64] = Vec.new()
+
+    while g_vm_pos < g_vm_bin.len() {
+        let sid = g_vm_bin[g_vm_pos]; g_vm_pos += 1
+        let slen = vm_uleb()
+        let send = g_vm_pos + slen
+        if sid == 1 {
+            let n = vm_uleb(); var i: i64 = 0
+            while i < n {
+                g_vm_pos += 1 // 0x60
+                let pc = vm_uleb(); g_vm_pos += pc
+                let rc = vm_uleb(); g_vm_pos += rc
+                ty_pcnt.push(pc); ty_rcnt.push(rc); i += 1
+            }
+        } else if sid == 3 {
+            let n = vm_uleb(); var i: i64 = 0
+            while i < n {
+                let ti = vm_uleb()
+                g_vm_fn_pcnt.push(ty_pcnt[ti]); g_vm_fn_rcnt.push(ty_rcnt[ti]); i += 1
+            }
+        } else if sid == 6 {
+            let n = vm_uleb(); var i: i64 = 0
+            while i < n {
+                g_vm_pos += 2 // valtype, mut
+                let op = g_vm_bin[g_vm_pos]; g_vm_pos += 1
+                var v: i64 = 0
+                if op == 65 || op == 66 { v = vm_sleb() }
+                g_vm_pos += 1 // end
+                g_vm_globs.push(v); i += 1
+            }
+        } else if sid == 7 {
+            let n = vm_uleb(); var i: i64 = 0
+            while i < n {
+                let nlen = vm_uleb()
+                let noff = g_vm_pos; g_vm_pos += nlen
+                let ek = g_vm_bin[g_vm_pos]; g_vm_pos += 1
+                let eidx = vm_uleb()
+                if ek == 0 { g_vm_exp_off.push(noff); g_vm_exp_len.push(nlen); g_vm_exp_idx.push(eidx) }
+                i += 1
+            }
+        } else if sid == 10 {
+            let n = vm_uleb(); var i: i64 = 0
+            while i < n {
+                let blen = vm_uleb()
+                g_vm_fn_off.push(g_vm_pos); g_vm_fn_end.push(g_vm_pos + blen)
+                g_vm_pos += blen; i += 1
+            }
+        } else if sid == 11 {
+            let n = vm_uleb(); var i: i64 = 0
+            while i < n {
+                g_vm_pos += 2 // memidx, i32.const
+                let addr = vm_sleb(); g_vm_pos += 1 // end
+                let dlen = vm_uleb()
+                var k: i64 = 0
+                while k < dlen { g_vm_mem[addr + k] = g_vm_bin[g_vm_pos + k]; k += 1 }
+                g_vm_pos += dlen; i += 1
+            }
+        }
+        g_vm_pos = send
+    }
+
+    var target_fi: i64 = -1
+    var i: i64 = 0
+    while i < g_vm_exp_idx.len() {
+        let eo = g_vm_exp_off[i]; let el = g_vm_exp_len[i]
+        var ok: i64 = 1
+        var k: i64 = 0
+        while k < el {
+            if g_vm_bin[eo + k] != str.byte_at(fn_name, k) { ok = 0; break }
+            k += 1
+        }
+        if ok != 0 && str.byte_at(fn_name, el) == 0 { target_fi = g_vm_exp_idx[i]; break }
+        i += 1
+    }
+    if target_fi < 0 { return 0 }
+    vm_exec_fn(target_fi, args)
+}

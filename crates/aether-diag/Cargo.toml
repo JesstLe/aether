@@ -1,6 +1,0 @@
-[package]
-name = "aether-diag"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]

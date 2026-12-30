@@ -1,0 +1,319 @@
+// compiler/lexer.ae — Complete Pure-Aether Lexer (Newline-Aware, Exact IEEE-754 f64, Escapes, f-Strings)
+
+pub fn is_alpha(c: i64) -> i64 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 { 1 } else { 0 }
+}
+
+pub fn is_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { 1 } else { 0 }
+}
+
+pub fn is_hexdigit(c: i64) -> i64 {
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) { 1 } else { 0 }
+}
+
+pub fn hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    c - 87
+}
+
+pub fn is_alnum(c: i64) -> i64 {
+    if is_alpha(c) != 0 || is_digit(c) != 0 { 1 } else { 0 }
+}
+
+pub fn push_tok(k: i64, off: i64, len: i64, val: i64, nl: i64) {
+    g_tk_k.push(k)
+    g_tk_off.push(off)
+    g_tk_len.push(len)
+    g_tk_val.push(val)
+    g_tk_nl.push(nl)
+}
+
+// Parse IEEE-754 double literal purely in Aether f64 arithmetic (ZERO strtod!)
+pub fn parse_f64_bits(start: i64, end: i64) -> i64 {
+    var i = start
+    var int_part: f64 = 0.0
+    while i < end {
+        let c = g_sbuf[i]
+        if c == 95 { i += 1; continue }
+        if c < 48 || c > 57 { break }
+        int_part = int_part * 10.0 + ((c - 48) as f64)
+        i += 1
+    }
+    var frac_part: f64 = 0.0
+    var frac_div: f64 = 1.0
+    if i < end && g_sbuf[i] == 46 {
+        i += 1
+        while i < end {
+            let c = g_sbuf[i]
+            if c == 95 { i += 1; continue }
+            if c < 48 || c > 57 { break }
+            frac_part = frac_part * 10.0 + ((c - 48) as f64)
+            frac_div = frac_div * 10.0
+            i += 1
+        }
+    }
+    var res: f64 = int_part + frac_part / frac_div
+    if i < end && (g_sbuf[i] == 101 || g_sbuf[i] == 69) {
+        i += 1
+        var neg_exp: i64 = 0
+        if i < end && g_sbuf[i] == 45 { neg_exp = 1; i += 1 }
+        else if i < end && g_sbuf[i] == 43 { i += 1 }
+        var exp_v: i64 = 0
+        while i < end && is_digit(g_sbuf[i]) != 0 {
+            exp_v = exp_v * 10 + (g_sbuf[i] - 48)
+            i += 1
+        }
+        var p10: f64 = 1.0
+        var k: i64 = 0
+        while k < exp_v {
+            p10 = p10 * 10.0
+            k += 1
+        }
+        if neg_exp != 0 { res = res / p10 } else { res = res * p10 }
+    }
+    sys.f64_to_bits(res)
+}
+
+// Lex range [src_start, src_end) of g_sbuf, appending onto g_tk_* and setting g_tpos = token start
+pub fn lex_range(src_start: i64, src_end: i64) {
+    g_tpos = g_tk_k.len()
+
+    var i = src_start
+    var saw_nl: i64 = 0
+    while i < src_end {
+        let c = g_sbuf[i]
+        // Whitespace
+        if c == 32 || c == 9 || c == 13 {
+            i += 1
+            continue
+        }
+        if c == 10 {
+            saw_nl = 1
+            i += 1
+            continue
+        }
+        // Line comment `//`
+        if c == 47 && i + 1 < src_end && g_sbuf[i + 1] == 47 {
+            i += 2
+            while i < src_end && g_sbuf[i] != 10 { i += 1 }
+            continue
+        }
+        // Block comment `/* ... */` (nestable)
+        if c == 47 && i + 1 < src_end && g_sbuf[i + 1] == 42 {
+            i += 2
+            var depth: i64 = 1
+            while i + 1 < src_end && depth > 0 {
+                if g_sbuf[i] == 10 { saw_nl = 1 }
+                if g_sbuf[i] == 47 && g_sbuf[i + 1] == 42 { depth += 1; i += 2 }
+                else if g_sbuf[i] == 42 && g_sbuf[i + 1] == 47 { depth -= 1; i += 2 }
+                else { i += 1 }
+            }
+            continue
+        }
+
+        let nl = saw_nl
+        saw_nl = 0
+
+        // f-string: f"..."
+        if c == 102 && i + 1 < src_end && g_sbuf[i + 1] == 34 {
+            i += 2
+            let st = g_sbuf.len()
+            while i < src_end && g_sbuf[i] != 34 {
+                if g_sbuf[i] == 92 && i + 1 < src_end {
+                    let e = g_sbuf[i + 1]
+                    if e == 110 { g_sbuf.push(10) }
+                    else if e == 114 { g_sbuf.push(13) }
+                    else if e == 116 { g_sbuf.push(9) }
+                    else if e == 48 { g_sbuf.push(0) }
+                    else { g_sbuf.push(e) }
+                    i += 2
+                } else {
+                    g_sbuf.push(g_sbuf[i])
+                    i += 1
+                }
+            }
+            let slen = g_sbuf.len() - st
+            if i < src_end { i += 1 }
+            push_tok(TK_FSTR, st, slen, 0, nl)
+            continue
+        }
+
+        // Identifiers & Keywords
+        if is_alpha(c) != 0 {
+            let st = i
+            while i < src_end && is_alnum(g_sbuf[i]) != 0 { i += 1 }
+            push_tok(TK_IDENT, st, i - st, 0, nl)
+            continue
+        }
+
+        // Numbers: hex 0x, bin 0b, oct 0o, decimal int, or f64 float
+        if is_digit(c) != 0 {
+            let st = i
+            if c == 48 && i + 1 < src_end && (g_sbuf[i + 1] == 120 || g_sbuf[i + 1] == 88) {
+                i += 2
+                var v: i64 = 0
+                while i < src_end && (is_hexdigit(g_sbuf[i]) != 0 || g_sbuf[i] == 95) {
+                    if g_sbuf[i] != 95 { v = (v << 4) | hex_val(g_sbuf[i]) }
+                    i += 1
+                }
+                push_tok(TK_INT, st, i - st, v, nl)
+                continue
+            }
+            if c == 48 && i + 1 < src_end && (g_sbuf[i + 1] == 98 || g_sbuf[i + 1] == 66) {
+                i += 2
+                var v: i64 = 0
+                while i < src_end && (g_sbuf[i] == 48 || g_sbuf[i] == 49 || g_sbuf[i] == 95) {
+                    if g_sbuf[i] != 95 { v = (v << 1) | (g_sbuf[i] - 48) }
+                    i += 1
+                }
+                push_tok(TK_INT, st, i - st, v, nl)
+                continue
+            }
+            if c == 48 && i + 1 < src_end && (g_sbuf[i + 1] == 111 || g_sbuf[i + 1] == 79) {
+                i += 2
+                var v: i64 = 0
+                while i < src_end && ((g_sbuf[i] >= 48 && g_sbuf[i] <= 55) || g_sbuf[i] == 95) {
+                    if g_sbuf[i] != 95 { v = (v << 3) | (g_sbuf[i] - 48) }
+                    i += 1
+                }
+                push_tok(TK_INT, st, i - st, v, nl)
+                continue
+            }
+            var v: i64 = 0
+            while i < src_end && (is_digit(g_sbuf[i]) != 0 || g_sbuf[i] == 95) {
+                if g_sbuf[i] != 95 { v = v * 10 + (g_sbuf[i] - 48) }
+                i += 1
+            }
+            var is_fl: i64 = 0
+            if i + 1 < src_end && g_sbuf[i] == 46 && is_digit(g_sbuf[i + 1]) != 0 {
+                is_fl = 1
+                i += 1
+                while i < src_end && (is_digit(g_sbuf[i]) != 0 || g_sbuf[i] == 95) { i += 1 }
+            }
+            if i < src_end && (g_sbuf[i] == 101 || g_sbuf[i] == 69) {
+                is_fl = 1
+                i += 1
+                if i < src_end && (g_sbuf[i] == 43 || g_sbuf[i] == 45) { i += 1 }
+                while i < src_end && is_digit(g_sbuf[i]) != 0 { i += 1 }
+            }
+            if is_fl != 0 {
+                let bits = parse_f64_bits(st, i)
+                push_tok(TK_FLOAT, st, i - st, bits, nl)
+            } else {
+                push_tok(TK_INT, st, i - st, v, nl)
+            }
+            continue
+        }
+
+        // String literal `"..."` (decoded into end of g_sbuf so escapes are exact!)
+        if c == 34 {
+            let raw_start = i
+            i += 1
+            let st = g_sbuf.len()
+            while i < src_end && g_sbuf[i] != 34 {
+                if g_sbuf[i] == 92 && i + 1 < src_end {
+                    let e = g_sbuf[i + 1]
+                    if e == 110 { g_sbuf.push(10) }
+                    else if e == 114 { g_sbuf.push(13) }
+                    else if e == 116 { g_sbuf.push(9) }
+                    else if e == 48 { g_sbuf.push(0) }
+                    else if e == 92 { g_sbuf.push(92) }
+                    else if e == 34 { g_sbuf.push(34) }
+                    else { g_sbuf.push(e) }
+                    i += 2
+                } else {
+                    g_sbuf.push(g_sbuf[i])
+                    i += 1
+                }
+            }
+            let slen = g_sbuf.len() - st
+            if i < src_end { i += 1 }
+            push_tok(TK_STR, st, slen, raw_start, nl)
+            continue
+        }
+
+        // Char literal `'a'`
+        if c == 39 {
+            let st = i
+            i += 1
+            var ch: i64 = 0
+            if i < src_end && g_sbuf[i] == 92 && i + 1 < src_end {
+                let e = g_sbuf[i + 1]
+                if e == 110 { ch = 10 }
+                else if e == 114 { ch = 13 }
+                else if e == 116 { ch = 9 }
+                else if e == 48 { ch = 0 }
+                else { ch = e }
+                i += 2
+            } else if i < src_end {
+                ch = g_sbuf[i]
+                i += 1
+            }
+            if i < src_end && g_sbuf[i] == 39 { i += 1 }
+            push_tok(TK_INT, st, i - st, ch, nl)
+            continue
+        }
+
+        // 3-char & 2-char operators
+        let c1 = if i + 1 < src_end { g_sbuf[i + 1] } else { 0 }
+        let c2 = if i + 2 < src_end { g_sbuf[i + 2] } else { 0 }
+        if c == 46 && c1 == 46 && c2 == 61 { push_tok(TK_DOTDOTEQ, i, 3, 0, nl); i += 3; continue }
+        if c == 60 && c1 == 60 && c2 == 61 { push_tok(TK_SHLEQ, i, 3, 0, nl); i += 3; continue }
+        if c == 62 && c1 == 62 && c2 == 61 { push_tok(TK_SHREQ, i, 3, 0, nl); i += 3; continue }
+
+        if c == 46 && c1 == 46 { push_tok(TK_DOTDOT, i, 2, 0, nl); i += 2; continue }
+        if c == 58 && c1 == 58 { push_tok(TK_COLON2, i, 2, 0, nl); i += 2; continue }
+        if c == 45 && c1 == 62 { push_tok(TK_ARROW, i, 2, 0, nl); i += 2; continue }
+        if c == 61 && c1 == 62 { push_tok(TK_FATARROW, i, 2, 0, nl); i += 2; continue }
+        if c == 124 && c1 == 62 { push_tok(TK_PIPEGT, i, 2, 0, nl); i += 2; continue }
+        if c == 61 && c1 == 61 { push_tok(TK_EQEQ, i, 2, 0, nl); i += 2; continue }
+        if c == 33 && c1 == 61 { push_tok(TK_NEQ, i, 2, 0, nl); i += 2; continue }
+        if c == 60 && c1 == 61 { push_tok(TK_LE, i, 2, 0, nl); i += 2; continue }
+        if c == 62 && c1 == 61 { push_tok(TK_GE, i, 2, 0, nl); i += 2; continue }
+        if c == 60 && c1 == 60 { push_tok(TK_SHL, i, 2, 0, nl); i += 2; continue }
+        if c == 62 && c1 == 62 { push_tok(TK_SHR, i, 2, 0, nl); i += 2; continue }
+        if c == 38 && c1 == 38 { push_tok(TK_ANDAND, i, 2, 0, nl); i += 2; continue }
+        if c == 124 && c1 == 124 { push_tok(TK_OROR, i, 2, 0, nl); i += 2; continue }
+        if c == 43 && c1 == 61 { push_tok(TK_PLUSEQ, i, 2, 0, nl); i += 2; continue }
+        if c == 45 && c1 == 61 { push_tok(TK_MINUSEQ, i, 2, 0, nl); i += 2; continue }
+        if c == 42 && c1 == 61 { push_tok(TK_STAREQ, i, 2, 0, nl); i += 2; continue }
+        if c == 47 && c1 == 61 { push_tok(TK_SLASHEQ, i, 2, 0, nl); i += 2; continue }
+        if c == 37 && c1 == 61 { push_tok(TK_PCTEQ, i, 2, 0, nl); i += 2; continue }
+        if c == 38 && c1 == 61 { push_tok(TK_AMPEQ, i, 2, 0, nl); i += 2; continue }
+        if c == 124 && c1 == 61 { push_tok(TK_PIPEEQ, i, 2, 0, nl); i += 2; continue }
+        if c == 94 && c1 == 61 { push_tok(TK_CARETEQ, i, 2, 0, nl); i += 2; continue }
+
+        // Single-char punctuation & operators
+        if c == 40 { push_tok(TK_LPAREN, i, 1, 0, nl) }
+        else if c == 41 { push_tok(TK_RPAREN, i, 1, 0, nl) }
+        else if c == 123 { push_tok(TK_LBRACE, i, 1, 0, nl) }
+        else if c == 125 { push_tok(TK_RBRACE, i, 1, 0, nl) }
+        else if c == 91 { push_tok(TK_LBRACK, i, 1, 0, nl) }
+        else if c == 93 { push_tok(TK_RBRACK, i, 1, 0, nl) }
+        else if c == 44 { push_tok(TK_COMMA, i, 1, 0, nl) }
+        else if c == 59 { push_tok(TK_SEMI, i, 1, 0, nl) }
+        else if c == 58 { push_tok(TK_COLON, i, 1, 0, nl) }
+        else if c == 46 { push_tok(TK_DOT, i, 1, 0, nl) }
+        else if c == 63 { push_tok(TK_QUESTION, i, 1, 0, nl) }
+        else if c == 126 { push_tok(TK_TILDE, i, 1, 0, nl) }
+        else if c == 43 { push_tok(TK_PLUS, i, 1, 0, nl) }
+        else if c == 45 { push_tok(TK_MINUS, i, 1, 0, nl) }
+        else if c == 42 { push_tok(TK_STAR, i, 1, 0, nl) }
+        else if c == 47 { push_tok(TK_SLASH, i, 1, 0, nl) }
+        else if c == 37 { push_tok(TK_PCT, i, 1, 0, nl) }
+        else if c == 38 { push_tok(TK_AMP, i, 1, 0, nl) }
+        else if c == 124 { push_tok(TK_PIPE, i, 1, 0, nl) }
+        else if c == 94 { push_tok(TK_CARET, i, 1, 0, nl) }
+        else if c == 33 { push_tok(TK_BANG, i, 1, 0, nl) }
+        else if c == 61 { push_tok(TK_EQ, i, 1, 0, nl) }
+        else if c == 60 { push_tok(TK_LT, i, 1, 0, nl) }
+        else if c == 62 { push_tok(TK_GT, i, 1, 0, nl) }
+        else {
+            emit_diag("E0101", "unexpected character in lexer", i, 0, 0, 0, 0)
+        }
+        i += 1
+    }
+    push_tok(TK_EOF, src_end, 0, 0, 1)
+}

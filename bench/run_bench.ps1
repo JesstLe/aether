@@ -1,30 +1,24 @@
 ﻿# bench/run_bench.ps1 — Zero-Cheat Multi-Language Head-to-Head Benchmark Suite
-# Intel Core i5-14600K (14C/20T): Aether 1.0 (AOT + Direct x64 + Parallel) vs MSVC C /O2 vs Rust 1.98 -O vs Go 1.26
+# Intel Core i5-14600K (14C/20T): Aether 2.0 (100% Pure-Aether Self-Hosted Native x86_64+SSE2+Win32-MT, ZERO C/LLVM/MSVC!)
+#                                 vs MSVC C /O2 vs Rust 1.98 -O vs Go 1.26
 # Methodology: 1 warmup + 5 cyclic-interleaved rounds, bit-exact checksum parity across all compilers!
 $ErrorActionPreference = "Stop"
 
 $outDir = "build\bench"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-$ae = ".\target\release\aether.exe"
+$ae = ".\bin\aether.exe"
 $vcvars = "D:\DEV\VisualStudio\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 
 Write-Host "=== COMPILING BENCHMARK BINARIES & MEASURING COMPILE TIMES ===" -ForegroundColor Cyan
 
-# 1. Aether Direct x86_64 PE64 (ZERO external compiler/linker!)
+# 1. Aether 2.0 (100% Pure-Aether Direct x86_64+SSE2 PE64 — ZERO Rust, ZERO C, ZERO LLVM, ZERO linker!)
 $t0 = [System.Diagnostics.Stopwatch]::StartNew()
-& $ae build --backend=x64 bench/bench_aether.ae -o "$outDir\bench_ae_x64.exe" 2>&1 | Out-Null
+& $ae build bench/bench_aether.ae -o "$outDir\bench_ae.exe" 2>&1 | Out-Null
 $t0.Stop()
-if ($LASTEXITCODE -ne 0) { throw "Aether Direct x64 build failed!" }
-$ct_ae_x64 = [math]::Round($t0.Elapsed.TotalMilliseconds, 2)
+if ($LASTEXITCODE -ne 0) { throw "Aether build failed!" }
+$ct_ae = [math]::Round($t0.Elapsed.TotalMilliseconds, 2)
 
-# 2. Aether Optimizing AOT
-$t0 = [System.Diagnostics.Stopwatch]::StartNew()
-& $ae build --backend=aot bench/bench_aether.ae -o "$outDir\bench_ae_aot.exe" 2>&1 | Out-Null
-$t0.Stop()
-if ($LASTEXITCODE -ne 0) { throw "Aether AOT build failed!" }
-$ct_ae_aot = [math]::Round($t0.Elapsed.TotalMilliseconds, 2)
-
-# 3. MSVC C /O2 /fp:precise
+# 2. MSVC C /O2 /fp:precise
 $bat = "$outDir\build_c.cmd"
 Set-Content $bat "@echo off`r`ncall `"$vcvars`" >nul 2>&1`r`ncl /nologo /O2 /Oi /Ot /fp:precise /Fo`"$outDir\bench_c.obj`" /Fe`"$outDir\bench_c.exe`" bench\bench_c.c`r`n"
 $t0 = [System.Diagnostics.Stopwatch]::StartNew()
@@ -33,25 +27,25 @@ $t0.Stop()
 if ($LASTEXITCODE -ne 0) { throw "MSVC C build failed!" }
 $ct_c = [math]::Round($t0.Elapsed.TotalMilliseconds, 2)
 
-# 4. Rust 1.98 -C opt-level=3
+# 3. Rust 1.98 -C opt-level=3
 $t0 = [System.Diagnostics.Stopwatch]::StartNew()
 rustc -C opt-level=3 bench/bench_rs.rs -o "$outDir\bench_rs.exe" 2>&1 | Out-Null
 $t0.Stop()
 if ($LASTEXITCODE -ne 0) { throw "Rust build failed!" }
 $ct_rs = [math]::Round($t0.Elapsed.TotalMilliseconds, 2)
 
-# 5. Go 1.26
+# 4. Go 1.26
 $t0 = [System.Diagnostics.Stopwatch]::StartNew()
 go build -o "$outDir\bench_go.exe" bench/bench_go.go 2>&1 | Out-Null
 $t0.Stop()
 if ($LASTEXITCODE -ne 0) { throw "Go build failed!" }
 $ct_go = [math]::Round($t0.Elapsed.TotalMilliseconds, 2)
 
-# 6. Aether Parallel Mandelbrot
-& $ae build --backend=aot bench/bench_parallel.ae -o "$outDir\bench_par.exe" 2>&1 | Out-Null
+# 5. Aether 2.0 Native Win32 20-Thread Parallel Mandelbrot (ZERO C/LLVM!)
+& $ae build bench/bench_parallel.ae -o "$outDir\bench_par.exe" 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Aether parallel build failed!" }
 
-Write-Host ("Compile Times: Aether Direct x64 = {0} ms | Go = {1} ms | MSVC C = {2} ms | Rust = {3} ms | Aether AOT = {4} ms" -f $ct_ae_x64, $ct_go, $ct_c, $ct_rs, $ct_ae_aot) -ForegroundColor Yellow
+Write-Host ("Compile Times: Aether 2.0 (Pure-Aether Direct x64) = {0} ms | Rust = {1} ms | Go = {2} ms | MSVC C = {3} ms" -f $ct_ae, $ct_rs, $ct_go, $ct_c) -ForegroundColor Yellow
 
 function Run-One($exe, $kernel) {
     $line = (& $exe $kernel | Out-String).Trim()
@@ -64,11 +58,10 @@ $rounds = 5
 $results = @()
 
 Write-Host ""
-Write-Host "=== TRACK A — PURE SCALAR KERNELS (1 Warmup + 5 Interleaved Rounds, Bit-Exact Parity) ===" -ForegroundColor Cyan
+Write-Host "=== TRACK A — PURE SCALAR KERNELS (Pure-Aether Zero-Dep x86_64+SSE2 vs C/Rust/Go, Bit-Exact) ===" -ForegroundColor Cyan
 
 foreach ($k in $kernels) {
-    # Warmup
-    $null = Run-One "$outDir\bench_ae_aot.exe" $k
+    $null = Run-One "$outDir\bench_ae.exe" $k
     $null = Run-One "$outDir\bench_c.exe" $k
     $null = Run-One "$outDir\bench_rs.exe" $k
     $null = Run-One "$outDir\bench_go.exe" $k
@@ -76,7 +69,7 @@ foreach ($k in $kernels) {
     $t_ae = @(); $t_c = @(); $t_rs = @(); $t_go = @()
     $chk = ""
     for ($r = 0; $r -lt $rounds; $r++) {
-        $ra = Run-One "$outDir\bench_ae_aot.exe" $k
+        $ra = Run-One "$outDir\bench_ae.exe" $k
         $rc = Run-One "$outDir\bench_c.exe" $k
         $rr = Run-One "$outDir\bench_rs.exe" $k
         $rg = Run-One "$outDir\bench_go.exe" $k
@@ -102,37 +95,22 @@ foreach ($k in $kernels) {
     }
 }
 
-# Geometric means
 $geo_c = [math]::Pow(($results | ForEach-Object { $_.vs_c } | ForEach-Object -Begin { $p = 1.0 } -Process { $p *= $_ } -End { $p }), 1.0 / $results.Count)
 $geo_rs = [math]::Pow(($results | ForEach-Object { $_.vs_rust } | ForEach-Object -Begin { $p = 1.0 } -Process { $p *= $_ } -End { $p }), 1.0 / $results.Count)
 $geo_go = [math]::Pow(($results | ForEach-Object { $_.vs_go } | ForEach-Object -Begin { $p = 1.0 } -Process { $p *= $_ } -End { $p }), 1.0 / $results.Count)
-Write-Host ("  GEOMEAN      | vs C: {0:F2}x | vs Rust: {1:F2}x | vs Go: {2:F2}x (6/6 Bit-Exact Parity!)" -f $geo_c, $geo_rs, $geo_go) -ForegroundColor Green
+Write-Host ("  GEOMEAN      | vs C: {0:F2}x | vs Rust: {1:F2}x | vs Go: {2:F2}x (ZERO C/LLVM/MSVC, 6/6 Bit-Exact Parity!)" -f $geo_c, $geo_rs, $geo_go) -ForegroundColor Green
 
 Write-Host ""
-Write-Host "=== TRACK B — MULTI-CORE PARALLEL_FOR (20 Hardware Threads vs Single-Core) ===" -ForegroundColor Cyan
+Write-Host "=== TRACK B — PURE-AETHER NATIVE WIN32 20-THREAD PARALLEL_FOR (ZERO C/LLVM!) ===" -ForegroundColor Cyan
 $par_out = (& "$outDir\bench_par.exe" | Out-String).Trim()
 Write-Host "  $par_out" -ForegroundColor Green
 
-Write-Host ""
-Write-Host "=== TRACK C — ZERO-DEP DIRECT x86_64 PE64 BACKEND (NO MSVC/CLANG/LINKER!) ===" -ForegroundColor Cyan
-$x64_results = @()
-foreach ($k in $kernels) {
-    $rx = Run-One "$outDir\bench_ae_x64.exe" $k
-    $expected = ($results | Where-Object { $_.kernel -eq $k }).checksum
-    if ($rx.chk -ne $expected) {
-        throw "DIRECT x64 CHECKSUM MISMATCH on $k : X64=$($rx.chk) vs EXPECTED=$expected"
-    }
-    Write-Host ("  {0,-12} | Direct x64 PE64: {1,7:F2} ms | chk={2} (EXACT MATCH!)" -f $k, $rx.ms, $rx.chk)
-    $x64_results += [pscustomobject]@{ kernel = $k; direct_x64_ms = [math]::Round($rx.ms, 2); checksum = $rx.chk }
-}
-
-# Save JSON report
 $report = [pscustomobject]@{
     cpu = "Intel Core i5-14600K (14C/20T)"
-    compile_ms = @{ aether_direct_x64 = $ct_ae_x64; aether_aot = $ct_ae_aot; msvc_c = $ct_c; rustc = $ct_rs; go = $ct_go }
+    compiler = "Aether 2.0 (100% Pure-Aether Self-Hosted Native x86_64+SSE2+Win32-MT, ZERO Rust/C/LLVM/MSVC)"
+    compile_ms = @{ aether_pure_x64 = $ct_ae; msvc_c = $ct_c; rustc = $ct_rs; go = $ct_go }
     geomean = @{ vs_c = [math]::Round($geo_c, 3); vs_rust = [math]::Round($geo_rs, 3); vs_go = [math]::Round($geo_go, 3) }
     kernels = $results
-    direct_x64_kernels = $x64_results
     parallel_mandelbrot = $par_out
 }
 $report | ConvertTo-Json -Depth 4 | Set-Content "bench\results.json" -Encoding UTF8

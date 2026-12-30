@@ -1,0 +1,88 @@
+// compiler/jit.ae — Pure-Aether In-Process Native x86_64 JIT Engine!
+// Uses ONLY Win32 `kernel32.dll::VirtualAlloc(PAGE_EXECUTE_READWRITE)` + live IAT pointer resolution!
+// Powers `aether run --jit`, `aether test`, and `aether repl` with ZERO external toolchain!
+
+pub fn run_native_jit(entry_sym_name: str) -> i64 {
+    let text_len = g_code.len()
+    let rdata_off = align_up(text_len + 16, 16)
+
+    // 1. Build live IAT table (30 * 8 bytes) + string literals inside JIT image
+    var rdata = Bytes.with_capacity(2048)
+    let iat_rel = 0
+    var ii: i64 = 0
+    while ii < IMP_COUNT {
+        bytes_push_u64(rdata, sys.get_iat(ii))
+        ii += 1
+    }
+    var li: i64 = 0
+    while li < g_lit_off.len() {
+        g_lit_rva[li] = rdata_off + rdata.len()
+        bytes_push_slice(rdata, g_lit_off[li], g_lit_len[li])
+        rdata.push(0)
+        li += 1
+    }
+
+    // 2. Data section (globals + runtime data symbols)
+    let data_off = align_up(rdata_off + rdata.len(), 16)
+    var data = Bytes.with_capacity(9216)
+    var gi: i64 = 0
+    while gi < g_glob_off.len() {
+        g_glob_rva[gi] = data_off + data.len()
+        bytes_push_u64(data, g_glob_init[gi])
+        gi += 1
+    }
+    while (data.len() & 15) != 0 { data.push(0) }
+    var data_offs: Vec[i64] = Vec.new()
+    var di: i64 = 0
+    while di < DATA_COUNT {
+        data_offs.push(data_off + data.len())
+        let sz = data_sym_size(di)
+        var k: i64 = 0
+        while k < sz { data.push(0); k += 1 }
+        di += 1
+    }
+
+    // 3. Patch all RIP-relative relocations inside g_code (relative offsets inside contiguous RWX buffer!)
+    var ri: i64 = 0
+    while ri < g_rel_at.len() {
+        let at = g_rel_at[ri]
+        let rk = g_rel_kind[ri]
+        let idx = g_rel_idx[ri]
+        let next_pos = at + 4
+        var tgt: i64 = 0
+        if rk == RK_CALL || rk == RK_FNADDR {
+            tgt = g_sym_pos[idx]
+        } else if rk == RK_IAT {
+            tgt = rdata_off + iat_rel + idx * 8
+        } else if rk == RK_STR {
+            tgt = g_lit_rva[idx]
+        } else if rk == RK_GLOB {
+            tgt = g_glob_rva[idx]
+        } else if rk == RK_DATA {
+            tgt = data_offs[idx]
+        }
+        patch32(at, tgt - next_pos)
+        ri += 1
+    }
+
+    // 4. Allocate RWX memory via Win32 VirtualAlloc and copy code + rdata + data
+    let total = align_up(data_off + data.len(), 4096)
+    let buf = sys.virtual_alloc_rwx(total)
+    if buf == 0 {
+        emit_diag("E0902", "Native JIT VirtualAlloc failed", 0, 0, 0, 0, 0)
+        return 1
+    }
+    var k: i64 = 0
+    while k < text_len { mem.store8(buf + k, g_code[k]); k += 1 }
+    k = 0
+    while k < rdata.len() { mem.store8(buf + rdata_off + k, rdata[k]); k += 1 }
+    k = 0
+    while k < data.len() { mem.store8(buf + data_off + k, data[k]); k += 1 }
+
+    // 5. Execute entry function directly on native x86_64 CPU!
+    let esym = sym_cstr(entry_sym_name)
+    let entry_addr = buf + g_sym_pos[esym]
+    let rc = sys.call_ptr0(entry_addr)
+    sys.virtual_free(buf)
+    rc
+}

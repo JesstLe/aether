@@ -170,16 +170,16 @@ pub fn mount_app() -> i64 {
 
     let badge = ui_el("span")
     ui_class(badge, "badge")
-    ui_text(badge, "AETHER 1.0 · PURE-AETHER WASM32 DECLARATIVE UI · ZERO INNERHTML")
+    ui_text(badge, "AETHER 2.0 · 100% PURE-AETHER SELF-HOSTED (ZERO RUST/C/LLVM) · WASM32 UI")
     ui_append(hero, badge)
 
     let h1 = ui_el("h1")
-    ui_text(h1, "Aether — Provably Safe, Effectful, Zero-Dep Native Systems Language")
+    ui_text(h1, "Aether 2.0 — 100% Self-Hosted, Provably Safe, Zero-Dep Systems Language")
     ui_append(hero, h1)
 
     let sub = ui_el("p")
     ui_class(sub, "sub")
-    ui_text(sub, "Direct x86_64 PE64/ELF64/JIT (zero clang/MSVC/linker) + Wasm32 + Optimizing AOT · Executable Algebraic Effects · Reduced-Product Octagon × Congruence Verifier with Counterexamples · NLL Borrow Checker · 0-Byte Leaks · Multi-Core parallel_for · Bit-for-Bit Self-Hosted Machine-Code Fixed Point.")
+    ui_text(sub, "Entire 14-module compiler, stdlib, verifier, Wasm32+VM, Native JIT & LSP written in 100% pure Aether (ZERO Rust, ZERO C/MSVC/Clang/LLVM). Emits register-allocated x86_64+SSE2 PE64/ELF64, Win32 multi-threading, executable algebraic effects, and Octagon × Congruence proofs with bit-for-bit SHA-256 self-hosting fixed point.")
     ui_append(hero, sub)
 
     // Feature cards
@@ -188,8 +188,8 @@ pub fn mount_app() -> i64 {
     ui_append(wrap, grid)
 
     let c1 = ui_el("div"); ui_class(c1, "card"); ui_append(grid, c1)
-    let c1h = ui_el("h3"); ui_text(c1h, "Zero-Dep Native x86_64 + Self-Host"); ui_append(c1, c1h)
-    let c1p = ui_el("p"); ui_text(c1p, "Compiles directly to standalone Windows PE64 .exe, Linux ELF64, Wasm32, and in-process Native JIT in ~30-59 ms (zero MSVC/Clang/linker). Pure-Aether self-hosted compiler reaches SHA-256(Stage-2.exe) == SHA-256(Stage-3.exe)."); ui_append(c1, c1p)
+    let c1h = ui_el("h3"); ui_text(c1h, "100% Pure-Aether Native x86_64 + Fixed Point"); ui_append(c1, c1h)
+    let c1p = ui_el("p"); ui_text(c1p, "Self-rebuilds all 14 compiler modules directly into a 608 KB native PE64 binary in ~0.86s (zero Rust/C/MSVC/Clang/linker). Compiles benchmarks in ~27 ms (10-61x faster than rustc/go/cl) with SHA-256(Stage-2) == SHA-256(Stage-3)."); ui_append(c1, c1p)
 
     let c2 = ui_el("div"); ui_class(c2, "card"); ui_append(grid, c2)
     let c2h = ui_el("h3"); ui_text(c2h, "Executable Algebraic Effects"); ui_append(c2, c2h)

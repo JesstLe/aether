@@ -1,0 +1,911 @@
+// compiler/common.ae — Core Constants, Flat Arenas, Byte-Slice Utilities & Diagnostics
+// 100% Pure Aether 2.0 Self-Hosted Compiler — ZERO Rust, ZERO C, ZERO LLVM!
+
+// ===========================================================================
+// 1. Token Kinds
+// ===========================================================================
+const TK_EOF: i64       = 0
+const TK_IDENT: i64     = 1
+const TK_INT: i64       = 2
+const TK_FLOAT: i64     = 3
+const TK_STR: i64       = 4
+const TK_FSTR: i64      = 5
+const TK_CHAR: i64      = 6
+
+const TK_LPAREN: i64    = 10
+const TK_RPAREN: i64    = 11
+const TK_LBRACE: i64    = 12
+const TK_RBRACE: i64    = 13
+const TK_LBRACK: i64    = 14
+const TK_RBRACK: i64    = 15
+const TK_COMMA: i64     = 16
+const TK_SEMI: i64      = 17
+const TK_COLON: i64     = 18
+const TK_COLON2: i64    = 19
+const TK_DOT: i64       = 20
+const TK_DOTDOT: i64    = 21
+const TK_DOTDOTEQ: i64  = 22
+const TK_ARROW: i64     = 23
+const TK_FATARROW: i64  = 24
+const TK_QUESTION: i64  = 25
+const TK_TILDE: i64     = 26
+const TK_PIPEGT: i64    = 27
+
+const TK_PLUS: i64      = 30
+const TK_MINUS: i64     = 31
+const TK_STAR: i64      = 32
+const TK_SLASH: i64     = 33
+const TK_PCT: i64       = 34
+const TK_AMP: i64       = 35
+const TK_PIPE: i64      = 36
+const TK_CARET: i64     = 37
+const TK_BANG: i64      = 38
+const TK_SHL: i64       = 39
+const TK_SHR: i64       = 40
+const TK_EQ: i64        = 41
+const TK_EQEQ: i64      = 42
+const TK_NEQ: i64       = 43
+const TK_LT: i64        = 44
+const TK_LE: i64        = 45
+const TK_GT: i64        = 46
+const TK_GE: i64        = 47
+const TK_ANDAND: i64    = 48
+const TK_OROR: i64      = 49
+const TK_PLUSEQ: i64    = 50
+const TK_MINUSEQ: i64   = 51
+const TK_STAREQ: i64    = 52
+const TK_SLASHEQ: i64   = 53
+const TK_PCTEQ: i64     = 54
+const TK_AMPEQ: i64     = 55
+const TK_PIPEEQ: i64    = 56
+const TK_CARETEQ: i64   = 57
+const TK_SHLEQ: i64     = 58
+const TK_SHREQ: i64     = 59
+
+// ===========================================================================
+// 2. AST Node Kinds
+// ===========================================================================
+const NK_FN: i64         = 1
+const NK_BLOCK: i64      = 2
+const NK_LET: i64        = 3
+const NK_EXPR_STMT: i64  = 4
+const NK_ASSERT: i64     = 5
+const NK_INT: i64        = 6
+const NK_FLOAT: i64      = 7
+const NK_STR: i64        = 8
+const NK_BOOL: i64       = 9
+const NK_IDENT: i64      = 10
+const NK_UNARY: i64      = 11
+const NK_BIN: i64        = 12
+const NK_ASSIGN: i64     = 13
+const NK_CALL: i64       = 14
+const NK_MCALL: i64      = 15
+const NK_INDEX: i64      = 16
+const NK_IF: i64         = 17
+const NK_WHILE: i64      = 18
+const NK_FOR: i64        = 19
+const NK_LOOP: i64       = 20
+const NK_RETURN: i64     = 21
+const NK_BREAK: i64      = 22
+const NK_CONT: i64       = 23
+const NK_BECOME: i64     = 24
+const NK_CAST: i64       = 25
+const NK_FIELD: i64      = 26
+const NK_STRUCT_LIT: i64 = 27
+const NK_ENUM_LIT: i64   = 28
+const NK_TUPLE: i64      = 29
+const NK_ARRAY: i64      = 30
+const NK_ARR_REP: i64    = 31
+const NK_SLICE: i64      = 32
+const NK_MATCH: i64      = 33
+const NK_MATCH_ARM: i64  = 34
+const NK_HANDLE: i64     = 35
+const NK_HANDLE_ARM: i64 = 36
+const NK_PERFORM: i64    = 37
+const NK_RESUME: i64     = 38
+const NK_CLOSURE: i64    = 39
+const NK_SPAWN: i64      = 40
+const NK_PARFOR: i64     = 41
+const NK_TAKE: i64       = 42
+const NK_TRY: i64        = 43
+const NK_TUP_IDX: i64    = 44
+const NK_PATH: i64       = 45
+const NK_FSTR: i64       = 46
+
+// Pattern Node Kinds
+const NK_PAT_WILD: i64   = 50
+const NK_PAT_IDENT: i64  = 51
+const NK_PAT_INT: i64    = 52
+const NK_PAT_BOOL: i64   = 53
+const NK_PAT_RANGE: i64  = 54
+const NK_PAT_OR: i64     = 55
+const NK_PAT_TUPLE: i64  = 56
+const NK_PAT_ENUM: i64   = 57
+const NK_PAT_STRUCT: i64 = 58
+
+// Unary Ops
+const UN_NEG: i64    = 1
+const UN_NOT: i64    = 2
+const UN_BITNOT: i64 = 3
+const UN_REF: i64    = 4
+const UN_MUTREF: i64 = 5
+const UN_DEREF: i64  = 6
+
+// ===========================================================================
+// 3. Semantic Type Tag Encodings (Compact i64 Type IDs)
+// ===========================================================================
+const TY_UNKNOWN: i64 = 0
+const TY_UNIT: i64    = 1
+const TY_I64: i64     = 2
+const TY_F64: i64     = 3
+const TY_BOOL: i64    = 4
+const TY_STR: i64     = 5
+const TY_OWNSTR: i64  = 6
+const TY_VEC_I64: i64 = 7
+const TY_VEC_F64: i64 = 8
+const TY_BYTES: i64   = 9
+const TY_MAP: i64     = 10
+const TY_HEAP: i64    = 11
+const TY_JSON: i64    = 12
+const TY_SB: i64      = 13
+const TY_ARENA: i64   = 14
+const TY_CHAN: i64    = 15
+const TY_HANDLE: i64  = 16
+const TY_PTR: i64     = 17
+const TY_FN: i64      = 18
+const TY_SLICE: i64   = 19
+const TY_ARRAY: i64   = 20
+const TY_TUPLE: i64   = 21
+// Composite IDs:
+//   TY_STRUCT_BASE + sid (1000..1999)
+//   TY_ENUM_BASE + eid   (2000..2999)
+//   TY_REF_BASE + inner  (10000 + inner)
+//   TY_MUTREF_BASE + inner (20000 + inner)
+const TY_STRUCT_BASE: i64 = 1000
+const TY_ENUM_BASE: i64   = 2000
+const TY_REF_BASE: i64    = 10000
+const TY_MUTREF_BASE: i64 = 20000
+
+// Proof Flag Bits stored per AST node in g_nflags[nid]
+const PF_BOUNDS_ELIDED: i64   = 1
+const PF_DIV0_ELIDED: i64     = 2
+const PF_OVERFLOW_ELIDED: i64 = 4
+const PF_EXACT_DIV: i64       = 8
+
+// ===========================================================================
+// 4. x86_64 Register Numbers, Condition Codes & Relocations
+// ===========================================================================
+const RAX: i64 = 0
+const RCX: i64 = 1
+const RDX: i64 = 2
+const RBX: i64 = 3
+const RSP: i64 = 4
+const RBP: i64 = 5
+const RSI: i64 = 6
+const RDI: i64 = 7
+const R8: i64  = 8
+const R9: i64  = 9
+const R10: i64 = 10
+const R11: i64 = 11
+const R12: i64 = 12
+const R13: i64 = 13
+const R14: i64 = 14
+const R15: i64 = 15
+
+const CC_B: i64  = 2
+const CC_AE: i64 = 3
+const CC_E: i64  = 4
+const CC_NE: i64 = 5
+const CC_BE: i64 = 6
+const CC_A: i64  = 7
+const CC_L: i64  = 12
+const CC_GE: i64 = 13
+const CC_LE: i64 = 14
+const CC_G: i64  = 15
+
+const RK_CALL: i64   = 1
+const RK_IAT: i64    = 2
+const RK_STR: i64    = 3
+const RK_GLOB: i64   = 4
+const RK_DATA: i64   = 5
+const RK_FNADDR: i64 = 6
+
+// Canonical 30-entry Win32 kernel32.dll IAT indices (shared by PE64, Runtime, and Native JIT!)
+const IMP_EXIT_PROCESS: i64       = 0
+const IMP_GET_STD_HANDLE: i64     = 1
+const IMP_WRITE_FILE: i64         = 2
+const IMP_READ_FILE: i64          = 3
+const IMP_CREATE_FILE_A: i64      = 4
+const IMP_GET_FILE_SIZE_EX: i64   = 5
+const IMP_CLOSE_HANDLE: i64       = 6
+const IMP_GET_CMD_LINE_A: i64     = 7
+const IMP_GET_PROC_HEAP: i64      = 8
+const IMP_HEAP_ALLOC: i64         = 9
+const IMP_HEAP_REALLOC: i64       = 10
+const IMP_HEAP_FREE: i64          = 11
+const IMP_QPC: i64                = 12
+const IMP_QPF: i64                = 13
+const IMP_VIRTUAL_ALLOC: i64      = 14
+const IMP_VIRTUAL_FREE: i64       = 15
+const IMP_GET_FILE_ATTR_A: i64    = 16
+const IMP_CREATE_PROC_A: i64      = 17
+const IMP_WAIT_SINGLE: i64        = 18
+const IMP_GET_EXIT_CODE: i64      = 19
+const IMP_CREATE_THREAD: i64      = 20
+const IMP_GET_SYS_INFO: i64       = 21
+const IMP_INIT_CS: i64            = 22
+const IMP_ENTER_CS: i64           = 23
+const IMP_LEAVE_CS: i64           = 24
+const IMP_DEL_CS: i64             = 25
+const IMP_INIT_CV: i64            = 26
+const IMP_SLEEP_CV: i64           = 27
+const IMP_WAKE_CV: i64            = 28
+const IMP_WAKE_ALL_CV: i64        = 29
+const IMP_COUNT: i64              = 30
+
+// ===========================================================================
+// 5. Global Compiler Arenas (Reset cleanly per compilation unit!)
+// ===========================================================================
+// Unified source byte buffer & per-file tracking (supports multi-file `use`!)
+static mut g_sbuf: Bytes = 0
+static mut g_file_start: Vec[i64] = 0
+static mut g_file_end: Vec[i64] = 0
+static mut g_file_name_off: Vec[i64] = 0
+static mut g_file_name_len: Vec[i64] = 0
+static mut g_loaded_off: Vec[i64] = 0
+static mut g_loaded_len: Vec[i64] = 0
+
+// Token streams
+static mut g_tk_k: Vec[i64] = 0
+static mut g_tk_off: Vec[i64] = 0
+static mut g_tk_len: Vec[i64] = 0
+static mut g_tk_val: Vec[i64] = 0
+static mut g_tk_nl: Vec[i64] = 0
+static mut g_tpos: i64 = 0
+
+// Flat AST arena (6 slots per node + children slice + inferred type + proof flags)
+static mut g_nk: Vec[i64] = 0
+static mut g_na: Vec[i64] = 0
+static mut g_nb: Vec[i64] = 0
+static mut g_nc: Vec[i64] = 0
+static mut g_nd: Vec[i64] = 0
+static mut g_ne: Vec[i64] = 0
+static mut g_nspan: Vec[i64] = 0
+static mut g_nty: Vec[i64] = 0
+static mut g_nflags: Vec[i64] = 0
+static mut g_ch_off: Vec[i64] = 0
+static mut g_ch_len: Vec[i64] = 0
+static mut g_ch: Vec[i64] = 0
+
+// Top-level Declarations
+static mut g_const_off: Vec[i64] = 0
+static mut g_const_len: Vec[i64] = 0
+static mut g_const_val: Vec[i64] = 0
+static mut g_const_ty: Vec[i64] = 0
+
+static mut g_glob_off: Vec[i64] = 0
+static mut g_glob_len: Vec[i64] = 0
+static mut g_glob_init: Vec[i64] = 0
+static mut g_glob_ty: Vec[i64] = 0
+static mut g_glob_rva: Vec[i64] = 0
+static mut g_glob_is_str: Vec[i64] = 0
+
+// Refinement Types: `type Name = { var: Base | pred_node }`
+static mut g_ref_off: Vec[i64] = 0
+static mut g_ref_len: Vec[i64] = 0
+static mut g_ref_voff: Vec[i64] = 0
+static mut g_ref_vlen: Vec[i64] = 0
+static mut g_ref_base: Vec[i64] = 0
+static mut g_ref_pred: Vec[i64] = 0
+
+// Struct Definitions
+static mut g_st_off: Vec[i64] = 0
+static mut g_st_len: Vec[i64] = 0
+static mut g_st_fstart: Vec[i64] = 0
+static mut g_st_fcount: Vec[i64] = 0
+static mut g_stf_off: Vec[i64] = 0
+static mut g_stf_len: Vec[i64] = 0
+static mut g_stf_ty: Vec[i64] = 0
+
+// Enum Definitions
+static mut g_en_off: Vec[i64] = 0
+static mut g_en_len: Vec[i64] = 0
+static mut g_en_vstart: Vec[i64] = 0
+static mut g_en_vcount: Vec[i64] = 0
+static mut g_env_off: Vec[i64] = 0
+static mut g_env_len: Vec[i64] = 0
+static mut g_env_fstart: Vec[i64] = 0
+static mut g_env_fcount: Vec[i64] = 0
+static mut g_envf_off: Vec[i64] = 0
+static mut g_envf_len: Vec[i64] = 0
+static mut g_envf_ty: Vec[i64] = 0
+
+// Trait Definitions & Impls
+static mut g_tr_off: Vec[i64] = 0
+static mut g_tr_len: Vec[i64] = 0
+static mut g_tr_mstart: Vec[i64] = 0
+static mut g_tr_mcount: Vec[i64] = 0
+static mut g_trm_off: Vec[i64] = 0
+static mut g_trm_len: Vec[i64] = 0
+
+static mut g_impl_tr_off: Vec[i64] = 0
+static mut g_impl_tr_len: Vec[i64] = 0
+static mut g_impl_ty_off: Vec[i64] = 0
+static mut g_impl_ty_len: Vec[i64] = 0
+static mut g_impl_mstart: Vec[i64] = 0
+static mut g_impl_mcount: Vec[i64] = 0
+static mut g_impl_span: Vec[i64] = 0
+
+// Effect Definitions (`effect State { op get() -> i64; op put(v: i64) -> () }`)
+static mut g_ef_off: Vec[i64] = 0
+static mut g_ef_len: Vec[i64] = 0
+static mut g_ef_ostart: Vec[i64] = 0
+static mut g_ef_ocount: Vec[i64] = 0
+static mut g_efo_off: Vec[i64] = 0
+static mut g_efo_len: Vec[i64] = 0
+static mut g_efo_pcount: Vec[i64] = 0
+static mut g_efo_rty: Vec[i64] = 0
+
+// Functions & Tests
+// Each fn node has parallel metadata in g_fn_* indexed by fi = 0..g_fn_nodes.len()
+static mut g_fn_nodes: Vec[i64] = 0
+static mut g_fn_off: Vec[i64] = 0
+static mut g_fn_len: Vec[i64] = 0
+static mut g_fn_ret: Vec[i64] = 0
+static mut g_fn_is_pub: Vec[i64] = 0
+static mut g_fn_is_pure: Vec[i64] = 0
+static mut g_fn_is_test: Vec[i64] = 0
+static mut g_fn_tname_off: Vec[i64] = 0
+static mut g_fn_tname_len: Vec[i64] = 0
+static mut g_fn_pstart: Vec[i64] = 0
+static mut g_fn_pcount: Vec[i64] = 0
+static mut g_fn_req_start: Vec[i64] = 0
+static mut g_fn_req_count: Vec[i64] = 0
+static mut g_fn_ens_start: Vec[i64] = 0
+static mut g_fn_ens_count: Vec[i64] = 0
+static mut g_fn_eff_start: Vec[i64] = 0
+static mut g_fn_eff_count: Vec[i64] = 0
+static mut g_fn_body: Vec[i64] = 0
+static mut g_fn_span: Vec[i64] = 0
+
+// Function params, contracts & effect-row flat lists
+static mut g_fnp_off: Vec[i64] = 0
+static mut g_fnp_len: Vec[i64] = 0
+static mut g_fnp_ty: Vec[i64] = 0
+static mut g_fnp_mut: Vec[i64] = 0
+static mut g_fnp_refid: Vec[i64] = 0
+static mut g_fn_contracts: Vec[i64] = 0
+static mut g_fn_eff_off: Vec[i64] = 0
+static mut g_fn_eff_len: Vec[i64] = 0
+
+// Verification Stats & Proof Certificates + LSP Hover Facts
+static mut g_stat_bounds: i64 = 0
+static mut g_stat_div0: i64 = 0
+static mut g_stat_overflow: i64 = 0
+static mut g_stat_exact_div: i64 = 0
+static mut g_stat_contracts: i64 = 0
+static mut g_stat_tailcalls: i64 = 0
+static mut g_stat_raii_drops: i64 = 0
+
+static mut g_cert_kind: Vec[i64] = 0
+static mut g_cert_fn_off: Vec[i64] = 0
+static mut g_cert_fn_len: Vec[i64] = 0
+static mut g_cert_span: Vec[i64] = 0
+
+static mut g_hover_voff: Vec[i64] = 0
+static mut g_hover_vlen: Vec[i64] = 0
+static mut g_hover_line: Vec[i64] = 0
+static mut g_hover_lo: Vec[i64] = 0
+static mut g_hover_hi: Vec[i64] = 0
+static mut g_hover_has_lo: Vec[i64] = 0
+static mut g_hover_has_hi: Vec[i64] = 0
+static mut g_hover_cmod: Vec[i64] = 0
+static mut g_hover_crem: Vec[i64] = 0
+
+// Diagnostics output buffer & error counter
+static mut g_diag_buf: Bytes = 0
+static mut g_err_count: i64 = 0
+static mut g_diag_lines: Vec[i64] = 0
+static mut g_diag_cols: Vec[i64] = 0
+static mut g_diag_msg_off: Vec[i64] = 0
+static mut g_diag_msg_len: Vec[i64] = 0
+static mut g_diag_store: Bytes = 0
+static mut g_silent_diags: i64 = 0
+
+// Codegen / Binary Output Tables
+static mut g_code: Bytes = 0
+static mut g_rel_at: Vec[i64] = 0
+static mut g_rel_kind: Vec[i64] = 0
+static mut g_rel_idx: Vec[i64] = 0
+static mut g_sym_off: Vec[i64] = 0
+static mut g_sym_len: Vec[i64] = 0
+static mut g_sym_pos: Vec[i64] = 0
+static mut g_lit_off: Vec[i64] = 0
+static mut g_lit_len: Vec[i64] = 0
+static mut g_lit_rva: Vec[i64] = 0
+static mut g_check_leaks: i64 = 0
+static mut g_test_mode: i64 = 0
+static mut g_entry_dir_off: i64 = 0
+static mut g_entry_dir_len: i64 = 0
+
+pub fn compiler_reset() {
+    g_sbuf = Bytes.with_capacity(65536)
+    g_file_start = Vec.new()
+    g_file_end = Vec.new()
+    g_file_name_off = Vec.new()
+    g_file_name_len = Vec.new()
+    g_loaded_off = Vec.new()
+    g_loaded_len = Vec.new()
+
+    g_tk_k = Vec.with_capacity(4096)
+    g_tk_off = Vec.with_capacity(4096)
+    g_tk_len = Vec.with_capacity(4096)
+    g_tk_val = Vec.with_capacity(4096)
+    g_tk_nl = Vec.with_capacity(4096)
+    g_tpos = 0
+
+    g_nk = Vec.with_capacity(4096)
+    g_na = Vec.with_capacity(4096)
+    g_nb = Vec.with_capacity(4096)
+    g_nc = Vec.with_capacity(4096)
+    g_nd = Vec.with_capacity(4096)
+    g_ne = Vec.with_capacity(4096)
+    g_nspan = Vec.with_capacity(4096)
+    g_nty = Vec.with_capacity(4096)
+    g_nflags = Vec.with_capacity(4096)
+    g_ch_off = Vec.with_capacity(4096)
+    g_ch_len = Vec.with_capacity(4096)
+    g_ch = Vec.with_capacity(8192)
+    // Reserve node 0 as NULL/empty sentinel
+    g_nk.push(0); g_na.push(0); g_nb.push(0); g_nc.push(0); g_nd.push(0); g_ne.push(0)
+    g_nspan.push(0); g_nty.push(0); g_nflags.push(0); g_ch_off.push(0); g_ch_len.push(0)
+
+    g_const_off = Vec.new(); g_const_len = Vec.new(); g_const_val = Vec.new(); g_const_ty = Vec.new()
+    g_glob_off = Vec.new(); g_glob_len = Vec.new(); g_glob_init = Vec.new(); g_glob_ty = Vec.new()
+    g_glob_rva = Vec.new(); g_glob_is_str = Vec.new()
+
+    g_ref_off = Vec.new(); g_ref_len = Vec.new(); g_ref_voff = Vec.new(); g_ref_vlen = Vec.new()
+    g_ref_base = Vec.new(); g_ref_pred = Vec.new()
+
+    g_st_off = Vec.new(); g_st_len = Vec.new(); g_st_fstart = Vec.new(); g_st_fcount = Vec.new()
+    g_stf_off = Vec.new(); g_stf_len = Vec.new(); g_stf_ty = Vec.new()
+
+    g_en_off = Vec.new(); g_en_len = Vec.new(); g_en_vstart = Vec.new(); g_en_vcount = Vec.new()
+    g_env_off = Vec.new(); g_env_len = Vec.new(); g_env_fstart = Vec.new(); g_env_fcount = Vec.new()
+    g_envf_off = Vec.new(); g_envf_len = Vec.new(); g_envf_ty = Vec.new()
+
+    g_tr_off = Vec.new(); g_tr_len = Vec.new(); g_tr_mstart = Vec.new(); g_tr_mcount = Vec.new()
+    g_trm_off = Vec.new(); g_trm_len = Vec.new()
+    g_impl_tr_off = Vec.new(); g_impl_tr_len = Vec.new(); g_impl_ty_off = Vec.new(); g_impl_ty_len = Vec.new()
+    g_impl_mstart = Vec.new(); g_impl_mcount = Vec.new(); g_impl_span = Vec.new()
+
+    g_ef_off = Vec.new(); g_ef_len = Vec.new(); g_ef_ostart = Vec.new(); g_ef_ocount = Vec.new()
+    g_efo_off = Vec.new(); g_efo_len = Vec.new(); g_efo_pcount = Vec.new(); g_efo_rty = Vec.new()
+
+    g_fn_nodes = Vec.new(); g_fn_off = Vec.new(); g_fn_len = Vec.new(); g_fn_ret = Vec.new()
+    g_fn_is_pub = Vec.new(); g_fn_is_pure = Vec.new(); g_fn_is_test = Vec.new()
+    g_fn_tname_off = Vec.new(); g_fn_tname_len = Vec.new()
+    g_fn_pstart = Vec.new(); g_fn_pcount = Vec.new()
+    g_fn_req_start = Vec.new(); g_fn_req_count = Vec.new()
+    g_fn_ens_start = Vec.new(); g_fn_ens_count = Vec.new()
+    g_fn_eff_start = Vec.new(); g_fn_eff_count = Vec.new()
+    g_fn_body = Vec.new(); g_fn_span = Vec.new()
+
+    g_fnp_off = Vec.new(); g_fnp_len = Vec.new(); g_fnp_ty = Vec.new(); g_fnp_mut = Vec.new(); g_fnp_refid = Vec.new()
+    g_fn_contracts = Vec.new(); g_fn_eff_off = Vec.new(); g_fn_eff_len = Vec.new()
+
+    g_stat_bounds = 0; g_stat_div0 = 0; g_stat_overflow = 0; g_stat_exact_div = 0
+    g_stat_contracts = 0; g_stat_tailcalls = 0; g_stat_raii_drops = 0
+    g_cert_kind = Vec.new(); g_cert_fn_off = Vec.new(); g_cert_fn_len = Vec.new(); g_cert_span = Vec.new()
+    g_hover_voff = Vec.new(); g_hover_vlen = Vec.new(); g_hover_line = Vec.new()
+    g_hover_lo = Vec.new(); g_hover_hi = Vec.new(); g_hover_has_lo = Vec.new(); g_hover_has_hi = Vec.new()
+    g_hover_cmod = Vec.new(); g_hover_crem = Vec.new()
+
+    g_diag_buf = Bytes.with_capacity(4096)
+    g_err_count = 0
+    g_diag_lines = Vec.new(); g_diag_cols = Vec.new()
+    g_diag_msg_off = Vec.new(); g_diag_msg_len = Vec.new()
+    g_diag_store = Bytes.with_capacity(4096)
+
+    g_code = Bytes.with_capacity(65536)
+    g_rel_at = Vec.with_capacity(4096)
+    g_rel_kind = Vec.with_capacity(4096)
+    g_rel_idx = Vec.with_capacity(4096)
+    g_sym_off = Vec.new(); g_sym_len = Vec.new(); g_sym_pos = Vec.new()
+    g_lit_off = Vec.new(); g_lit_len = Vec.new(); g_lit_rva = Vec.new()
+    g_entry_dir_off = 0; g_entry_dir_len = 0
+}
+
+// ===========================================================================
+// 6. Byte-Slice, Buffer & AST Node Helpers
+// ===========================================================================
+pub fn new_node(kind: i64, a: i64, b: i64, c: i64, d: i64, span: i64) -> i64 {
+    let id = g_nk.len()
+    g_nk.push(kind)
+    g_na.push(a)
+    g_nb.push(b)
+    g_nc.push(c)
+    g_nd.push(d)
+    g_ne.push(0)
+    g_nspan.push(span)
+    g_nty.push(0)
+    g_nflags.push(0)
+    g_ch_off.push(0)
+    g_ch_len.push(0)
+    id
+}
+
+pub fn set_children(id: i64, tmp: Vec[i64]) {
+    let start = g_ch.len()
+    let n = tmp.len()
+    var i: i64 = 0
+    while i < n {
+        g_ch.push(tmp[i])
+        i += 1
+    }
+    g_ch_off[id] = start
+    g_ch_len[id] = n
+}
+
+pub fn sbuf_push_cstr(s: str) -> i64 {
+    let start = g_sbuf.len()
+    var i: i64 = 0
+    while true {
+        let b = str.byte_at(s, i)
+        if b == 0 { break }
+        g_sbuf.push(b)
+        i += 1
+    }
+    start
+}
+
+pub fn sbuf_push_slice(off: i64, len: i64) -> i64 {
+    let start = g_sbuf.len()
+    var i: i64 = 0
+    while i < len {
+        g_sbuf.push(g_sbuf[off + i])
+        i += 1
+    }
+    start
+}
+
+pub fn slice_eq(o1: i64, l1: i64, o2: i64, l2: i64) -> i64 {
+    if l1 != l2 { return 0 }
+    var i: i64 = 0
+    while i < l1 {
+        if g_sbuf[o1 + i] != g_sbuf[o2 + i] { return 0 }
+        i += 1
+    }
+    1
+}
+
+pub fn slice_eq_str(off: i64, len: i64, s: str) -> i64 {
+    var i: i64 = 0
+    while i < len {
+        let b = str.byte_at(s, i)
+        if b == 0 { return 0 }
+        if g_sbuf[off + i] != b { return 0 }
+        i += 1
+    }
+    if str.byte_at(s, len) == 0 { 1 } else { 0 }
+}
+
+pub fn bytes_push_str(mut dst: Bytes, s: str) {
+    var i: i64 = 0
+    while true {
+        let b = str.byte_at(s, i)
+        if b == 0 { break }
+        dst.push(b)
+        i += 1
+    }
+}
+
+pub fn bytes_push_slice(mut dst: Bytes, off: i64, len: i64) {
+    var i: i64 = 0
+    while i < len {
+        dst.push(g_sbuf[off + i])
+        i += 1
+    }
+}
+
+pub fn bytes_push_i64(mut dst: Bytes, val: i64) {
+    var v = val
+    if v == 0 {
+        dst.push(48)
+        return
+    }
+    if v < 0 {
+        dst.push(45)
+        if v == -9223372036854775807 - 1 {
+            bytes_push_str(dst, "9223372036854775808")
+            return
+        }
+        v = 0 - v
+    }
+    var tmp: Vec[i64] = Vec.new()
+    while v > 0 {
+        tmp.push(48 + (v % 10))
+        v = v / 10
+    }
+    var i = tmp.len() - 1
+    while i >= 0 {
+        dst.push(tmp[i])
+        i -= 1
+    }
+}
+
+pub fn bytes_push_u16(mut dst: Bytes, v: i64) {
+    dst.push(v & 255)
+    dst.push((v >> 8) & 255)
+}
+
+pub fn bytes_push_u32(mut dst: Bytes, v: i64) {
+    dst.push(v & 255)
+    dst.push((v >> 8) & 255)
+    dst.push((v >> 16) & 255)
+    dst.push((v >> 24) & 255)
+}
+
+pub fn bytes_push_u64(mut dst: Bytes, v: i64) {
+    bytes_push_u32(dst, v)
+    bytes_push_u32(dst, (v >> 32) & 4294967295)
+}
+
+pub fn bytes_patch_u32(mut dst: Bytes, at: i64, v: i64) {
+    dst[at]     = v & 255
+    dst[at + 1] = (v >> 8) & 255
+    dst[at + 2] = (v >> 16) & 255
+    dst[at + 3] = (v >> 24) & 255
+}
+
+pub fn bytes_patch_u64(mut dst: Bytes, at: i64, v: i64) {
+    bytes_patch_u32(dst, at, v)
+    bytes_patch_u32(dst, at + 4, (v >> 32) & 4294967295)
+}
+
+pub fn align_up(v: i64, a: i64) -> i64 {
+    (v + a - 1) & (0 - a)
+}
+
+// ===========================================================================
+// 7. Source Location & Diagnostic Rendering (with Counterexamples!)
+// ===========================================================================
+pub fn span_line(pos: i64) -> i64 {
+    var fstart: i64 = 0
+    var fi: i64 = 0
+    while fi < g_file_start.len() {
+        if pos >= g_file_start[fi] && pos <= g_file_end[fi] {
+            fstart = g_file_start[fi]
+            break
+        }
+        fi += 1
+    }
+    var line: i64 = 1
+    var i = fstart
+    while i < pos && i < g_sbuf.len() {
+        if g_sbuf[i] == 10 { line += 1 }
+        i += 1
+    }
+    line
+}
+
+pub fn span_col(pos: i64) -> i64 {
+    var fstart: i64 = 0
+    var fi: i64 = 0
+    while fi < g_file_start.len() {
+        if pos >= g_file_start[fi] && pos <= g_file_end[fi] {
+            fstart = g_file_start[fi]
+            break
+        }
+        fi += 1
+    }
+    var col: i64 = 1
+    var i = pos - 1
+    while i >= fstart {
+        if g_sbuf[i] == 10 { break }
+        col += 1
+        i -= 1
+    }
+    col
+}
+
+pub fn emit_diag(code: str, msg: str, pos: i64, cx_var_off: i64, cx_var_len: i64, has_cx: i64, cx_val: i64) {
+    g_err_count += 1
+    let line = span_line(pos)
+    let col = span_col(pos)
+
+    // Store structured diag for LSP
+    let mstart = g_diag_store.len()
+    bytes_push_str(g_diag_store, "[")
+    bytes_push_str(g_diag_store, code)
+    bytes_push_str(g_diag_store, "] ")
+    bytes_push_str(g_diag_store, msg)
+    if has_cx != 0 {
+        bytes_push_str(g_diag_store, " (counterexample: ")
+        if cx_var_len > 0 {
+            bytes_push_slice(g_diag_store, cx_var_off, cx_var_len)
+        } else {
+            bytes_push_str(g_diag_store, "value")
+        }
+        bytes_push_str(g_diag_store, " = ")
+        bytes_push_i64(g_diag_store, cx_val)
+        bytes_push_str(g_diag_store, ")")
+    }
+    g_diag_lines.push(line)
+    g_diag_cols.push(col)
+    g_diag_msg_off.push(mstart)
+    g_diag_msg_len.push(g_diag_store.len() - mstart)
+
+    // Format rich CLI diagnostic into g_diag_buf
+    bytes_push_str(g_diag_buf, "error[")
+    bytes_push_str(g_diag_buf, code)
+    bytes_push_str(g_diag_buf, "]: ")
+    bytes_push_str(g_diag_buf, msg)
+    g_diag_buf.push(10)
+    bytes_push_str(g_diag_buf, "  --> line ")
+    bytes_push_i64(g_diag_buf, line)
+    bytes_push_str(g_diag_buf, ":")
+    bytes_push_i64(g_diag_buf, col)
+    g_diag_buf.push(10)
+    if has_cx != 0 {
+        bytes_push_str(g_diag_buf, "   = counterexample: ")
+        if cx_var_len > 0 {
+            bytes_push_slice(g_diag_buf, cx_var_off, cx_var_len)
+        } else {
+            bytes_push_str(g_diag_buf, "value")
+        }
+        bytes_push_str(g_diag_buf, " = ")
+        bytes_push_i64(g_diag_buf, cx_val)
+        g_diag_buf.push(10)
+    }
+}
+
+pub fn flush_diags() {
+    if g_silent_diags == 0 && g_diag_buf.len() > 0 {
+        sys.stderr_write_bytes(g_diag_buf)
+    }
+}
+
+// ===========================================================================
+// 8. Name Lookup Helpers
+// ===========================================================================
+pub fn find_const(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_const_off.len() {
+        if slice_eq(g_const_off[i], g_const_len[i], off, len) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn find_global(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_glob_off.len() {
+        if slice_eq(g_glob_off[i], g_glob_len[i], off, len) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn find_fn(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_fn_off.len() {
+        if slice_eq(g_fn_off[i], g_fn_len[i], off, len) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn find_fn_str(name: str) -> i64 {
+    var i: i64 = 0
+    while i < g_fn_off.len() {
+        if slice_eq_str(g_fn_off[i], g_fn_len[i], name) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn find_struct(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_st_off.len() {
+        if slice_eq(g_st_off[i], g_st_len[i], off, len) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn find_enum(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_en_off.len() {
+        if slice_eq(g_en_off[i], g_en_len[i], off, len) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn find_refinement(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_ref_off.len() {
+        if slice_eq(g_ref_off[i], g_ref_len[i], off, len) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn find_effect(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_ef_off.len() {
+        if slice_eq(g_ef_off[i], g_ef_len[i], off, len) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn find_effect_op(eid: i64, op_off: i64, op_len: i64) -> i64 {
+    let st = g_ef_ostart[eid]
+    let cnt = g_ef_ocount[eid]
+    var i: i64 = 0
+    while i < cnt {
+        if slice_eq(g_efo_off[st + i], g_efo_len[st + i], op_off, op_len) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn find_trait(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_tr_off.len() {
+        if slice_eq(g_tr_off[i], g_tr_len[i], off, len) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn find_struct_field(sid: i64, foff: i64, flen: i64) -> i64 {
+    let st = g_st_fstart[sid]
+    let cnt = g_st_fcount[sid]
+    var i: i64 = 0
+    while i < cnt {
+        if slice_eq(g_stf_off[st + i], g_stf_len[st + i], foff, flen) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn find_enum_variant(eid: i64, voff: i64, vlen: i64) -> i64 {
+    let st = g_en_vstart[eid]
+    let cnt = g_en_vcount[eid]
+    var i: i64 = 0
+    while i < cnt {
+        if slice_eq(g_env_off[st + i], g_env_len[st + i], voff, vlen) != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn intern_lit(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_lit_off.len() {
+        if slice_eq(g_lit_off[i], g_lit_len[i], off, len) != 0 { return i }
+        i += 1
+    }
+    let idx = g_lit_off.len()
+    g_lit_off.push(off)
+    g_lit_len.push(len)
+    g_lit_rva.push(0)
+    idx
+}
+
+pub fn intern_lit_cstr(s: str) -> i64 {
+    let st = sbuf_push_cstr(s)
+    let len = g_sbuf.len() - st
+    intern_lit(st, len)
+}
+
+pub fn make_method_name(ty_off: i64, ty_len: i64, m_off: i64, m_len: i64) -> i64 {
+    let st = sbuf_push_slice(ty_off, ty_len)
+    g_sbuf.push(95)
+    g_sbuf.push(95)
+    let _ = sbuf_push_slice(m_off, m_len)
+    st
+}

@@ -1,0 +1,309 @@
+// compiler/x64_enc.ae — Complete Intel SDM x86_64 GPR + SSE2 f64 Machine-Code Encoder
+// 100% Pure Aether — ZERO external assembler!
+
+pub fn e8(b: i64) { g_code.push(b & 255) }
+
+pub fn e32(v: i64) {
+    g_code.push(v & 255)
+    g_code.push((v >> 8) & 255)
+    g_code.push((v >> 16) & 255)
+    g_code.push((v >> 24) & 255)
+}
+
+pub fn e64(v: i64) {
+    e32(v)
+    e32((v >> 32) & 4294967295)
+}
+
+pub fn cpos() -> i64 { g_code.len() }
+
+pub fn patch32(at: i64, val: i64) {
+    g_code[at]     = val & 255
+    g_code[at + 1] = (val >> 8) & 255
+    g_code[at + 2] = (val >> 16) & 255
+    g_code[at + 3] = (val >> 24) & 255
+}
+
+pub fn patch_rel(at: i64, target: i64) {
+    patch32(at, target - (at + 4))
+}
+
+pub fn add_reloc(at: i64, kind: i64, idx: i64) {
+    g_rel_at.push(at)
+    g_rel_kind.push(kind)
+    g_rel_idx.push(idx)
+}
+
+pub fn rex(w: i64, r: i64, x: i64, b: i64) {
+    var v: i64 = 64
+    if w != 0 { v = v | 8 }
+    if r >= 8 { v = v | 4 }
+    if x >= 8 { v = v | 2 }
+    if b >= 8 { v = v | 1 }
+    e8(v)
+}
+
+pub fn modrm_reg(reg: i64, rm: i64) {
+    e8(192 | ((reg & 7) << 3) | (rm & 7))
+}
+
+pub fn modrm_disp(reg: i64, base: i64, disp: i64) {
+    let b7 = base & 7
+    let r7 = reg & 7
+    if disp == 0 && b7 != 5 {
+        e8((r7 << 3) | b7)
+        if b7 == 4 { e8(36) }
+    } else if disp >= -128 && disp <= 127 {
+        e8(64 | (r7 << 3) | b7)
+        if b7 == 4 { e8(36) }
+        e8(disp & 255)
+    } else {
+        e8(128 | (r7 << 3) | b7)
+        if b7 == 4 { e8(36) }
+        e32(disp)
+    }
+}
+
+// ===========================================================================
+// 1. GPR Instructions (64-bit)
+// ===========================================================================
+pub fn x_push(r: i64) { if r >= 8 { e8(65) }; e8(80 + (r & 7)) }
+pub fn x_pop(r: i64)  { if r >= 8 { e8(65) }; e8(88 + (r & 7)) }
+pub fn x_ret()        { e8(195) }
+pub fn x_nop()        { e8(144) }
+pub fn x_cqo()        { e8(72); e8(153) }
+
+pub fn x_mov_rr(dst: i64, src: i64) {
+    if dst == src { return }
+    rex(1, src, 0, dst); e8(137); modrm_reg(src, dst)
+}
+
+pub fn x_mov_ri64(dst: i64, imm: i64) {
+    if imm == 0 {
+        // xor r32, r32 (shortest zeroing idiom, zero-extends to 64-bit!)
+        if dst >= 8 { rex(0, dst, 0, dst) }
+        e8(49); modrm_reg(dst, dst)
+        return
+    }
+    if imm >= -2147483648 && imm <= 2147483647 {
+        rex(1, 0, 0, dst); e8(199); modrm_reg(0, dst); e32(imm)
+        return
+    }
+    rex(1, 0, 0, dst); e8(184 + (dst & 7)); e64(imm)
+}
+
+pub fn x_mov_rm64(dst: i64, base: i64, disp: i64) {
+    rex(1, dst, 0, base); e8(139); modrm_disp(dst, base, disp)
+}
+
+pub fn x_mov_mr64(base: i64, disp: i64, src: i64) {
+    rex(1, src, 0, base); e8(137); modrm_disp(src, base, disp)
+}
+
+pub fn x_movzx_rm8(dst: i64, base: i64, disp: i64) {
+    rex(1, dst, 0, base); e8(15); e8(182); modrm_disp(dst, base, disp)
+}
+
+pub fn x_mov_mr8(base: i64, disp: i64, src: i64) {
+    rex(0, src, 0, base); e8(136); modrm_disp(src, base, disp)
+}
+
+pub fn x_mov_rm32(dst: i64, base: i64, disp: i64) {
+    if dst >= 8 || base >= 8 { rex(0, dst, 0, base) }
+    e8(139); modrm_disp(dst, base, disp)
+}
+
+pub fn x_mov_mr32(base: i64, disp: i64, src: i64) {
+    if src >= 8 || base >= 8 { rex(0, src, 0, base) }
+    e8(137); modrm_disp(src, base, disp)
+}
+
+// Indexed SIB memory loads/stores: [base + idx * scale] (scale_bits: 0=1, 1=2, 2=4, 3=8)
+pub fn x_sib_base_idx(reg: i64, base: i64, idx: i64, scale_bits: i64) {
+    let b7 = base & 7
+    let i7 = idx & 7
+    let r7 = reg & 7
+    if b7 == 5 {
+        // [rbp + idx*s + 0] requires mod=01 + disp8=0
+        e8(64 | (r7 << 3) | 4)
+        e8((scale_bits << 6) | (i7 << 3) | b7)
+        e8(0)
+    } else {
+        e8((r7 << 3) | 4)
+        e8((scale_bits << 6) | (i7 << 3) | b7)
+    }
+}
+
+pub fn x_mov_rm64_sib(dst: i64, base: i64, idx: i64, scale_bits: i64) {
+    rex(1, dst, idx, base); e8(139); x_sib_base_idx(dst, base, idx, scale_bits)
+}
+
+pub fn x_mov_mr64_sib(base: i64, idx: i64, scale_bits: i64, src: i64) {
+    rex(1, src, idx, base); e8(137); x_sib_base_idx(src, base, idx, scale_bits)
+}
+
+pub fn x_movzx_rm8_sib(dst: i64, base: i64, idx: i64) {
+    rex(1, dst, idx, base); e8(15); e8(182); x_sib_base_idx(dst, base, idx, 0)
+}
+
+pub fn x_mov_mr8_sib(base: i64, idx: i64, src: i64) {
+    rex(0, src, idx, base); e8(136); x_sib_base_idx(src, base, idx, 0)
+}
+
+pub fn x_lea_rm(dst: i64, base: i64, disp: i64) {
+    rex(1, dst, 0, base); e8(141); modrm_disp(dst, base, disp)
+}
+
+// `lea dst, [base + idx*scale + disp8]` — e.g. `3*n + 1` in 1 cycle!
+pub fn x_lea_sib_d8(dst: i64, base: i64, idx: i64, scale_bits: i64, d8: i64) {
+    rex(1, dst, idx, base); e8(141)
+    e8(64 | ((dst & 7) << 3) | 4)
+    e8((scale_bits << 6) | ((idx & 7) << 3) | (base & 7))
+    e8(d8 & 255)
+}
+
+pub fn x_add_rr(d: i64, s: i64)  { rex(1, s, 0, d); e8(1);   modrm_reg(s, d) }
+pub fn x_sub_rr(d: i64, s: i64)  { rex(1, s, 0, d); e8(41);  modrm_reg(s, d) }
+pub fn x_and_rr(d: i64, s: i64)  { rex(1, s, 0, d); e8(33);  modrm_reg(s, d) }
+pub fn x_or_rr(d: i64, s: i64)   { rex(1, s, 0, d); e8(9);   modrm_reg(s, d) }
+pub fn x_xor_rr(d: i64, s: i64)  { rex(1, s, 0, d); e8(49);  modrm_reg(s, d) }
+pub fn x_cmp_rr(a: i64, b: i64)  { rex(1, b, 0, a); e8(57);  modrm_reg(b, a) }
+pub fn x_test_rr(a: i64, b: i64) { rex(1, b, 0, a); e8(133); modrm_reg(b, a) }
+pub fn x_imul_rr(d: i64, s: i64) { rex(1, d, 0, s); e8(15);  e8(175); modrm_reg(d, s) }
+pub fn x_imul_ri32(d: i64, s: i64, imm: i64) { rex(1, d, 0, s); e8(105); modrm_reg(d, s); e32(imm) }
+pub fn x_idiv_r(r: i64)          { rex(1, 0, 0, r); e8(247); modrm_reg(7, r) }
+pub fn x_mul_r(r: i64)           { rex(1, 0, 0, r); e8(247); modrm_reg(4, r) }
+pub fn x_div_r(r: i64)           { rex(1, 0, 0, r); e8(247); modrm_reg(6, r) }
+pub fn x_neg_r(r: i64)           { rex(1, 0, 0, r); e8(247); modrm_reg(3, r) }
+pub fn x_not_r(r: i64)           { rex(1, 0, 0, r); e8(247); modrm_reg(2, r) }
+
+pub fn x_alu_ri32(ext: i64, d: i64, imm: i64) {
+    if imm >= -128 && imm <= 127 {
+        rex(1, 0, 0, d); e8(131); modrm_reg(ext, d); e8(imm & 255)
+    } else {
+        rex(1, 0, 0, d); e8(129); modrm_reg(ext, d); e32(imm)
+    }
+}
+
+pub fn x_add_ri32(d: i64, imm: i64) { if imm == 0 { return }; x_alu_ri32(0, d, imm) }
+pub fn x_or_ri32(d: i64, imm: i64)  { x_alu_ri32(1, d, imm) }
+pub fn x_and_ri32(d: i64, imm: i64) { x_alu_ri32(4, d, imm) }
+pub fn x_sub_ri32(d: i64, imm: i64) { if imm == 0 { return }; x_alu_ri32(5, d, imm) }
+pub fn x_xor_ri32(d: i64, imm: i64) { x_alu_ri32(6, d, imm) }
+pub fn x_cmp_ri32(d: i64, imm: i64) { x_alu_ri32(7, d, imm) }
+
+pub fn x_shl_imm(d: i64, cnt: i64) { rex(1, 0, 0, d); e8(193); modrm_reg(4, d); e8(cnt & 63) }
+pub fn x_shr_imm(d: i64, cnt: i64) { rex(1, 0, 0, d); e8(193); modrm_reg(5, d); e8(cnt & 63) }
+pub fn x_sar_imm(d: i64, cnt: i64) { rex(1, 0, 0, d); e8(193); modrm_reg(7, d); e8(cnt & 63) }
+pub fn x_shl_cl(d: i64)            { rex(1, 0, 0, d); e8(211); modrm_reg(4, d) }
+pub fn x_sar_cl(d: i64)            { rex(1, 0, 0, d); e8(211); modrm_reg(7, d) }
+
+pub fn x_setcc(cc: i64, d: i64) {
+    if d >= 4 { rex(0, 0, 0, d) }
+    e8(15); e8(144 + cc); modrm_reg(0, d)
+    rex(1, d, 0, d); e8(15); e8(182); modrm_reg(d, d)
+}
+
+pub fn x_cmov_rr(cc: i64, d: i64, s: i64) {
+    rex(1, d, 0, s); e8(15); e8(64 + cc); modrm_reg(d, s)
+}
+
+// Atomic `lock xadd qword ptr [base + disp], src` (thread-safe leak counter!)
+pub fn x_lock_xadd_mr64(base: i64, disp: i64, src: i64) {
+    e8(240) // LOCK prefix
+    rex(1, src, 0, base); e8(15); e8(193); modrm_disp(src, base, disp)
+}
+
+pub fn x_jmp_rel32() -> i64 { e8(233); let p = cpos(); e32(0); p }
+pub fn x_jcc_rel32(cc: i64) -> i64 { e8(15); e8(128 + cc); let p = cpos(); e32(0); p }
+pub fn x_call_r(r: i64) { if r >= 8 { e8(65) }; e8(255); modrm_reg(2, r) }
+
+pub fn x_call_sym(sym_idx: i64) { e8(232); let p = cpos(); e32(0); add_reloc(p, RK_CALL, sym_idx) }
+pub fn x_call_iat(imp_idx: i64) { e8(255); e8(21); let p = cpos(); e32(0); add_reloc(p, RK_IAT, imp_idx) }
+pub fn x_lea_iat(dst: i64, imp_idx: i64) { rex(1, dst, 0, 0); e8(141); e8(((dst & 7) << 3) | 5); let p = cpos(); e32(0); add_reloc(p, RK_IAT, imp_idx) }
+pub fn x_lea_str(dst: i64, lit_idx: i64) { rex(1, dst, 0, 0); e8(141); e8(((dst & 7) << 3) | 5); let p = cpos(); e32(0); add_reloc(p, RK_STR, lit_idx) }
+pub fn x_lea_glob(dst: i64, g_idx: i64)  { rex(1, dst, 0, 0); e8(141); e8(((dst & 7) << 3) | 5); let p = cpos(); e32(0); add_reloc(p, RK_GLOB, g_idx) }
+pub fn x_lea_data(dst: i64, d_idx: i64)  { rex(1, dst, 0, 0); e8(141); e8(((dst & 7) << 3) | 5); let p = cpos(); e32(0); add_reloc(p, RK_DATA, d_idx) }
+pub fn x_lea_fn(dst: i64, sym_idx: i64)  { rex(1, dst, 0, 0); e8(141); e8(((dst & 7) << 3) | 5); let p = cpos(); e32(0); add_reloc(p, RK_FNADDR, sym_idx) }
+
+// ===========================================================================
+// 2. SSE2 Scalar Double-Precision Floating-Point Instructions (`XMM0..XMM15`)
+// ===========================================================================
+pub fn x_sse_rex(r: i64, b: i64) {
+    if r >= 8 || b >= 8 { rex(0, r, 0, b) }
+}
+
+// `movq xmm, gpr` (66 REX.W 0F 6E /r)
+pub fn x_movq_xg(xmm: i64, gpr: i64) {
+    e8(102); rex(1, xmm, 0, gpr); e8(15); e8(110); modrm_reg(xmm, gpr)
+}
+
+// `movq gpr, xmm` (66 REX.W 0F 7E /r)
+pub fn x_movq_gx(gpr: i64, xmm: i64) {
+    e8(102); rex(1, xmm, 0, gpr); e8(15); e8(126); modrm_reg(xmm, gpr)
+}
+
+// `movsd dst_xmm, src_xmm` (F2 [REX] 0F 10 /r)
+pub fn x_movsd_xx(dst: i64, src: i64) {
+    if dst == src { return }
+    e8(242); x_sse_rex(dst, src); e8(15); e8(16); modrm_reg(dst, src)
+}
+
+// `movsd dst_xmm, [base + disp]` (F2 [REX] 0F 10 /r)
+pub fn x_movsd_xm(dst: i64, base: i64, disp: i64) {
+    e8(242); x_sse_rex(dst, base); e8(15); e8(16); modrm_disp(dst, base, disp)
+}
+
+// `movsd [base + disp], src_xmm` (F2 [REX] 0F 11 /r)
+pub fn x_movsd_mx(base: i64, disp: i64, src: i64) {
+    e8(242); x_sse_rex(src, base); e8(15); e8(17); modrm_disp(src, base, disp)
+}
+
+pub fn x_addsd_xx(d: i64, s: i64) { e8(242); x_sse_rex(d, s); e8(15); e8(88); modrm_reg(d, s) }
+pub fn x_subsd_xx(d: i64, s: i64) { e8(242); x_sse_rex(d, s); e8(15); e8(92); modrm_reg(d, s) }
+pub fn x_mulsd_xx(d: i64, s: i64) { e8(242); x_sse_rex(d, s); e8(15); e8(89); modrm_reg(d, s) }
+pub fn x_divsd_xx(d: i64, s: i64) { e8(242); x_sse_rex(d, s); e8(15); e8(94); modrm_reg(d, s) }
+pub fn x_sqrtsd_xx(d: i64, s: i64) { e8(242); x_sse_rex(d, s); e8(15); e8(81); modrm_reg(d, s) }
+pub fn x_ucomisd_xx(a: i64, b: i64) { e8(102); x_sse_rex(a, b); e8(15); e8(46); modrm_reg(a, b) }
+pub fn x_xorpd_xx(d: i64, s: i64) { e8(102); x_sse_rex(d, s); e8(15); e8(87); modrm_reg(d, s) }
+
+// `cvtsi2sd xmm, gpr64` (F2 REX.W 0F 2A /r)
+pub fn x_cvtsi2sd_xg(xmm: i64, gpr: i64) {
+    e8(242); rex(1, xmm, 0, gpr); e8(15); e8(42); modrm_reg(xmm, gpr)
+}
+
+// `cvttsd2si gpr64, xmm` (F2 REX.W 0F 2C /r)
+pub fn x_cvttsd2si_gx(gpr: i64, xmm: i64) {
+    e8(242); rex(1, gpr, 0, xmm); e8(15); e8(44); modrm_reg(gpr, xmm)
+}
+
+// Symbol Table Helpers for Codegen
+pub fn find_or_add_sym(off: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_sym_off.len() {
+        if slice_eq(g_sym_off[i], g_sym_len[i], off, len) != 0 { return i }
+        i += 1
+    }
+    let idx = g_sym_off.len()
+    g_sym_off.push(off); g_sym_len.push(len); g_sym_pos.push(-1)
+    idx
+}
+
+pub fn sym_cstr(s: str) -> i64 {
+    var i: i64 = 0
+    while i < g_sym_off.len() {
+        if slice_eq_str(g_sym_off[i], g_sym_len[i], s) != 0 { return i }
+        i += 1
+    }
+    let st = sbuf_push_cstr(s)
+    let slen = g_sbuf.len() - st
+    let idx = g_sym_off.len()
+    g_sym_off.push(st); g_sym_len.push(slen); g_sym_pos.push(-1)
+    idx
+}
+
+pub fn def_sym_cstr(s: str) -> i64 {
+    let idx = sym_cstr(s)
+    g_sym_pos[idx] = cpos()
+    idx
+}

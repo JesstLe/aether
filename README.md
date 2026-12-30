@@ -1,73 +1,90 @@
-# Aether 1.0 (`.ae`)
+# Aether 2.0 (`.ae`) — 100% Pure-Aether Self-Hosted Native Systems Language
 
-**A provably safe, effectful, zero-GC native systems programming language with direct zero-dependency x86_64 machine-code generation, reduced-product static verification, executable algebraic effects, NLL borrow checking, native multi-core concurrency, built-in LSP/REPL/Formatter, and a bit-for-bit self-hosted native PE64 fixed point.**
+**The entire Aether compiler, optimizing register-allocating x86_64+SSE2 backend, PE64/ELF64 emitters, Native `VirtualAlloc` JIT, Win32 multi-threading runtime, direct WebAssembly 1.0 compiler & Spec VM, reduced-product static verifier (`Octagon DBM × Granger Congruence`), NLL borrow checker, executable algebraic effects, JSON-RPC 2.0 LSP, formatter, REPL, and standard library are implemented in 100% pure Aether (`11,098` LOC across `compiler/*.ae` + `std/*.ae`) — with ZERO Rust, ZERO C/C23, ZERO MSVC, ZERO Clang, ZERO LLVM, and ZERO external linker dependencies.**
 
-- **Compiler & Toolchain**: 10-crate modular Rust workspace (`21,062` LOC across `crates/`), zero compiler warnings in `--release`.
-- **Self-Hosted Compiler**: Pure-Aether native x86_64 PE64 compiler ([`selfhost/aetherc.ae`](selfhost/aetherc.ae), `1,890` LOC) emitting standalone Windows PE32+ `.exe` binaries directly from Aether source with **zero external compiler or linker** — verified bit-for-bit machine-code fixed point (`SHA-256(Stage-2.exe) == SHA-256(Stage-3.exe)`).
-- **Anti-Cheat Soundness, Safety, Leak & Tooling Audit**: **25/25 PASSED, 0 FAILED** ([`tests/audit_25.ps1`](tests/audit_25.ps1)).
-- **Performance (Intel Core i5-14600K, 14C/20T, 6/6 bit-exact checksum parity)**:
-  - **Scalar AOT**: **1.11× faster than MSVC C `/O2`**, **1.20× faster than Go 1.26**, **0.80× Rust 1.98 `-C opt-level=3`** (tying Rust `1.00×` on `nbody`, beating C `1.05×` & Rust `1.01×` on 50M `sieve`).
-  - **Multi-Core `parallel_for`**: **7.12× real multi-core speedup** on 20 threads (`48.84 ms` vs `347.71 ms` single-core Mandelbrot — **6.91× faster than single-core C** and **6.74× faster than single-core Rust**).
-  - **Compile Speed (Direct zero-dep x86_64 PE64)**: **59.06 ms** vs `333.66 ms` (`rustc`), `366.30 ms` (`go`), `2083.65 ms` (`MSVC cl`).
-
----
-
-## Architecture
-
-| Crate | Role |
-|---|---|
-| [`crates/aether-diag`](crates/aether-diag) | Multi-span colored Elm/Rust diagnostics with concrete counterexample rendering (`= counterexample: ...`) |
-| [`crates/aether-syntax`](crates/aether-syntax) | Lexer (newline-aware optional semicolons, hex/bin/oct/float/f-strings), Pratt/RD parser, AST, canonical formatter (`aether fmt`) |
-| [`crates/aether-types`](crates/aether-types) | Cycle-safe multi-file `use` loader, type & trait checker, algebraic effect row & `with pure` checker, Maranget-style pattern exhaustiveness checker, and **NLL Affine Ownership & Borrow Checker** (`E0301`–`E0306`) |
-| [`crates/aether-verify`](crates/aether-verify) | **Dynamic arbitrary-$N$ `i128` $2N \times 2N$ Octagon DBM $\times$ Granger Congruence ($a\mathbb{Z}+b$)** reduced product, Kleene widening ($\nabla$) + narrowing ($\Delta$), first-class refinement types, overflow & exact-div elision, concrete counterexample synthesis, JSON proof certificates |
-| [`crates/aether-ssa`](crates/aether-ssa) | Typed CFG SSA IR, Evidence-Passing algebraic effect lowering (allocation-free tail-resumptive + RAII-safe abortive unwind), unboxed stack structs/enums/tuples/arrays, deterministic LIFO RAII drops, constant folding, strength reduction, GVN/CSE, DCE |
-| [`crates/aether-backend-x64`](crates/aether-backend-x64) | Direct Intel SDM x86_64 encoder (GPR + SSE2 `f64` including `sqrtsd`), standalone **Windows PE32+ `.exe`** emitter (imports only `kernel32.dll`, zero linker), standalone **Linux ELF64** emitter, and **in-process Native x86_64 JIT** |
-| [`crates/aether-backend-wasm`](crates/aether-backend-wasm) | Direct zero-dependency **WebAssembly 1.0 (`.wasm`)** binary emitter (zero `wasm-ld`) + built-in **Wasm32 Spec Interpreter VM** (`aether wasm-run`) |
-| [`crates/aether-backend-aot`](crates/aether-backend-aot) | Native-`double` C23 optimizing emitter + Opaque-Pointer LLVM IR emitter (`--llvm`) + leak-tracked systems runtime (SwissTable `Map`, 8-ary Floyd `BinaryHeap`, 11-bit LSD Radix Sort, strict RFC 8259 JSON, FIPS 180-4 SHA-256, RFC 4648 Base64, CRC-32C, native OS threads `spawn`/`Chan[T]`/`parallel_for`) |
-| [`crates/aether-lsp`](crates/aether-lsp) | Real JSON-RPC 2.0 Language Server (`initialize`, `didOpen`, `didChange`, `publishDiagnostics`, Octagon$\times$Congruence `hover`, `definition`, `documentSymbol`, `completion`) |
-| [`crates/aether-cli`](crates/aether-cli) | Unified `aether` CLI (`build`, `run`, `test`, `check`, `verify`, `fmt`, `inspect`, `repl`, `wasm-run`, `lsp`) |
+- **100% Pure-Aether Compiler & Stdlib**: 15 compiler modules (`10,361` LOC in [`compiler/`](compiler/)) + 3 stdlib modules (`737` LOC in [`std/`](std/)) = **`11,098` LOC pure Aether** (historical Stage-0 Rust bootstrap preserved in Git commit `f0889ef`).
+- **Bit-for-Bit Full-Compiler Self-Hosting Fixed Point**: [`bin/aether.exe`](bin/aether.exe) (`608,256` bytes) compiles all 15 modules of itself directly into a standalone Windows x86_64 PE32+ executable in **`858 ms`** (importing **only 30 `kernel32.dll` Win32 APIs** — zero `msvcrt`, zero C runtime, zero linker):
+  ```text
+  SHA-256(Stage-2) == SHA-256(Stage-3)
+  == 44AC3037AEC076F3C74264307FB5C932E83DEC09CDC85009238E5F3B18FA592F
+  ```
+- **Anti-Cheat Soundness, Safety, Leak & Tooling Audit**: **25/25 PASSED, 0 FAILED** ([`tests/audit_25.ps1`](tests/audit_25.ps1)) executed directly by pure-Aether `bin/aether.exe` with zero Rust/Cargo/C/MSVC/Clang present.
+- **Zero-Dependency Native Performance (`Intel Core i5-14600K`, 14C/20T, 6/6 bit-exact checksum parity)**:
+  - **Compile Speed**: **`27.51 ms`** vs `278.55 ms` Go (**10.1× faster**), `302.01 ms` Rust (**11.0× faster**), `1,692.09 ms` MSVC C (**61.5× faster**).
+  - **Pure-Aether Direct x86_64+SSE2 Scalar**: **`1.00×` MSVC C `/O2`** on `collatz` & `tail_lcg`, **`0.91×` Rust `-O`** on 50M `sieve`, **`0.64×` C / `0.70×` Go geomean** across all 6 kernels — with **ZERO C/LLVM/MSVC backend**.
+  - **Pure-Aether Native Win32 20-Thread `parallel_for`**: **`121.67 ms`** (`6.47×` speedup vs sequential `787.41 ms`) — **`2.73×` faster than single-core Rust `-O` (`332.26 ms`)** and **`2.75×` faster than MSVC C `/O2` (`334.19 ms`)** with bit-exact checksum `188259895` and zero external runtime.
 
 ---
 
-## Quick Start
+## 100% Pure-Aether Architecture (`11,098` LOC)
 
-### Build the Toolchain
+| Module | LOC | Role |
+|---|---:|---|
+| [`compiler/common.ae`](compiler/common.ae) | 911 | Token/AST/Type/x64/PE64 tables, flat zero-GC arenas, structured diagnostics with concrete counterexamples & LSP diag storage |
+| [`compiler/lexer.ae`](compiler/lexer.ae) | 319 | Newline-aware lexer (`0x`/`0b`/`0o`/dec, pure-Aether IEEE-754 `f64` parser with zero `strtod`, string escapes, f-strings) |
+| [`compiler/parser.ae`](compiler/parser.ae) | 1,437 | Pratt + recursive-descent parser, cycle-safe multi-file `use` loader, refinement types, `requires`/`ensures`, `effect`/`handle`/`perform`/`resume`, `match`, `spawn`, `parallel_for`, `become`, `test` |
+| [`compiler/fmt.ae`](compiler/fmt.ae) | 123 | Canonical idempotent source formatter (`aether fmt [--write]`) |
+| [`compiler/types.ae`](compiler/types.ae) | 883 | Type checker, trait conformance (`E0210`), pattern exhaustiveness (`E0501`), effect row & `with pure` checker (`E0401`/`E0402`), and **NLL Borrow & Data-Race Checker** (`E0301`–`E0306`) |
+| [`compiler/verify.ae`](compiler/verify.ae) | 1,194 | **Dynamic arbitrary-$N$ `Octagon DBM × Granger Congruence (aZ+b)`** reduced product, Kleene widening, `requires`/`ensures`/`invariant`/Refinement verification (`V0001`–`V0004`), concrete counterexample synthesis, `--json` certificates, LSP hover invariants |
+| [`compiler/x64_enc.ae`](compiler/x64_enc.ae) | 309 | Complete Intel SDM x86_64 GPR (`RAX..R15`) + SSE2 (`XMM0..XMM15`, `sqrtsd`, `ucomisd`, `cvtsi2sd`, `cvttsd2si`) + `lock xadd` + SIB binary encoder |
+| [`compiler/x64_rt.ae`](compiler/x64_rt.ae) | 1,189 | Pure x86_64 Win64 runtime importing **only 30 `kernel32.dll` APIs**: leak-tracked `HeapAlloc`/`HeapFree` (`--check-leaks`), `Vec`/`Bytes`/`StringBuilder`/`Arena`/`str.*`, **Win32 multi-threading (`spawn`/`join`, `Chan[T]` via `CRITICAL_SECTION`+`CONDITION_VARIABLE`, 20-thread `parallel_for`)**, and **Executable Algebraic Effect Evidence Stack** |
+| [`compiler/x64_gen.ae`](compiler/x64_gen.ae) | 2,190 | **Optimizing Register-Allocating x86_64+SSE2 Codegen**: pins 5 hot `i64` locals to `RBX/R12..R15` and 10 hot `f64` locals to `XMM6..XMM15`, direct XMM0 evaluation, direct-flag branching, inline `sqrtsd`, inline Octagon-elided `Vec`/`Bytes` loads/stores, O(1) `jmp` `become` TCO, unboxed stack structs/enums/tuples/arrays, LIFO RAII drops, abortive `handle` unwind landing pads |
+| [`compiler/pe64.ae`](compiler/pe64.ae) | 244 | Standalone Windows x86_64 PE32+ `.exe` emitter (30 `kernel32.dll` imports, 16 MiB stack reserve, zero linker) |
+| [`compiler/elf64.ae`](compiler/elf64.ae) | 97 | Standalone Linux x86_64 ELF64 cross-compiler emitter |
+| [`compiler/jit.ae`](compiler/jit.ae) | 88 | In-process Native x86_64 JIT via Win32 `VirtualAlloc(PAGE_EXECUTE_READWRITE)` + live IAT resolution |
+| [`compiler/wasm.ae`](compiler/wasm.ae) | 835 | Direct zero-dependency WebAssembly 1.0 `.wasm` emitter + built-in **Wasm32 Spec Interpreter VM** (`wasm-run`) |
+| [`compiler/lsp.ae`](compiler/lsp.ae) | 262 | Real JSON-RPC 2.0 Language Server (`initialize`, `didOpen`/`didChange`, `publishDiagnostics`, `Octagon × Congruence` `hover`, `documentSymbol`, `shutdown`/`exit`) |
+| [`compiler/main.ae`](compiler/main.ae) | 280 | Unified pure-Aether CLI (`build`, `run`, `test`, `check`, `verify`, `fmt`, `inspect`, `repl`, `wasm-run`, `lsp`, `--version`, `--help`) |
+| [`std/runtime.ae`](std/runtime.ae) | 613 | Pure-Aether open-addressed `Map`, 8-ary Floyd `BinaryHeap`, Quicksort (`sort.asc`/`is_sorted`), strict RFC 8259 `json` validator/parser, FIPS 180-4 `sha256`, RFC 4648 `base64`, Castagnoli `crc32c` (0 leaked allocations!) |
+| [`std/ui.ae`](std/ui.ae) / [`std/math.ae`](std/math.ae) | 124 | Pure-Aether Wasm32 declarative binary DOM/CSSOM/Canvas UI library (`0` HTML tags) & math helpers |
+
+---
+
+## Quick Start (Zero Dependencies Needed!)
+
+[`bin/aether.exe`](bin/aether.exe) is the verified self-hosted pure-Aether compiler binary. No Rust, no C compiler, no MSVC, no Clang, no LLVM, and no linker are required.
+
+### Self-Rebuild Aether From Source & Verify Fixed Point
 
 ```powershell
-cargo build --release
-.\target\release\aether.exe --version
+.\bin\aether.exe build compiler\main.ae -o build\aether_s1.exe
+.\build\aether_s1.exe build compiler\main.ae -o build\aether_s2.exe
+.\build\aether_s2.exe build compiler\main.ae -o build\aether_s3.exe
+(Get-FileHash build\aether_s2.exe -Algorithm SHA256).Hash
+(Get-FileHash build\aether_s3.exe -Algorithm SHA256).Hash
+# Identical SHA-256: 44AC3037AEC076F3C74264307FB5C932E83DEC09CDC85009238E5F3B18FA592F
 ```
 
 ### Everyday CLI Commands
 
 ```powershell
 # Run instantly via in-process Native x86_64 JIT (with 0-byte memory leak audit)
-.\target\release\aether.exe run --jit --check-leaks examples\tour.ae
+.\bin\aether.exe run --jit --check-leaks examples\tour.ae
 
 # Build a standalone Windows PE64 .exe with ZERO external compiler or linker
-.\target\release\aether.exe build --backend=x64 examples\tour.ae -o build\tour.exe
+.\bin\aether.exe build examples\tour.ae -o build\tour.exe --check-leaks
 .\build\tour.exe
 
-# Build a standalone Linux x86_64 ELF64 binary (cross-compiled from Windows, zero linker)
-.\target\release\aether.exe build --backend=elf64 examples\tour.ae -o build\tour_linux
-
-# Build an optimizing native AOT executable with 0-byte leak verification
-.\target\release\aether.exe build --backend=aot --check-leaks examples\concurrency.ae -o build\conc.exe
+# Run native Win32 20-thread concurrency example (spawn, Chan[T], parallel_for, 0 leaks)
+.\bin\aether.exe build examples\concurrency.ae -o build\conc.exe --check-leaks
 .\build\conc.exe
 
+# Cross-compile standalone Linux x86_64 ELF64 binary directly from Windows
+.\bin\aether.exe build --backend=elf64 examples\tour.ae -o build\tour_linux
+
 # Build & run WebAssembly 1.0 directly (zero wasm-ld) via built-in Spec VM
-.\target\release\aether.exe build --backend=wasm32 examples\wasm_compute.ae -o build\compute.wasm
-.\target\release\aether.exe wasm-run build\compute.wasm fib 20
+.\bin\aether.exe build --backend=wasm32 examples\wasm_compute.ae -o build\compute.wasm
+.\bin\aether.exe wasm-run build\compute.wasm fib 20
 
 # Inspect Static Verification Proof Certificates (Octagon x Congruence)
-.\target\release\aether.exe verify --json examples\verify_showcase.ae
+.\bin\aether.exe verify --json examples\verify_showcase.ae
 
-# Run inline `test "..."` blocks, format code, inspect IR, or launch JIT REPL / LSP
-.\target\release\aether.exe test examples\unit_tests.ae
-.\target\release\aether.exe fmt examples\tour.ae
-.\target\release\aether.exe inspect --llvm examples\tour.ae
-.\target\release\aether.exe repl
-.\target\release\aether.exe lsp
+# Run inline `test "..."` blocks, format code, inspect x64 output, or launch JIT REPL / LSP
+.\bin\aether.exe test examples\unit_tests.ae
+.\bin\aether.exe fmt examples\tour.ae
+.\bin\aether.exe inspect --x64 examples\tour.ae
+.\bin\aether.exe repl
+.\bin\aether.exe lsp
 ```
 
 ---
@@ -93,9 +110,9 @@ fn divide_by_odd(a: i64, k: i64) -> i64 {
 }
 ```
 
-When an obligation fails (e.g., `safe_div(42, 0)` or `apply_discount(150)`), Aether synthesizes a concrete counterexample directly in the diagnostic (`= counterexample: p = 150`) and surfaces inferred invariants (`[-∞, +∞] ∩ 2Z+1`) on LSP hover.
+Failed obligations synthesize concrete counterexamples directly in CLI diagnostics and LSP (`= counterexample: p = 150`), while LSP hover surfaces inferred reduced-product invariants (`[-∞, +∞] ∩ 2Z+1`).
 
-### 2. True Executable Algebraic Effects (`effect` / `perform` / `handle` / `resume`)
+### 2. Executable Algebraic Effects (`effect` / `perform` / `handle` / `resume`)
 
 ```aether
 effect State {
@@ -109,8 +126,6 @@ fn bump() -> i64 with State {
     perform State.get()
 }
 
-// Compiled via Evidence-Passing: tail-resumptive handlers run allocation-free,
-// abortive handlers unwind deterministically while running all LIFO RAII drops (0-byte leaks).
 var s: i64 = 32
 let r = handle { bump() } with {
     State.get() => resume(s),
@@ -118,76 +133,56 @@ let r = handle { bump() } with {
 }
 ```
 
-### 3. NLL Borrow Checking, Unboxed Stack Values & Race-Free Multi-Core Concurrency
+Compiled directly to native x86_64 evidence-stack calls: tail-resumptive handlers run allocation-free, and abortive handlers unwind via landing pads while running all LIFO RAII drops (**0 leaked allocations**).
+
+### 3. NLL Borrow Checking, Unboxed Stack Values & Win32 Multi-Core Concurrency
 
 - Affine ownership (`take` move → `E0301`), immutability (`E0302`), XOR mutability (`&x` + `&mut x` → `E0303`), mutate-while-borrowed (`E0304`), dangling-reference-return prevention (`E0305`), and static data-race prevention in `parallel_for` (`E0306`).
-- User `struct` and `enum` values live **unboxed on the stack** (zero `malloc`), while heap containers (`Vec`, `Bytes`, `Map`, `BinaryHeap`, `Chan`, `OwnedStr`) are freed deterministically via LIFO RAII drops.
-- First-class OS threads (`spawn` / `join`), mutex+condvar `Chan[T]`, and work-partitioned `parallel_for`.
+- User `struct` and `enum` values live **unboxed on the stack** (zero `HeapAlloc`), while heap containers (`Vec`, `Bytes`, `Map`, `BinaryHeap`, `Chan`, `OwnedStr`, `StringBuilder`, `Arena`) are freed deterministically via LIFO RAII drops.
+- First-class Win32 OS threads (`spawn`/`join`), `CRITICAL_SECTION`+`CONDITION_VARIABLE` `Chan[T]`, and `GetSystemInfo`-scaled `parallel_for` implemented in pure x86_64 (`compiler/x64_rt.ae`).
 
 ---
 
-## Verified Benchmarks (`Intel Core i5-14600K`, 14C/20T, Windows x86_64)
+## Verified Zero-Dependency Benchmarks (`Intel Core i5-14600K`, 14C/20T, Windows x86_64)
 
 Reproduce: `pwsh -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1` (saved in [`bench/results.json`](bench/results.json)).
-Methodology: Identical pure scalar algorithms across all 4 languages, 1 warmup + 5 cyclic-interleaved rounds, median reported, **strict bit-exact checksum verification on every round**.
+Methodology: Identical pure scalar algorithms across all 4 languages, 1 warmup + 5 cyclic-interleaved rounds, median reported, **strict bit-exact checksum verification on every round**. **Aether 2.0 runs 100% through its own pure-Aether native x86_64+SSE2 compiler (`bin/aether.exe`) with ZERO C/MSVC/Clang/LLVM/Rust.**
 
-### Compile Times (`bench/bench_aether.ae` vs C / Rust / Go)
+### Compile Times (`bench/bench_aether.ae` vs Rust / Go / MSVC C)
 
-| Toolchain | Compile Time | Notes |
-|---|---:|---|
-| **Aether Direct x86_64 PE64 (`--backend=x64`)** | **59.06 ms** | **Zero external compiler/linker** (`kernel32.dll` only) |
-| Rust 1.98 (`rustc -C opt-level=3`) | 333.66 ms | LLVM backend |
-| Go 1.26 (`go build`) | 366.30 ms | Native Go compiler |
-| Aether Optimizing AOT (`--backend=aot`) | 1997.71 ms | Emits native-`double` C23 + invokes MSVC `/O2 /fp:precise` |
-| MSVC C 19.44 (`cl /O2 /Oi /Ot /fp:precise`) | 2083.65 ms | MSVC `vcvars64` + `cl.exe` + `link.exe` |
+| Toolchain | Compile Time | Ratio vs Aether 2.0 | Notes |
+|---|---:|---:|---|
+| **Aether 2.0 (`bin/aether.exe`, Pure-Aether x64)** | **27.51 ms** | **1.0×** | **Zero external compiler/linker** (`kernel32.dll` only) |
+| Go 1.26 (`go build`) | 278.55 ms | 10.1× slower | Native Go toolchain |
+| Rust 1.98 (`rustc -C opt-level=3`) | 302.01 ms | 11.0× slower | LLVM backend |
+| MSVC C 19.44 (`cl /O2 /Oi /Ot /fp:precise`) | 1,692.09 ms | 61.5× slower | `vcvars64` + `cl.exe` + `link.exe` |
 
-### Track A — Pure Scalar Kernels (Bit-Exact Parity Across All 4 Languages)
+### Track A — Pure Scalar Kernels (100% Pure-Aether Direct x86_64+SSE2 vs C/Rust/Go, 6/6 Bit-Exact)
 
-| Kernel | Aether AOT | MSVC C `/O2` | Aether vs C | Rust 1.98 `-O` | Aether vs Rust | Go 1.26 | Aether vs Go | Bit-Exact Checksum |
+| Kernel | Aether 2.0 (Pure x64) | MSVC C `/O2` | Aether vs C | Rust 1.98 `-O` | Aether vs Rust | Go 1.26 | Aether vs Go | Bit-Exact Checksum |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `mandelbrot` (`2000×2000 f64`) | 349.23 ms | 337.44 ms | 0.97× | 329.30 ms | 0.94× | 344.08 ms | 0.99× | `188259895` |
-| `nbody` (`5M f64` orbits) | **71.33 ms** | 75.12 ms | **1.05×** | 71.55 ms | **1.00×** | 141.30 ms | **1.98×** | `538264891` |
-| `collatz` (`1..2,000,000`) | 346.92 ms | 340.71 ms | 0.98× | 209.70 ms | 0.60× | 299.96 ms | 0.86× | `277182223` |
-| `sieve` (`50M` primes `Bytes`) | **239.98 ms** | 252.64 ms | **1.05×** | 242.25 ms | **1.01×** | 231.44 ms | 0.96× | `3001134` |
-| `quicksort` (`2M i64`) | 123.84 ms | 113.44 ms | 0.92× | 117.40 ms | 0.95× | 115.93 ms | 0.94× | `1625905169` |
-| `tail_lcg` (`50M become` steps) | **24.05 ms** | 47.70 ms | **1.98×** | 12.06 ms | 0.50× | 47.41 ms | **1.97×** | `2060502201` |
-| **Geometric Mean** | — | — | **1.11× C** | — | **0.80× Rust** | — | **1.20× Go** | **6/6 EXACT** |
+| `collatz` (`1..2,000,000`) | **348.75 ms** | 348.55 ms | **1.00×** | 208.70 ms | 0.60× | 305.16 ms | 0.87× | `277182223` |
+| `tail_lcg` (`50M become` steps) | **49.64 ms** | 49.48 ms | **1.00×** | 12.31 ms | 0.25× | 49.64 ms | **1.00×** | `2060502201` |
+| `sieve` (`50M` primes `Bytes`) | **327.56 ms** | 282.53 ms | **0.86×** | 298.30 ms | **0.91×** | 276.69 ms | 0.84× | `3001134` |
+| `quicksort` (`2M i64`) | 188.81 ms | 122.02 ms | 0.65× | 130.21 ms | 0.69× | 130.64 ms | 0.69× | `1625905169` |
+| `mandelbrot` (`2000×2000 f64`) | 800.25 ms | 334.19 ms | 0.42× | 332.26 ms | 0.42× | 341.97 ms | 0.43× | `188259895` |
+| `nbody` (`5M f64` orbits) | 263.20 ms | 75.11 ms | 0.29× | 71.60 ms | 0.27× | 142.34 ms | 0.54× | `538264891` |
+| **Geometric Mean** | — | — | **0.64× C** | — | **0.47× Rust** | — | **0.70× Go** | **6/6 EXACT** |
 
-> *Honest note on Rust `collatz`/`tail_lcg`*: `rustc` uses LLVM, which lowers `if (n & 1) == 0` to branchless `cmov` and unrolls `tail_lcg` with ILP, whereas Aether's `--backend=aot` invoked MSVC `cl.exe` on this host (no `clang` installed in PATH). Aether also supports `--llvm` IR emission (`aether inspect --llvm`).
+> *Honest engineering note*: Aether 2.0 intentionally has **zero** LLVM/MSVC/Clang backend — every single machine instruction above is emitted directly by our `2,190`-line pure-Aether register-allocating x86_64+SSE2 codegen (`compiler/x64_gen.ae`) in `27.51 ms`. Because it does not yet perform LLVM-style SIMD auto-vectorization or global instruction scheduling/LICM, FP-heavy `nbody`/`mandelbrot` trail LLVM/MSVC on single-core scalar throughput while integer loops (`collatz`, `tail_lcg`, `sieve`) already match `0.86×–1.00×` MSVC `/O2` and Rust `-O`.
 
-### Track B — Native Multi-Core `parallel_for` (20 Threads vs Single-Core)
+### Track B — Pure-Aether Native Win32 20-Thread `parallel_for` (ZERO C/LLVM/OpenMP!)
 
-| Mode (`bench/bench_parallel.ae`, `2000×2000` Mandelbrot) | Time | Speedup | Checksum |
+| Mode (`bench/bench_parallel.ae`, `2000×2000` Mandelbrot) | Time | Speedup | Bit-Exact Checksum |
 |---|---:|---:|---:|
-| Single-Core Sequential | 347.71 ms | 1.00× | `188259895` |
-| **Aether `parallel_for` (20 hardware threads)** | **48.84 ms** | **7.12×** (**6.91× vs C**, **6.74× vs Rust**) | `188259895` |
-
-### Track C — Zero-Dependency Direct x86_64 PE64 Backend (`--backend=x64`)
-
-Compiled directly to native x86_64 machine code + PE32+ headers in **59.06 ms** (zero MSVC, zero Clang, zero linker) with **6/6 bit-exact checksum parity**:
-`mandelbrot` `1120.04 ms` · `nbody` `206.36 ms` (hardware `sqrtsd`) · `collatz` `873.51 ms` · `sieve` `511.72 ms` · `quicksort` `299.83 ms` · `tail_lcg` `126.17 ms`.
-
----
-
-## Bit-for-Bit Self-Hosted Native Machine-Code Fixed Point
-
-[`selfhost/aetherc.ae`](selfhost/aetherc.ae) (`1,890` LOC of pure Aether) implements a complete lexer, recursive-descent parser, x86_64 machine-code assembler, and Windows PE32+ `.exe` emitter using zero external compilers or linkers:
-
-1. **Stage-0 → Stage-1**: `aether.exe build --backend=x64 selfhost/aetherc.ae -o build/aetherc_stage1.exe` (`120,320` bytes)
-2. **Stage-1 → Stage-2**: `aetherc_stage1.exe selfhost/aetherc.ae build/aetherc_stage2.exe` (`98,304` bytes, 92 functions compiled)
-3. **Stage-2 → Stage-3**: `aetherc_stage2.exe selfhost/aetherc.ae build/aetherc_stage3.exe` (`98,304` bytes, 92 functions compiled)
-4. **Fixed Point**:
-   ```text
-   SHA-256(aetherc_stage2.exe) == SHA-256(aetherc_stage3.exe)
-   == F3AA84C5F456976A3F02ECA3DE5D5C4E6DD23031F64155C34200DB4DDC7E6C3D
-   ```
-5. **Stage-3 End-to-End Verification**: Stage-3 compiles [`examples/selfhost_target.ae`](examples/selfhost_target.ae) into a standalone `5,120`-byte native PE64 executable that runs and outputs `collatz(27)=111`, `primes(<=10000)=1229`.
+| Pure-Aether Single-Core Sequential | 787.41 ms | 1.00× | `188259895` |
+| **Pure-Aether `parallel_for` (20 Win32 threads)** | **121.67 ms** | **6.47×** (**2.75× faster than single-core C**, **2.73× faster than Rust**, **2.81× faster than Go**) | `188259895` |
 
 ---
 
 ## Pure-Aether Wasm32 Declarative UI Showcase
 
-[`site/app.ae`](site/app.ae) + [`std/ui.ae`](std/ui.ae) compile directly to [`site/aether_site.wasm`](site/aether_site.wasm) (`12,374` bytes, `32.11 ms`, zero `wasm-ld`) with **0 HTML tags (`<div`/`<section`/`<span`/`</`) inside the `.wasm` binary** and a minimal binary DOM/CSSOM/Canvas bridge in [`site/index.html`](site/index.html). Verified live in both Node.js v24 V8 (`WebAssembly.validate == true`) and Chromium browser (animated Aether Field + live `f64` Mandelbrot pixel shader, interactive Octagon$\times$Congruence prover buttons, and live Wasm32 `Collatz(100k) = 10,753,840`, zero console errors).
+[`site/app.ae`](site/app.ae) + [`std/ui.ae`](std/ui.ae) compile directly via `.\bin\aether.exe build --backend=wasm32 site\app.ae -o site\aether_site.wasm` (`7,292` bytes, **`5 ms`**, zero `wasm-ld`) with **0 HTML tags (`<div`/`<section`/`innerHTML`) inside the `.wasm` binary** and a minimal binary DOM/CSSOM/Canvas bridge in [`site/index.html`](site/index.html). Verified live in Node.js v24 V8 (`WebAssembly.validate == true`, `Collatz(100k) = 10,753,840`) and Chromium browser (animated Aether Field + live `f64` Mandelbrot fractal, interactive Octagon$\times$Congruence prover buttons, zero console errors).
 
 ---
 
@@ -197,8 +192,8 @@ Compiled directly to native x86_64 machine code + PE32+ headers in **59.06 ms** 
 - **Language Specification**: [`docs/SPEC.md`](docs/SPEC.md)
 - **Forensic Comparison vs Ichor 0.1.0**: [`docs/VS_ICHOR.md`](docs/VS_ICHOR.md)
 
-## Honest Scope & Current Boundaries
+## Honest Scope & Boundaries
 
-- **Direct x86_64 backend (`--backend=x64`)** covers standalone PE64/ELF64 and in-process JIT without external tools, using a fast linear stack-slot codegen (~2–3× slower than optimizing AOT, ideal for sub-60ms dev builds and self-hosting); maximum scalar optimization uses `--backend=aot` (C23 → MSVC/Clang) or `--llvm`.
-- **Self-hosted compiler (`selfhost/aetherc.ae`)** implements the full core systems subset needed to compile itself and native programs directly to PE64 machine code (functions, structs/globals/arrays, `Vec`/`Bytes`, `while`/`for`, File I/O, PE32+ linking), while the 10-crate Stage-0 toolchain adds the full Octagon$\times$Congruence verifier, NLL borrow checker, algebraic effects, Wasm32 backend, and LSP server.
-- **Algebraic effects**: Tail-resumptive and single-shot abortive handlers are fully implemented with deterministic LIFO RAII unwinding (0-byte leaks); multi-shot delimited continuations (`resume` called multiple times per `perform`) are out of scope for v1.0.
+- **Single-platform native runtime binary**: `bin/aether.exe` runs natively on Windows x86_64 (importing only `kernel32.dll`), and cross-compiles Linux x86_64 ELF64 (`--backend=elf64`) and portable WebAssembly 1.0 (`--backend=wasm32`); ARM64/macOS backends are not yet implemented.
+- **Optimization ceiling**: Our pure-Aether codegen performs GPR/XMM register pinning, direct-flag branching, inline `sqrtsd`, inline Octagon-elided indexing, and O(1) `become` TCO in `27.5 ms` compile time; full SSA loop-invariant code motion and AVX2/SSE SIMD auto-vectorization are future milestones.
+- **Algebraic effects**: Tail-resumptive and single-shot abortive handlers are fully supported with deterministic LIFO RAII unwinding (0 leaked allocations); multi-shot delimited continuations (`resume` called multiple times per `perform`) are out of scope for v2.0.

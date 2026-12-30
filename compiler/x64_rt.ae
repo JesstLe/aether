@@ -1055,6 +1055,14 @@ pub fn emit_all_x64_runtime(is_elf: i64) {
     x_mov_rm64(RAX, RBX, 96)
     x_cmp_ri32(RAX, 0)
     let cr_rdy = x_jcc_rel32(CC_G)
+    // If channel is closed and empty, return 0 immediately (Go close() semantics, zero deadlock!)
+    x_mov_rm64(RAX, RBX, 104)
+    x_test_rr(RAX, RAX)
+    let cr_open = x_jcc_rel32(CC_E)
+    x_mov_rr(RCX, RBX); x_call_iat(IMP_LEAVE_CS)
+    x_mov_ri64(RAX, 0)
+    x_add_ri32(RSP, 40); x_pop(R12); x_pop(RBX); x_ret()
+    patch_rel(cr_open, cpos())
     x_lea_rm(RCX, RBX, 48); x_mov_rr(RDX, RBX); x_mov_ri64(R8, 4294967295)
     x_call_iat(IMP_SLEEP_CV)
     patch_rel(x_jmp_rel32(), cr_w)
@@ -1114,6 +1122,9 @@ pub fn emit_all_x64_runtime(is_elf: i64) {
     x_push(RBX); x_push(R12); x_push(R13); x_sub_ri32(RSP, 32)
     x_mov_rr(RBX, RCX); x_mov_rr(R12, RDX); x_mov_ri64(R13, 0)
     x_mov_rr(RCX, RBX); x_call_iat(IMP_ENTER_CS)
+    x_mov_rm64(RAX, RBX, 104)
+    x_test_rr(RAX, RAX)
+    let cts_closed = x_jcc_rel32(CC_NE)
     x_mov_rm64(RAX, RBX, 96); x_mov_rm64(RDX, RBX, 72)
     x_cmp_rr(RAX, RDX)
     let cts_full = x_jcc_rel32(CC_GE)
@@ -1128,10 +1139,31 @@ pub fn emit_all_x64_runtime(is_elf: i64) {
     x_mov_rm64(RAX, RBX, 96); x_add_ri32(RAX, 1); x_mov_mr64(RBX, 96, RAX)
     x_lea_rm(RCX, RBX, 48); x_call_iat(IMP_WAKE_CV)
     x_mov_ri64(R13, 1)
+    patch_rel(cts_closed, cpos())
     patch_rel(cts_full, cpos())
     x_mov_rr(RCX, RBX); x_call_iat(IMP_LEAVE_CS)
     x_mov_rr(RAX, R13)
     x_add_ri32(RSP, 32); x_pop(R13); x_pop(R12); x_pop(RBX); x_ret()
+
+    let _ = def_sym_cstr("__rt_chan_close")
+    x_push(RBX); x_sub_ri32(RSP, 32)
+    x_mov_rr(RBX, RCX)
+    x_mov_rr(RCX, RBX); x_call_iat(IMP_ENTER_CS)
+    x_mov_ri64(RAX, 1); x_mov_mr64(RBX, 104, RAX)
+    x_lea_rm(RCX, RBX, 48); x_call_iat(IMP_WAKE_CV)
+    x_lea_rm(RCX, RBX, 56); x_call_iat(IMP_WAKE_CV)
+    x_mov_rr(RCX, RBX); x_call_iat(IMP_LEAVE_CS)
+    x_mov_ri64(RAX, 0)
+    x_add_ri32(RSP, 32); x_pop(RBX); x_ret()
+
+    let _ = def_sym_cstr("__rt_chan_is_closed")
+    x_push(RBX); x_push(R12); x_sub_ri32(RSP, 40)
+    x_mov_rr(RBX, RCX)
+    x_mov_rr(RCX, RBX); x_call_iat(IMP_ENTER_CS)
+    x_mov_rm64(R12, RBX, 104)
+    x_mov_rr(RCX, RBX); x_call_iat(IMP_LEAVE_CS)
+    x_mov_rr(RAX, R12)
+    x_add_ri32(RSP, 40); x_pop(R12); x_pop(RBX); x_ret()
 
     let _ = def_sym_cstr("__rt_chan_len")
     x_push(RBX); x_push(R12); x_sub_ri32(RSP, 40)
@@ -1275,17 +1307,199 @@ pub fn emit_all_x64_runtime(is_elf: i64) {
     let ef_miss = x_jcc_rel32(CC_L)
     x_imul_ri32(R11, R10, 24); x_add_ri32(R11, 24); x_add_rr(R11, RBX)
     x_mov_rm64(RAX, R11, 0)
+    // Mask off bit 62 (multi-shot flag) when comparing effect/op key!
+    x_mov_ri64(RDX, 4611686018427387903)
+    x_and_rr(RAX, RDX)
     x_cmp_rr(RAX, RCX)
     let ef_hit = x_jcc_rel32(CC_E)
     x_sub_ri32(R10, 1); patch_rel(x_jmp_rel32(), efl)
     patch_rel(ef_hit, cpos())
+    // Check if bit 62 (multi-shot delimited continuation handler) is set!
+    x_mov_rm64(RAX, R11, 0)
+    x_shr_imm(RAX, 62)
+    x_test_ri32(RAX, 1)
+    let ef_mshot = x_jcc_rel32(CC_NE)
     x_mov_rm64(RAX, R11, 8)  // handler fn_ptr
     x_mov_rm64(RCX, R11, 16) // env_ptr
     x_mov_rr(RDX, R12); x_mov_rr(R8, R13); x_mov_rr(R9, R14)
     x_call_r(RAX)
     x_add_ri32(RSP, 40); x_pop(R14); x_pop(R13); x_pop(R12); x_pop(RBX); x_ret()
+    patch_rel(ef_mshot, cpos())
+    x_lea_data(RAX, DATA_FIBER_CTX); x_mov_mr64(RAX, 32, R14) // save a2
+    x_mov_rm64(RCX, R11, 8)  // hfn
+    x_mov_rm64(RDX, R11, 16) // env
+    x_mov_rr(R8, R12); x_mov_rr(R9, R13)
+    x_call_sym(sym_cstr("__rt_mshot_capture"))
+    x_add_ri32(RSP, 40); x_pop(R14); x_pop(R13); x_pop(R12); x_pop(RBX); x_ret()
     patch_rel(ef_miss, cpos())
     x_mov_ri64(RCX, 105); x_call_iat(IMP_EXIT_PROCESS)
+
+    // -----------------------------------------------------------------------
+    // 9b. True Native x86_64 Multi-Shot Delimited Continuations (Zero-GC, 0 Leaks!)
+    // DATA_FIBER_CTX layout (8192B):
+    //   +0=fiber_top, +8=fiber_base, +16=host_sp, +24=cont_sp, +32=scratch_a2
+    //   +40..+144 = capture temp [rsp,rbp,rbx,rsi,rdi,r12,r13,r14,r15,hfn,env,a0,a1]
+    //   +256..+512 = cont_stack[0..31] (Cont*)
+    //   +1024..+3584 = host_frames[0..31] (80B each: rsp,rbp,rbx,rsi,rdi,r12..r15,ret_rip)
+    // -----------------------------------------------------------------------
+    let _ = def_sym_cstr("__rt_mshot_fiber_tramp")
+    // Reached on fiber stack when body_fn returns RAX -> pop Host Frame & jump to host ret_rip!
+    x_lea_data(R11, DATA_FIBER_CTX)
+    x_mov_rm64(RCX, R11, 16); x_sub_ri32(RCX, 1); x_mov_mr64(R11, 16, RCX)
+    x_imul_ri32(RCX, RCX, 80); x_add_ri32(RCX, 1024); x_add_rr(R11, RCX)
+    x_mov_rm64(RSP, R11, 0);  x_mov_rm64(RBP, R11, 8)
+    x_mov_rm64(RBX, R11, 16); x_mov_rm64(RSI, R11, 24); x_mov_rm64(RDI, R11, 32)
+    x_mov_rm64(R12, R11, 40); x_mov_rm64(R13, R11, 48); x_mov_rm64(R14, R11, 56); x_mov_rm64(R15, R11, 64)
+    x_mov_rm64(R10, R11, 72)
+    x_jmp_r(R10)
+
+    let _ = def_sym_cstr("__rt_mshot_enter")
+    // Win64: RCX = body_fn, RDX = env_ptr -> RAX = final handled result (0 leaks!)
+    x_push(RBP); x_push(RBX); x_push(RSI); x_push(RDI); x_push(R12); x_push(R13); x_push(R14); x_push(R15)
+    x_sub_ri32(RSP, 56) // 8*8 + ret(8) + 56 = 128 (%16==0!)
+    x_mov_rr(R12, RCX); x_mov_rr(R13, RDX)
+    x_mov_ri64(RCX, 65536); x_call_sym(sym_cstr("__rt_raw_alloc"))
+    x_mov_rr(R14, RAX) // fiber_base
+    x_lea_data(R11, DATA_FIBER_CTX)
+    x_mov_rm64(RAX, R11, 0); x_mov_mr64(RSP, 32, RAX) // save prev fiber_top
+    x_mov_rm64(RAX, R11, 8); x_mov_mr64(RSP, 40, RAX) // save prev fiber_base
+    x_mov_rr(R15, R14); x_add_ri32(R15, 65472); x_and_ri32(R15, -16) // fiber_top (16B aligned!)
+    x_mov_mr64(R11, 0, R15); x_mov_mr64(R11, 8, R14)
+    // Push Host Frame onto host_frames[host_sp++] with ret_rip = mshot_enter_done!
+    x_mov_rm64(RCX, R11, 16); x_mov_rr(RDX, RCX); x_add_ri32(RDX, 1); x_mov_mr64(R11, 16, RDX)
+    x_imul_ri32(RCX, RCX, 80); x_add_ri32(RCX, 1024); x_add_rr(R11, RCX)
+    x_mov_mr64(R11, 0, RSP);  x_mov_mr64(R11, 8, RBP)
+    x_mov_mr64(R11, 16, RBX); x_mov_mr64(R11, 24, RSI); x_mov_mr64(R11, 32, RDI)
+    x_mov_mr64(R11, 40, R12); x_mov_mr64(R11, 48, R13); x_mov_mr64(R11, 56, R14); x_mov_mr64(R11, 64, R15)
+    // Compute ret_rip = mshot_enter_done via RIP-relative lea (patched below!)
+    // `lea rax, [rip + disp32]` = 48 8D 05 disp32
+    e8(72); e8(141); e8(5); let done_lea_p = cpos(); e32(0)
+    x_mov_mr64(R11, 72, RAX)
+    // Switch RSP to fiber_top, push __rt_mshot_fiber_tramp (RSP%16==8), invoke body_fn(env)!
+    x_mov_rr(RSP, R15)
+    x_lea_fn(RAX, sym_cstr("__rt_mshot_fiber_tramp"))
+    x_push(RAX)
+    x_mov_rr(RCX, R13)
+    x_jmp_r(R12)
+    let enter_done_p = cpos()
+    patch_rel(done_lea_p, enter_done_p)
+    x_mov_rr(RBX, RAX) // preserve final result
+    x_lea_data(R11, DATA_FIBER_CTX)
+    x_mov_rm64(RAX, RSP, 32); x_mov_mr64(R11, 0, RAX)
+    x_mov_rm64(RAX, RSP, 40); x_mov_mr64(R11, 8, RAX)
+    x_mov_rr(RCX, R14); x_call_sym(sym_cstr("__rt_raw_free"))
+    x_mov_rr(RAX, RBX)
+    x_add_ri32(RSP, 56)
+    x_pop(R15); x_pop(R14); x_pop(R13); x_pop(R12); x_pop(RDI); x_pop(RSI); x_pop(RBX); x_pop(RBP); x_ret()
+
+    let _ = def_sym_cstr("__rt_mshot_capture")
+    // Called on fiber stack: RCX=hfn, RDX=env, R8=a0, R9=a1; [RSP] = return addr in __rt_eff_perform!
+    x_lea_data(R11, DATA_FIBER_CTX)
+    x_mov_mr64(R11, 40, RSP);  x_mov_mr64(R11, 48, RBP)
+    x_mov_mr64(R11, 56, RBX);  x_mov_mr64(R11, 64, RSI); x_mov_mr64(R11, 72, RDI)
+    x_mov_mr64(R11, 80, R12);  x_mov_mr64(R11, 88, R13); x_mov_mr64(R11, 96, R14); x_mov_mr64(R11, 104, R15)
+    x_mov_mr64(R11, 112, RCX); x_mov_mr64(R11, 120, RDX); x_mov_mr64(R11, 128, R8); x_mov_mr64(R11, 136, R9)
+    // Pop top Host Frame & switch RSP back to OS stack BEFORE allocating Cont (fiber stack untouched!)
+    x_mov_rm64(RAX, R11, 16); x_sub_ri32(RAX, 1); x_mov_mr64(R11, 16, RAX)
+    x_imul_ri32(RAX, RAX, 80); x_add_ri32(RAX, 1024); x_add_rr(RAX, R11) // RAX = &host_frame
+    x_mov_rm64(RSP, RAX, 0)
+    x_sub_ri32(RSP, 128) // 128%16==0! [rsp+32..+104]=host_frame copy, [rsp+112]=Cont*, [rsp+120]=result
+    // Clean copy of 80B Host Frame to [rsp+32..+104]
+    x_mov_rm64(RDX, RAX, 0);  x_mov_mr64(RSP, 32, RDX)
+    x_mov_rm64(RDX, RAX, 8);  x_mov_mr64(RSP, 40, RDX)
+    x_mov_rm64(RDX, RAX, 16); x_mov_mr64(RSP, 48, RDX)
+    x_mov_rm64(RDX, RAX, 24); x_mov_mr64(RSP, 56, RDX)
+    x_mov_rm64(RDX, RAX, 32); x_mov_mr64(RSP, 64, RDX)
+    x_mov_rm64(RDX, RAX, 40); x_mov_mr64(RSP, 72, RDX)
+    x_mov_rm64(RDX, RAX, 48); x_mov_mr64(RSP, 80, RDX)
+    x_mov_rm64(RDX, RAX, 56); x_mov_mr64(RSP, 88, RDX)
+    x_mov_rm64(RDX, RAX, 64); x_mov_mr64(RSP, 96, RDX)
+    x_mov_rm64(RDX, RAX, 72); x_mov_mr64(RSP, 104, RDX)
+    // Allocate Cont (96B) on OS stack -> RBX
+    x_mov_ri64(RCX, 96); x_call_sym(sym_cstr("__rt_raw_alloc")); x_mov_rr(RBX, RAX)
+    x_mov_mr64(RSP, 112, RBX)
+    x_lea_data(R11, DATA_FIBER_CTX)
+    x_mov_rm64(R12, R11, 40) // cap_rsp
+    x_mov_rm64(R13, R11, 0)  // fiber_top
+    x_sub_rr(R13, R12)       // slice_len = fiber_top - cap_rsp
+    x_mov_mr64(RBX, 0, R12); x_mov_mr64(RBX, 8, R13)
+    x_mov_rm64(RAX, R11, 48); x_mov_mr64(RBX, 16, RAX)
+    x_mov_rm64(RAX, R11, 56); x_mov_mr64(RBX, 24, RAX)
+    x_mov_rm64(RAX, R11, 64); x_mov_mr64(RBX, 32, RAX)
+    x_mov_rm64(RAX, R11, 72); x_mov_mr64(RBX, 40, RAX)
+    x_mov_rm64(RAX, R11, 80); x_mov_mr64(RBX, 48, RAX)
+    x_mov_rm64(RAX, R11, 88); x_mov_mr64(RBX, 56, RAX)
+    x_mov_rm64(RAX, R11, 96); x_mov_mr64(RBX, 64, RAX)
+    x_mov_rm64(RAX, R11, 104); x_mov_mr64(RBX, 72, RAX)
+    // Allocate slice_buf (R13 bytes) and copy fiber slice [R12 .. R12+R13)
+    x_mov_rr(RCX, R13); x_call_sym(sym_cstr("__rt_raw_alloc"))
+    x_mov_mr64(RBX, 80, RAX)
+    x_mov_ri64(RCX, 0)
+    let mc_cp = cpos()
+    x_cmp_rr(RCX, R13)
+    let mc_cpd = x_jcc_rel32(CC_GE)
+    x_mov_rm64_sib(RDX, R12, RCX, 0); x_mov_mr64_sib(RAX, RCX, 0, RDX)
+    x_add_ri32(RCX, 8); patch_rel(x_jmp_rel32(), mc_cp)
+    patch_rel(mc_cpd, cpos())
+    // Push Cont* (RBX) onto cont_stack[cont_sp++]
+    x_lea_data(R11, DATA_FIBER_CTX)
+    x_mov_rm64(RCX, R11, 24); x_mov_rr(RDX, RCX); x_add_ri32(RDX, 1); x_mov_mr64(R11, 24, RDX)
+    x_shl_imm(RCX, 3); x_add_ri32(RCX, 256); x_add_rr(RCX, R11)
+    x_mov_mr64(RCX, 0, RBX)
+    // Invoke handler arm: hfn(env, a0, a1, a2) on OS stack!
+    x_mov_rm64(RAX, R11, 112) // hfn
+    x_mov_rm64(RCX, R11, 120) // env
+    x_mov_rm64(RDX, R11, 128) // a0
+    x_mov_rm64(R8,  R11, 136) // a1
+    x_mov_rm64(R9,  R11, 32)  // a2
+    x_call_r(RAX)
+    x_mov_mr64(RSP, 120, RAX) // save handler result
+    // Pop cont_stack & free Cont.slice_buf + Cont (0 leaks!)
+    x_lea_data(R11, DATA_FIBER_CTX)
+    x_mov_rm64(RCX, R11, 24); x_sub_ri32(RCX, 1); x_mov_mr64(R11, 24, RCX)
+    x_mov_rm64(RBX, RSP, 112)
+    x_mov_rm64(RCX, RBX, 80); x_call_sym(sym_cstr("__rt_raw_free"))
+    x_mov_rr(RCX, RBX); x_call_sym(sym_cstr("__rt_raw_free"))
+    // Restore result, host regs & return to host ret_rip!
+    x_mov_rm64(RAX, RSP, 120)
+    x_mov_rm64(RBP, RSP, 40); x_mov_rm64(RBX, RSP, 48); x_mov_rm64(RSI, RSP, 56); x_mov_rm64(RDI, RSP, 64)
+    x_mov_rm64(R12, RSP, 72); x_mov_rm64(R13, RSP, 80); x_mov_rm64(R14, RSP, 88); x_mov_rm64(R15, RSP, 96)
+    x_mov_rm64(R10, RSP, 104)
+    x_add_ri32(RSP, 128)
+    x_jmp_r(R10)
+
+    let _ = def_sym_cstr("__rt_mshot_resume")
+    // Called on OS stack from handler arm: RCX = resume_val -> returns body's result in RAX!
+    x_mov_rm64(R10, RSP, 0) // caller's return RIP
+    x_add_ri32(RSP, 8)      // OS RSP is now 16B aligned!
+    x_lea_data(R11, DATA_FIBER_CTX)
+    // Push Host Frame onto host_frames[host_sp++]
+    x_mov_rm64(RDX, R11, 16); x_mov_rr(R8, RDX); x_add_ri32(R8, 1); x_mov_mr64(R11, 16, R8)
+    x_imul_ri32(RDX, RDX, 80); x_add_ri32(RDX, 1024); x_add_rr(RDX, R11)
+    x_mov_mr64(RDX, 0, RSP);  x_mov_mr64(RDX, 8, RBP)
+    x_mov_mr64(RDX, 16, RBX); x_mov_mr64(RDX, 24, RSI); x_mov_mr64(RDX, 32, RDI)
+    x_mov_mr64(RDX, 40, R12); x_mov_mr64(RDX, 48, R13); x_mov_mr64(RDX, 56, R14); x_mov_mr64(RDX, 64, R15)
+    x_mov_mr64(RDX, 72, R10)
+    // Peek top Cont* -> R11
+    x_mov_rm64(R8, R11, 24); x_sub_ri32(R8, 1); x_shl_imm(R8, 3); x_add_ri32(R8, 256); x_add_rr(R8, R11)
+    x_mov_rm64(R11, R8, 0) // Cont*
+    // Restore fiber stack bytes [Cont.slice_buf .. +slice_len) -> [Cont.fiber_rsp ..)
+    x_mov_rm64(R8, R11, 0)   // dst = fiber_rsp
+    x_mov_rm64(R9, R11, 8)   // len = slice_len
+    x_mov_rm64(R10, R11, 80) // src = slice_buf
+    x_mov_ri64(RDX, 0)
+    let mr_cp = cpos()
+    x_cmp_rr(RDX, R9)
+    let mr_cpd = x_jcc_rel32(CC_GE)
+    x_mov_rm64_sib(RAX, R10, RDX, 0); x_mov_mr64_sib(R8, RDX, 0, RAX)
+    x_add_ri32(RDX, 8); patch_rel(x_jmp_rel32(), mr_cp)
+    patch_rel(mr_cpd, cpos())
+    // Put resume_val into RAX, restore fiber RSP + callee-saved regs, and `ret` into __rt_eff_perform!
+    x_mov_rr(RAX, RCX)
+    x_mov_rm64(RSP, R11, 0);  x_mov_rm64(RBP, R11, 16)
+    x_mov_rm64(RBX, R11, 24); x_mov_rm64(RSI, R11, 32); x_mov_rm64(RDI, R11, 40)
+    x_mov_rm64(R12, R11, 48); x_mov_rm64(R13, R11, 56); x_mov_rm64(R14, R11, 64); x_mov_rm64(R15, R11, 72)
+    x_ret()
 
     let _ = def_sym_cstr("__rt_eff_is_aborted")
     x_lea_data(R9, DATA_EFF_STATE); x_mov_rm64(RAX, R9, 8); x_ret()

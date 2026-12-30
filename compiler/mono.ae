@@ -1,0 +1,429 @@
+// compiler/mono.ae — True Type-Specialized Monomorphization + Compile-Time Reflection (`@sizeof`/`@alignof`/`@fields`/`@type_name`)
+// 100% Pure Aether:
+//   - Specializes generic functions `fn max_val[T](a: T, b: T) -> T` on explicit `max_val[f64](...)` OR inferred calls!
+//   - Deep-clones AST replacing `TY_TPARAM_BASE + k` with concrete types (`i64`, `f64`, `f64x4`, `i64x4`, structs, enums...)
+//     so every specialization gets full native GPR/SSE2/AVX2 codegen & strict type/Octagon verification!
+//   - Resolves compile-time reflection (`@sizeof(T)`, `@alignof(T)`, `@fields(T)`, `@type_name(T)`) AFTER type substitution,
+//     so `@sizeof(T)` works BOTH outside AND inside generic functions!
+
+pub fn mono_ty_size(ty: i64) -> i64 {
+    if ty == TY_UNIT { return 0 }
+    if ty == TY_BOOL { return 1 }
+    if ty == TY_F64X4 || ty == TY_I64X4 { return 32 }
+    if ty == TY_TUPLE || ty == TY_FN || ty == TY_SLICE { return 16 }
+    if ty == TY_ARRAY { return 64 }
+    if ty >= TY_STRUCT_BASE && ty < TY_ENUM_BASE {
+        let sid = ty - TY_STRUCT_BASE
+        let fc = g_st_fcount[sid]
+        var sz = if fc > 0 { fc * 8 } else { 8 }
+        if g_st_packed[sid] == 0 {
+            let al = g_st_align[sid]
+            if al > 8 { sz = align_up(sz, al) }
+        }
+        return sz
+    }
+    if ty >= TY_ENUM_BASE && ty < TY_REF_BASE {
+        let eid = ty - TY_ENUM_BASE
+        let vs = g_en_vstart[eid]; let vc = g_en_vcount[eid]
+        var maxf: i64 = 0
+        var i: i64 = 0
+        while i < vc {
+            if g_env_fcount[vs + i] > maxf { maxf = g_env_fcount[vs + i] }
+            i += 1
+        }
+        return (1 + maxf) * 8
+    }
+    8
+}
+
+pub fn mono_ty_align(ty: i64) -> i64 {
+    if ty == TY_BOOL { return 1 }
+    if ty == TY_F64X4 || ty == TY_I64X4 { return 32 }
+    if ty >= TY_STRUCT_BASE && ty < TY_ENUM_BASE {
+        let sid = ty - TY_STRUCT_BASE
+        if g_st_packed[sid] != 0 { return 1 }
+        return g_st_align[sid]
+    }
+    8
+}
+
+pub fn mono_ty_fields(ty: i64) -> i64 {
+    if ty >= TY_STRUCT_BASE && ty < TY_ENUM_BASE { return g_st_fcount[ty - TY_STRUCT_BASE] }
+    if ty >= TY_ENUM_BASE && ty < TY_REF_BASE { return g_en_vcount[ty - TY_ENUM_BASE] }
+    if ty == TY_F64X4 || ty == TY_I64X4 { return 4 }
+    0
+}
+
+pub fn mono_ty_push_name(ty: i64) {
+    if ty == TY_I64 { let _ = sbuf_push_cstr("i64"); return }
+    if ty == TY_F64 { let _ = sbuf_push_cstr("f64"); return }
+    if ty == TY_BOOL { let _ = sbuf_push_cstr("bool"); return }
+    if ty == TY_STR { let _ = sbuf_push_cstr("str"); return }
+    if ty == TY_OWNSTR { let _ = sbuf_push_cstr("String"); return }
+    if ty == TY_UNIT { let _ = sbuf_push_cstr("unit"); return }
+    if ty == TY_F64X4 { let _ = sbuf_push_cstr("f64x4"); return }
+    if ty == TY_I64X4 { let _ = sbuf_push_cstr("i64x4"); return }
+    if ty == TY_BYTES { let _ = sbuf_push_cstr("Bytes"); return }
+    if ty == TY_VEC_I64 { let _ = sbuf_push_cstr("Vec_i64"); return }
+    if ty == TY_VEC_F64 { let _ = sbuf_push_cstr("Vec_f64"); return }
+    if ty == TY_PTR { let _ = sbuf_push_cstr("Ptr"); return }
+    if ty >= TY_STRUCT_BASE && ty < TY_ENUM_BASE {
+        let sid = ty - TY_STRUCT_BASE
+        let _ = sbuf_push_slice(g_st_off[sid], g_st_len[sid]); return
+    }
+    if ty >= TY_ENUM_BASE && ty < TY_REF_BASE {
+        let eid = ty - TY_ENUM_BASE
+        let _ = sbuf_push_slice(g_en_off[eid], g_en_len[eid]); return
+    }
+    let _ = sbuf_push_cstr("T")
+    bytes_push_i64(g_sbuf, ty)
+}
+
+pub fn mono_subst_ty(ty: i64, targs: Vec[i64]) -> i64 {
+    if ty >= TY_TPARAM_BASE {
+        let idx = ty - TY_TPARAM_BASE
+        if idx >= 0 && idx < targs.len() { return targs[idx] }
+        return TY_I64
+    }
+    if ty >= TY_MUTREF_BASE && ty < TY_TPARAM_BASE {
+        let inner = ty - TY_MUTREF_BASE
+        if inner >= TY_TPARAM_BASE { return TY_MUTREF_BASE + mono_subst_ty(inner, targs) }
+    }
+    if ty >= TY_REF_BASE && ty < TY_MUTREF_BASE {
+        let inner = ty - TY_REF_BASE
+        if inner >= TY_TPARAM_BASE { return TY_REF_BASE + mono_subst_ty(inner, targs) }
+    }
+    ty
+}
+
+pub fn mono_clone_node(node: i64, targs: Vec[i64]) -> i64 {
+    if node <= 0 { return 0 }
+    let k = g_nk[node]
+    let sp = g_nspan[node]
+    var na = g_na[node]; var nb = g_nb[node]; var nc = g_nc[node]; var nd = g_nd[node]; var ne = g_ne[node]
+
+    if k == NK_BLOCK {
+        na = mono_clone_node(na, targs)
+    } else if k == NK_LET {
+        na = mono_clone_node(na, targs)
+        nc = mono_subst_ty(nc, targs)
+        nd = mono_clone_node(nd, targs)
+    } else if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_BECOME || k == NK_TAKE || k == NK_TRY || k == NK_RESUME || k == NK_LOOP || k == NK_SPAWN || k == NK_DEFER || k == NK_STAGE || k == NK_CLOSURE {
+        na = mono_clone_node(na, targs)
+    } else if k == NK_ASSERT || k == NK_INDEX {
+        na = mono_clone_node(na, targs); nb = mono_clone_node(nb, targs)
+    } else if k == NK_UNARY {
+        nb = mono_clone_node(nb, targs)
+    } else if k == NK_BIN || k == NK_ASSIGN {
+        nb = mono_clone_node(nb, targs); nc = mono_clone_node(nc, targs)
+    } else if k == NK_IF {
+        na = mono_clone_node(na, targs); nb = mono_clone_node(nb, targs); nc = mono_clone_node(nc, targs)
+    } else if k == NK_WHILE {
+        na = mono_clone_node(na, targs); nb = mono_clone_node(nb, targs); nc = mono_clone_node(nc, targs)
+    } else if k == NK_FOR || k == NK_PARFOR {
+        nc = mono_clone_node(nc, targs); nd = mono_clone_node(nd, targs)
+    } else if k == NK_CAST {
+        na = mono_clone_node(na, targs); nb = mono_subst_ty(nb, targs)
+    } else if k == NK_FIELD || k == NK_TUP_IDX || k == NK_ARR_REP {
+        na = mono_clone_node(na, targs)
+    } else if k == NK_SLICE {
+        na = mono_clone_node(na, targs); nb = mono_clone_node(nb, targs); nc = mono_clone_node(nc, targs)
+    } else if k == NK_CALL {
+        na = mono_clone_node(na, targs)
+        if nd > 0 {
+            let nts = g_call_targs.len()
+            var ti: i64 = 0
+            while ti < nd {
+                g_call_targs.push(mono_subst_ty(g_call_targs[nc + ti], targs))
+                ti += 1
+            }
+            nc = nts
+        }
+    } else if k == NK_MCALL || k == NK_MATCH || k == NK_HANDLE {
+        na = mono_clone_node(na, targs)
+    } else if k == NK_MATCH_ARM {
+        na = mono_clone_node(na, targs); nb = mono_clone_node(nb, targs); nc = mono_clone_node(nc, targs)
+    } else if k == NK_HANDLE_ARM {
+        ne = mono_clone_node(ne, targs)
+    } else if k == NK_SELECT_ARM {
+        nd = mono_clone_node(nd, targs); ne = mono_clone_node(ne, targs)
+    } else if k == NK_REFLECT {
+        nb = mono_subst_ty(nb, targs)
+    }
+
+    let nid = new_node(k, na, nb, nc, nd, sp)
+    g_ne[nid] = ne
+    let co = g_ch_off[node]; let cl = g_ch_len[node]
+    if cl > 0 {
+        var ch: Vec[i64] = Vec.new()
+        if k == NK_STRUCT_LIT || (k == NK_ENUM_LIT && ne != 0) || k == NK_PAT_STRUCT || (k == NK_PAT_ENUM && ne != 0) {
+            var i: i64 = 0
+            while i + 2 < cl {
+                ch.push(g_ch[co + i]); ch.push(g_ch[co + i + 1]); ch.push(mono_clone_node(g_ch[co + i + 2], targs))
+                i += 3
+            }
+        } else if k == NK_CLOSURE {
+            var i: i64 = 0
+            while i + 2 < cl {
+                ch.push(g_ch[co + i]); ch.push(g_ch[co + i + 1]); ch.push(mono_subst_ty(g_ch[co + i + 2], targs))
+                i += 3
+            }
+        } else if k == NK_HANDLE_ARM {
+            var i: i64 = 0
+            while i < cl { ch.push(g_ch[co + i]); i += 1 }
+        } else {
+            var i: i64 = 0
+            while i < cl { ch.push(mono_clone_node(g_ch[co + i], targs)); i += 1 }
+        }
+        set_children(nid, ch)
+    }
+    nid
+}
+
+pub fn mono_infer_arg_ty(arg: i64, fi_caller: i64) -> i64 {
+    if arg <= 0 { return TY_I64 }
+    let k = g_nk[arg]
+    if k == NK_FLOAT { return TY_F64 }
+    if k == NK_BOOL { return TY_BOOL }
+    if k == NK_STR { return TY_STR }
+    if k == NK_CAST { return g_nb[arg] }
+    if k == NK_STRUCT_LIT {
+        let sid = find_struct(g_na[arg], g_nb[arg])
+        if sid >= 0 { return TY_STRUCT_BASE + sid }
+    }
+    if k == NK_ENUM_LIT || k == NK_PATH {
+        let eid = find_enum(g_na[arg], g_nb[arg])
+        if eid >= 0 { return TY_ENUM_BASE + eid }
+    }
+    if k == NK_IDENT {
+        let cid = find_const(g_na[arg], g_nb[arg])
+        if cid >= 0 { return g_const_ty[cid] }
+        let gid = find_global(g_na[arg], g_nb[arg])
+        if gid >= 0 { return g_glob_ty[gid] }
+        if fi_caller >= 0 {
+            let ps = g_fn_pstart[fi_caller]; let pc = g_fn_pcount[fi_caller]
+            var p: i64 = 0
+            while p < pc {
+                if slice_eq(g_fnp_off[ps + p], g_fnp_len[ps + p], g_na[arg], g_nb[arg]) != 0 {
+                    return g_fnp_ty[ps + p]
+                }
+                p += 1
+            }
+        }
+    }
+    TY_I64
+}
+
+pub fn mono_specialize_fn(fi: i64, targs: Vec[i64]) -> i64 {
+    let mstart = sbuf_push_slice(g_fn_off[fi], g_fn_len[fi])
+    var ti: i64 = 0
+    while ti < targs.len() {
+        let _ = sbuf_push_cstr("__")
+        mono_ty_push_name(targs[ti])
+        ti += 1
+    }
+    let mlen = g_sbuf.len() - mstart
+    let existing = find_fn(mstart, mlen)
+    if existing >= 0 { return existing }
+
+    let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+    let new_ps = g_fnp_off.len()
+    var p: i64 = 0
+    while p < pc {
+        g_fnp_off.push(g_fnp_off[ps + p]); g_fnp_len.push(g_fnp_len[ps + p])
+        g_fnp_ty.push(mono_subst_ty(g_fnp_ty[ps + p], targs))
+        g_fnp_mut.push(g_fnp_mut[ps + p]); g_fnp_refid.push(g_fnp_refid[ps + p])
+        p += 1
+    }
+    let new_req_s = g_fn_contracts.len()
+    let rs = g_fn_req_start[fi]; let rc = g_fn_req_count[fi]
+    var ri: i64 = 0
+    while ri < rc { g_fn_contracts.push(mono_clone_node(g_fn_contracts[rs + ri], targs)); ri += 1 }
+    let new_ens_s = g_fn_contracts.len()
+    let es = g_fn_ens_start[fi]; let ec = g_fn_ens_count[fi]
+    var ei: i64 = 0
+    while ei < ec { g_fn_contracts.push(mono_clone_node(g_fn_contracts[es + ei], targs)); ei += 1 }
+
+    let new_body = mono_clone_node(g_fn_body[fi], targs)
+    let new_idx = g_fn_nodes.len()
+    let fn_node = new_node(NK_FN, new_idx, new_body, 0, 0, g_fn_span[fi])
+    g_fn_nodes.push(fn_node)
+    g_fn_off.push(mstart); g_fn_len.push(mlen)
+    g_fn_ret.push(mono_subst_ty(g_fn_ret[fi], targs))
+    g_fn_is_pub.push(g_fn_is_pub[fi])
+    g_fn_is_pure.push(g_fn_is_pure[fi])
+    g_fn_is_test.push(0)
+    g_fn_tname_off.push(0); g_fn_tname_len.push(0)
+    g_fn_pstart.push(new_ps); g_fn_pcount.push(pc)
+    g_fn_req_start.push(new_req_s); g_fn_req_count.push(rc)
+    g_fn_ens_start.push(new_ens_s); g_fn_ens_count.push(ec)
+    g_fn_eff_start.push(g_fn_eff_start[fi]); g_fn_eff_count.push(g_fn_eff_count[fi])
+    g_fn_body.push(new_body); g_fn_span.push(g_fn_span[fi])
+    g_fn_tp_start.push(0); g_fn_tp_count.push(0)
+    g_fn_is_lemma.push(g_fn_is_lemma[fi])
+    g_fn_eff_poly.push(g_fn_eff_poly[fi])
+    new_idx
+}
+
+pub fn mono_resolve_reflect(node: i64) {
+    let kind = g_na[node]
+    let ty = g_nb[node]
+    if kind == 1 {
+        g_nk[node] = NK_INT; g_na[node] = mono_ty_size(ty); g_nb[node] = 0; g_nc[node] = 0; g_nty[node] = TY_I64
+        g_stat_staged += 1
+    } else if kind == 2 {
+        g_nk[node] = NK_INT; g_na[node] = mono_ty_align(ty); g_nb[node] = 0; g_nc[node] = 0; g_nty[node] = TY_I64
+        g_stat_staged += 1
+    } else if kind == 3 {
+        g_nk[node] = NK_INT; g_na[node] = mono_ty_fields(ty); g_nb[node] = 0; g_nc[node] = 0; g_nty[node] = TY_I64
+        g_stat_staged += 1
+    } else if kind == 4 {
+        let st = g_sbuf.len()
+        mono_ty_push_name(ty)
+        let slen = g_sbuf.len() - st
+        g_nk[node] = NK_STR; g_na[node] = st; g_nb[node] = slen; g_nc[node] = 0; g_nty[node] = TY_STR
+        g_stat_staged += 1
+    }
+}
+
+pub fn mono_walk_node(node: i64, fi_caller: i64) {
+    if node <= 0 { return }
+    let k = g_nk[node]
+    if k == NK_REFLECT {
+        mono_resolve_reflect(node)
+        return
+    }
+    if k == NK_CALL {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { mono_walk_node(g_ch[co + i], fi_caller); i += 1 }
+        let callee = g_na[node]
+        if g_nk[callee] == NK_IDENT {
+            let cfi = find_fn(g_na[callee], g_nb[callee])
+            if cfi >= 0 && g_fn_tp_count[cfi] > 0 {
+                let tcnt = g_fn_tp_count[cfi]
+                var targs: Vec[i64] = Vec.new()
+                if g_nd[node] > 0 {
+                    var ti: i64 = 0
+                    while ti < tcnt {
+                        let tv = if ti < g_nd[node] { g_call_targs[g_nc[node] + ti] } else { TY_I64 }
+                        targs.push(tv); ti += 1
+                    }
+                } else {
+                    // Infer type arguments from concrete call arguments!
+                    var ti: i64 = 0
+                    while ti < tcnt { targs.push(TY_I64); ti += 1 }
+                    let ps = g_fn_pstart[cfi]; let pc = g_fn_pcount[cfi]
+                    var p: i64 = 0
+                    while p < pc && p < cl {
+                        let pt = g_fnp_ty[ps + p]
+                        if pt >= TY_TPARAM_BASE {
+                            let idx = pt - TY_TPARAM_BASE
+                            if idx >= 0 && idx < tcnt {
+                                targs[idx] = mono_infer_arg_ty(g_ch[co + p], fi_caller)
+                            }
+                        }
+                        p += 1
+                    }
+                }
+                let sfi = mono_specialize_fn(cfi, targs)
+                g_na[callee] = g_fn_off[sfi]
+                g_nb[callee] = g_fn_len[sfi]
+                g_nc[node] = 0; g_nd[node] = 0
+            }
+        }
+        return
+    }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { mono_walk_node(g_ch[co + i], fi_caller); i += 1 }
+        mono_walk_node(g_na[node], fi_caller)
+        return
+    }
+    if k == NK_LET { mono_walk_node(g_nd[node], fi_caller); return }
+    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_BECOME || k == NK_TAKE || k == NK_TRY || k == NK_RESUME || k == NK_LOOP || k == NK_SPAWN || k == NK_DEFER || k == NK_STAGE || k == NK_CLOSURE {
+        mono_walk_node(g_na[node], fi_caller); return
+    }
+    if k == NK_ASSERT || k == NK_INDEX {
+        mono_walk_node(g_na[node], fi_caller); mono_walk_node(g_nb[node], fi_caller); return
+    }
+    if k == NK_UNARY { mono_walk_node(g_nb[node], fi_caller); return }
+    if k == NK_BIN || k == NK_ASSIGN {
+        mono_walk_node(g_nb[node], fi_caller); mono_walk_node(g_nc[node], fi_caller); return
+    }
+    if k == NK_CAST || k == NK_FIELD || k == NK_TUP_IDX || k == NK_ARR_REP { mono_walk_node(g_na[node], fi_caller); return }
+    if k == NK_SLICE { mono_walk_node(g_na[node], fi_caller); mono_walk_node(g_nb[node], fi_caller); mono_walk_node(g_nc[node], fi_caller); return }
+    if k == NK_IF {
+        mono_walk_node(g_na[node], fi_caller); mono_walk_node(g_nb[node], fi_caller); mono_walk_node(g_nc[node], fi_caller); return
+    }
+    if k == NK_WHILE { mono_walk_node(g_na[node], fi_caller); mono_walk_node(g_nb[node], fi_caller); return }
+    if k == NK_FOR || k == NK_PARFOR {
+        mono_walk_node(g_nc[node], fi_caller); mono_walk_node(g_nd[node], fi_caller)
+        if g_ch_len[node] > 0 { mono_walk_node(g_ch[g_ch_off[node]], fi_caller) }
+        return
+    }
+    if k == NK_MCALL {
+        mono_walk_node(g_na[node], fi_caller)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { mono_walk_node(g_ch[co + i], fi_caller); i += 1 }
+        return
+    }
+    if k == NK_MATCH {
+        mono_walk_node(g_na[node], fi_caller)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            mono_walk_node(g_nb[arm], fi_caller); mono_walk_node(g_nc[arm], fi_caller)
+            i += 1
+        }
+        return
+    }
+    if k == NK_SELECT {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            mono_walk_node(g_nd[arm], fi_caller); mono_walk_node(g_ne[arm], fi_caller)
+            i += 1
+        }
+        return
+    }
+    if k == NK_HANDLE {
+        mono_walk_node(g_na[node], fi_caller)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { mono_walk_node(g_ne[g_ch[co + i]], fi_caller); i += 1 }
+        return
+    }
+    if k == NK_TUPLE || k == NK_ARRAY || k == NK_PERFORM {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { mono_walk_node(g_ch[co + i], fi_caller); i += 1 }
+    }
+}
+
+pub fn monomorphize_and_reflect() {
+    // 1. Resolve reflection expressions inside `const` initializers!
+    var ci: i64 = 0
+    while ci < g_const_expr.len() {
+        mono_walk_node(g_const_expr[ci], -1)
+        ci += 1
+    }
+    // 2. Fixpoint walk all concrete functions (newly specialized functions are appended and walked too!)
+    var fi: i64 = 0
+    while fi < g_fn_nodes.len() {
+        if g_fn_tp_count[fi] == 0 {
+            mono_walk_node(g_fn_body[fi], fi)
+            let rs = g_fn_req_start[fi]; let rc = g_fn_req_count[fi]
+            var ri: i64 = 0
+            while ri < rc { mono_walk_node(g_fn_contracts[rs + ri], fi); ri += 1 }
+            let es = g_fn_ens_start[fi]; let ec = g_fn_ens_count[fi]
+            var ei: i64 = 0
+            while ei < ec { mono_walk_node(g_fn_contracts[es + ei], fi); ei += 1 }
+        }
+        fi += 1
+    }
+}

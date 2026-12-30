@@ -446,10 +446,10 @@ pub fn stage_all_program() {
         }
         ci += 1
     }
-    // 2. Walk every function body and collapse `stage expr` + concrete `stage assert` BEFORE Octagon verification!
+    // 2. Walk every concrete function body and collapse `stage expr` + concrete `stage assert` BEFORE Octagon verification!
     var fi: i64 = 0
     while fi < g_fn_nodes.len() {
-        stage_walk_node(g_fn_body[fi])
+        if g_fn_tp_count[fi] == 0 { stage_walk_node(g_fn_body[fi]) }
         fi += 1
     }
 }

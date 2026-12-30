@@ -42,9 +42,15 @@ static mut g_cg_tail_if_node: i64 = -1 // AST node of tail-position `if cond { s
 static mut g_cg_cval: i64 = 0         // scratch return for cg_try_i64_const / cg_try_f64_const
 static mut g_hoist_li: Vec[i64] = 0   // LICM hoisted Bytes/Vec local indices
 static mut g_hoist_reg: Vec[i64] = 0  // GPR holding hoisted data pointer [vec + 0]
+// Zero-cost 2-slot Basic-Block Bounds-Check CSE cache (eliminates redundant bounds checks on repeated arr[idx]!)
+static mut g_bc_r0: i64 = -1
+static mut g_bc_i0: i64 = -1
+static mut g_bc_r1: i64 = -1
+static mut g_bc_i1: i64 = -1
 static mut g_cg_cur_fn: i64 = 0
 static mut g_cg_tail_pos: i64 = 0
 static mut g_cg_is_handler: i64 = 0
+static mut g_cg_is_mshot_handler: i64 = 0
 static mut g_cg_handler_abort: i64 = 0
 static mut g_cg_in_env: i64 = 0       // 1 if compiling lifted closure/handler/spawn/parfor with RBP-8 = env_ptr
 
@@ -130,6 +136,7 @@ pub fn cg_scan_uses_f64(node: i64) -> i64 {
         return cg_scan_uses_f64(g_nb[node])
     }
     if k == NK_FOR {
+        cg_bc_clear()
         if cg_scan_uses_f64(g_nc[node]) != 0 || cg_scan_uses_f64(g_nd[node]) != 0 { return 1 }
         if g_ch_len[node] > 0 { return cg_scan_uses_f64(g_ch[g_ch_off[node]]) }
         return 0
@@ -219,6 +226,7 @@ pub fn cg_fn_is_leaf(node: i64) -> i64 {
         return cg_fn_is_leaf(g_nb[node])
     }
     if k == NK_FOR {
+        cg_bc_clear()
         if cg_fn_is_leaf(g_nc[node]) == 0 || cg_fn_is_leaf(g_nd[node]) == 0 { return 0 }
         if g_ch_len[node] > 0 { return cg_fn_is_leaf(g_ch[g_ch_off[node]]) }
         return 1
@@ -272,6 +280,7 @@ pub fn cg_can_compact_frame(node: i64) -> i64 {
         return cg_can_compact_frame(g_nb[node])
     }
     if k == NK_FOR {
+        cg_bc_clear()
         if cg_can_compact_frame(g_nc[node]) == 0 || cg_can_compact_frame(g_nd[node]) == 0 { return 0 }
         if g_ch_len[node] > 0 { return cg_can_compact_frame(g_ch[g_ch_off[node]]) }
         return 1
@@ -322,6 +331,7 @@ pub fn cg_loop_is_hoist_safe(node: i64) -> i64 {
         return cg_loop_is_hoist_safe(g_nb[node])
     }
     if k == NK_FOR {
+        cg_bc_clear()
         if cg_loop_is_hoist_safe(g_nc[node]) == 0 || cg_loop_is_hoist_safe(g_nd[node]) == 0 { return 0 }
         if g_ch_len[node] > 0 { return cg_loop_is_hoist_safe(g_ch[g_ch_off[node]]) }
         return 1
@@ -340,6 +350,55 @@ pub fn cg_find_hoisted(li: i64) -> i64 {
         i -= 1
     }
     -1
+}
+
+pub fn cg_bc_clear() {
+    g_bc_r0 = -1; g_bc_i0 = -1; g_bc_r1 = -1; g_bc_i1 = -1
+}
+
+pub fn cg_bc_inval_var(li: i64) {
+    if li < 0 { return }
+    if g_bc_r0 == li || g_bc_i0 == li { g_bc_r0 = -1; g_bc_i0 = -1 }
+    if g_bc_r1 == li || g_bc_i1 == li { g_bc_r1 = -1; g_bc_i1 = -1 }
+}
+
+pub fn cg_bc_has(rli: i64, ili: i64) -> i64 {
+    if rli < 0 || ili < 0 { return 0 }
+    if g_bc_r0 == rli && g_bc_i0 == ili { return 1 }
+    if g_bc_r1 == rli && g_bc_i1 == ili { return 1 }
+    0
+}
+
+pub fn cg_bc_record(rli: i64, ili: i64) {
+    if rli < 0 || ili < 0 || cg_bc_has(rli, ili) != 0 { return }
+    if g_bc_r0 < 0 { g_bc_r0 = rli; g_bc_i0 = ili; return }
+    if g_bc_r1 < 0 { g_bc_r1 = rli; g_bc_i1 = ili; return }
+    g_bc_r1 = g_bc_r0; g_bc_i1 = g_bc_i0
+    g_bc_r0 = rli; g_bc_i0 = ili
+}
+
+pub fn cg_expr_mutates_local(node: i64, li: i64) -> i64 {
+    if node <= 0 || li < 0 { return 0 }
+    let k = g_nk[node]
+    if k == NK_ASSIGN {
+        if g_nk[g_nb[node]] == NK_IDENT && cg_find_local(g_na[g_nb[node]], g_nb[g_nb[node]]) == li { return 1 }
+        return cg_expr_mutates_local(g_nc[node], li)
+    }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if cg_expr_mutates_local(g_ch[co + i], li) != 0 { return 1 }; i += 1 }
+        return cg_expr_mutates_local(g_na[node], li)
+    }
+    if k == NK_EXPR_STMT || k == NK_LOOP { return cg_expr_mutates_local(g_na[node], li) }
+    if k == NK_LET { return cg_expr_mutates_local(g_nd[node], li) }
+    if k == NK_IF {
+        if cg_expr_mutates_local(g_nb[node], li) != 0 { return 1 }
+        return cg_expr_mutates_local(g_nc[node], li)
+    }
+    if k == NK_WHILE { return cg_expr_mutates_local(g_nb[node], li) }
+    if k == NK_FOR && g_ch_len[node] > 0 { return cg_expr_mutates_local(g_ch[g_ch_off[node]], li) }
+    0
 }
 
 pub fn cg_scan_hoist_cands(node: i64, max_li: i64, mut out_li: Vec[i64]) {
@@ -375,7 +434,8 @@ pub fn cg_scan_hoist_cands(node: i64, max_li: i64, mut out_li: Vec[i64]) {
     if k == NK_BIN || k == NK_ASSIGN { cg_scan_hoist_cands(g_nb[node], max_li, out_li); cg_scan_hoist_cands(g_nc[node], max_li, out_li); return }
     if k == NK_IF { cg_scan_hoist_cands(g_na[node], max_li, out_li); cg_scan_hoist_cands(g_nb[node], max_li, out_li); cg_scan_hoist_cands(g_nc[node], max_li, out_li); return }
     if k == NK_WHILE { cg_scan_hoist_cands(g_na[node], max_li, out_li); cg_scan_hoist_cands(g_nb[node], max_li, out_li); return }
-    if k == NK_FOR { if g_ch_len[node] > 0 { cg_scan_hoist_cands(g_ch[g_ch_off[node]], max_li, out_li) } }
+    if k == NK_FOR {
+        cg_bc_clear() if g_ch_len[node] > 0 { cg_scan_hoist_cands(g_ch[g_ch_off[node]], max_li, out_li) } }
 }
 
 // Pure trap-free integer expression classifier (safe to evaluate speculatively for branchless cmov!)
@@ -582,13 +642,13 @@ pub fn cg_ty_size(ty: i64) -> i64 {
         return (1 + maxf) * 8
     }
     if ty == TY_TUPLE || ty == TY_FN || ty == TY_SLICE { return 16 }
-    if ty == TY_F64X4 { return 32 }
+    if ty == TY_F64X4 || ty == TY_I64X4 { return 32 }
     if ty == TY_ARRAY { return 64 }
     8
 }
 
 pub fn cg_is_agg_ty(ty: i64) -> i64 {
-    if (ty >= TY_STRUCT_BASE && ty < TY_REF_BASE) || ty == TY_TUPLE || ty == TY_ARRAY || ty == TY_FN || ty == TY_SLICE || ty == TY_F64X4 { 1 } else { 0 }
+    if (ty >= TY_STRUCT_BASE && ty < TY_REF_BASE) || ty == TY_TUPLE || ty == TY_ARRAY || ty == TY_FN || ty == TY_SLICE || ty == TY_F64X4 || ty == TY_I64X4 { 1 } else { 0 }
 }
 
 pub fn cg_find_local(off: i64, len: i64) -> i64 {
@@ -635,7 +695,7 @@ pub fn cg_scan_forbid_pin(node: i64, inside_capture: i64) {
         return
     }
     if k == NK_HANDLE {
-        cg_scan_forbid_pin(g_na[node], inside_capture)
+        cg_scan_forbid_pin(g_na[node], 1)
         let co = g_ch_off[node]; let cl = g_ch_len[node]
         var i: i64 = 0
         while i < cl { cg_scan_forbid_pin(g_ne[g_ch[co + i]], 1); i += 1 }
@@ -676,6 +736,7 @@ pub fn cg_scan_forbid_pin(node: i64, inside_capture: i64) {
     }
     if k == NK_WHILE { cg_scan_forbid_pin(g_na[node], inside_capture); cg_scan_forbid_pin(g_nb[node], inside_capture); return }
     if k == NK_FOR {
+        cg_bc_clear()
         cg_scan_forbid_pin(g_nc[node], inside_capture); cg_scan_forbid_pin(g_nd[node], inside_capture)
         if g_ch_len[node] > 0 { cg_scan_forbid_pin(g_ch[g_ch_off[node]], inside_capture) }
         return
@@ -938,24 +999,67 @@ pub fn cg_emit_abort_check() {
     patch_rel(ok, cpos())
 }
 
-// Check if expression contains `resume(...)` anywhere
-pub fn expr_has_resume(node: i64) -> i64 {
+// Count `resume(...)` occurrences anywhere in an expression (0=abortive, 1=single-shot, >=2=multi-shot)
+pub fn expr_count_resumes(node: i64) -> i64 {
     if node <= 0 { return 0 }
     let k = g_nk[node]
-    if k == NK_RESUME { return 1 }
+    if k == NK_RESUME { return 1 + expr_count_resumes(g_na[node]) }
     if k == NK_BLOCK {
         let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var tot: i64 = 0
         var i: i64 = 0
-        while i < cl { if expr_has_resume(g_ch[co + i]) != 0 { return 1 }; i += 1 }
-        return expr_has_resume(g_na[node])
+        while i < cl { tot += expr_count_resumes(g_ch[co + i]); i += 1 }
+        return tot + expr_count_resumes(g_na[node])
     }
-    if k == NK_EXPR_STMT || k == NK_RETURN { return expr_has_resume(g_na[node]) }
-    if k == NK_LET { return expr_has_resume(g_nd[node]) }
+    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_BECOME || k == NK_CAST || k == NK_TRY || k == NK_LOOP {
+        return expr_count_resumes(g_na[node])
+    }
+    if k == NK_LET { return expr_count_resumes(g_nd[node]) }
+    if k == NK_UNARY { return expr_count_resumes(g_nb[node]) }
+    if k == NK_BIN || k == NK_ASSIGN { return expr_count_resumes(g_nb[node]) + expr_count_resumes(g_nc[node]) }
     if k == NK_IF {
-        if expr_has_resume(g_nb[node]) != 0 { return 1 }
-        return expr_has_resume(g_nc[node])
+        return expr_count_resumes(g_na[node]) + expr_count_resumes(g_nb[node]) + expr_count_resumes(g_nc[node])
+    }
+    if k == NK_WHILE { return expr_count_resumes(g_na[node]) + expr_count_resumes(g_nb[node]) }
+    if k == NK_FOR {
+        cg_bc_clear()
+        var tot = expr_count_resumes(g_nc[node]) + expr_count_resumes(g_nd[node])
+        if g_ch_len[node] > 0 { tot += expr_count_resumes(g_ch[g_ch_off[node]]) }
+        return tot
+    }
+    if k == NK_CALL || k == NK_MCALL {
+        var tot = expr_count_resumes(g_na[node])
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { tot += expr_count_resumes(g_ch[co + i]); i += 1 }
+        return tot
+    }
+    if k == NK_MATCH {
+        var tot = expr_count_resumes(g_na[node])
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { tot += expr_count_resumes(g_nc[g_ch[co + i]]); i += 1 }
+        return tot
     }
     0
+}
+
+pub fn expr_has_resume(node: i64) -> i64 {
+    if expr_count_resumes(node) > 0 { 1 } else { 0 }
+}
+
+// Returns 1 if a handler arm requires a delimited fiber continuation (multi-shot OR non-tail resume)
+pub fn expr_needs_mshot(node: i64) -> i64 {
+    let cnt = expr_count_resumes(node)
+    if cnt == 0 { return 0 }
+    if cnt >= 2 { return 1 }
+    if g_nk[node] == NK_RESUME { return 0 }
+    if g_nk[node] == NK_BLOCK && g_na[node] > 0 && g_nk[g_na[node]] == NK_RESUME { return 0 }
+    if g_nk[node] == NK_BLOCK && g_na[node] == 0 && g_ch_len[node] > 0 {
+        let last = g_ch[g_ch_off[node] + g_ch_len[node] - 1]
+        if g_nk[last] == NK_EXPR_STMT && g_nk[g_na[last]] == NK_RESUME { return 0 }
+    }
+    1
 }
 
 // ===========================================================================
@@ -1210,10 +1314,11 @@ pub fn cg_emit_jcc(cond: i64, on_true: i64) -> i64 {
                         if rli >= 0 && ili >= 0 && rhs_li >= 0 && g_cg_lcap[rli] < 0 && g_cg_lcap[ili] < 0 && g_cg_lcap[rhs_li] < 0 && g_cg_lckind[rli] == 0 && g_cg_lckind[ili] == 0 && g_cg_lckind[rhs_li] == 0 {
                             let hreg = cg_find_hoisted(rli)
                             if hreg >= 0 && g_cg_lreg[rli] >= 0 && g_cg_lreg[rli] < 16 && g_cg_lreg[ili] >= 0 && g_cg_lreg[ili] < 16 && g_cg_lreg[rhs_li] >= 0 && g_cg_lreg[rhs_li] < 16 {
-                                if (g_nflags[lhs] & PF_BOUNDS_ELIDED) == 0 {
+                                if (g_nflags[lhs] & PF_BOUNDS_ELIDED) == 0 && cg_bc_has(rli, ili) == 0 {
                                     x_mov_rm64(R8, g_cg_lreg[rli], 8)
                                     x_cmp_rr(g_cg_lreg[ili], R8)
                                     g_bounds_trap_jmps.push(x_jcc_rel32(CC_AE))
+                                    cg_bc_record(rli, ili)
                                 }
                                 x_cmp_m64_sib_r(hreg, g_cg_lreg[ili], 3, g_cg_lreg[rhs_li])
                                 if on_true != 0 {
@@ -1962,6 +2067,25 @@ pub fn cg_expr_i64(node: i64) {
         return
     }
 
+    // Real Rust-grade `?` early-return error propagation on Option/Result enums (with LIFO RAII + defer unwind!)
+    if k == NK_TRY {
+        cg_expr_i64(g_na[node])
+        x_mov_rm64(RCX, RAX, 0) // enum tag: 0 = Ok/Some, != 0 = Err/None
+        x_test_rr(RCX, RCX)
+        let jok = x_jcc_rel32(CC_E)
+        // Copy error enum into DATA_RET_AGG (safe across RAII/defer drops!), unwind LIFO drops, return!
+        x_lea_data(R11, DATA_RET_AGG)
+        x_mov_rm64(R10, RAX, 0); x_mov_mr64(R11, 0, R10)
+        x_mov_rm64(R10, RAX, 8); x_mov_mr64(R11, 8, R10)
+        x_mov_rm64(R10, RAX, 16); x_mov_mr64(R11, 16, R10)
+        cg_emit_drops_from(0, -1)
+        x_lea_data(RAX, DATA_RET_AGG)
+        g_ret_jumps.push(x_jmp_rel32())
+        patch_rel(jok, cpos())
+        x_mov_rm64(RAX, RAX, 8) // unwrap Ok(val)/Some(val) payload!
+        return
+    }
+
     if k == NK_CAST {
         let src = g_na[node]; let to_ty = g_nb[node]
         if to_ty == TY_F64 {
@@ -2176,6 +2300,7 @@ pub fn cg_expr_i64(node: i64) {
         if g_nk[lhs] == NK_IDENT {
             let li = cg_find_local(g_na[lhs], g_nb[lhs])
             if li >= 0 {
+                cg_bc_inval_var(li)
                 g_cg_lmoved[li] = 0
                 if g_cg_lty[li] == TY_F64 {
                     if op == TK_EQ {
@@ -2294,18 +2419,20 @@ pub fn cg_expr_i64(node: i64) {
                 cg_tmp_pop(RCX) // recv
             }
             if rty == TY_BYTES {
-                if elided == 0 {
+                if elided == 0 && cg_bc_has(rli, ili) == 0 {
                     x_mov_rm64(R9, base_r, 8); x_cmp_rr(idx_r, R9)
                     g_bounds_trap_jmps.push(x_jcc_rel32(CC_AE))
+                    cg_bc_record(rli, ili)
                 }
                 if hreg >= 0 { x_mov_mr8_sib(hreg, idx_r, R8) }
                 else { x_mov_rm64(R10, base_r, 0); x_mov_mr8_sib(R10, idx_r, R8) }
             } else if rty == TY_ARRAY {
                 x_mov_mr64_sib(base_r, idx_r, 3, R8)
             } else {
-                if elided == 0 {
+                if elided == 0 && cg_bc_has(rli, ili) == 0 {
                     x_mov_rm64(R9, base_r, 8); x_cmp_rr(idx_r, R9)
                     g_bounds_trap_jmps.push(x_jcc_rel32(CC_AE))
+                    cg_bc_record(rli, ili)
                 }
                 if hreg >= 0 { x_mov_mr64_sib(hreg, idx_r, 3, R8) }
                 else { x_mov_rm64(R10, base_r, 0); x_mov_mr64_sib(R10, idx_r, 3, R8) }
@@ -2365,9 +2492,10 @@ pub fn cg_expr_i64(node: i64) {
         }
         let hreg = if r_li >= 0 { cg_find_hoisted(r_li) } else { -1 }
         if rty == TY_BYTES {
-            if elided == 0 {
+            if elided == 0 && cg_bc_has(r_li, i_li) == 0 {
                 x_mov_rm64(R8, base_r, 8); x_cmp_rr(idx_r, R8)
                 g_bounds_trap_jmps.push(x_jcc_rel32(CC_AE))
+                cg_bc_record(r_li, i_li)
             }
             if hreg >= 0 { x_movzx_rm8_sib(RAX, hreg, idx_r) }
             else { x_mov_rm64(R10, base_r, 0); x_movzx_rm8_sib(RAX, R10, idx_r) }
@@ -2378,9 +2506,10 @@ pub fn cg_expr_i64(node: i64) {
             x_mov_rm64(R10, base_r, 8)
             x_mov_rm64_sib(RAX, R10, idx_r, 3)
         } else {
-            if elided == 0 {
+            if elided == 0 && cg_bc_has(r_li, i_li) == 0 {
                 x_mov_rm64(R8, base_r, 8); x_cmp_rr(idx_r, R8)
                 g_bounds_trap_jmps.push(x_jcc_rel32(CC_AE))
+                cg_bc_record(r_li, i_li)
             }
             if hreg >= 0 { x_mov_rm64_sib(RAX, hreg, idx_r, 3) }
             else { x_mov_rm64(R10, base_r, 0); x_mov_rm64_sib(RAX, R10, idx_r, 3) }
@@ -2589,6 +2718,8 @@ pub fn cg_expr_i64(node: i64) {
         }
         g_cg_gpr_used = gpr_mark
         g_cg_xmm_used = xmm_mark
+        if g_bc_r0 >= lmark || g_bc_i0 >= lmark { g_bc_r0 = -1; g_bc_i0 = -1 }
+        if g_bc_r1 >= lmark || g_bc_i1 >= lmark { g_bc_r1 = -1; g_bc_i1 = -1 }
         return
     }
 
@@ -2634,23 +2765,28 @@ pub fn cg_expr_i64(node: i64) {
         // Branchless `cmov` If-Conversion Pass!
         if cg_try_cmov_if(node) != 0 { return }
         let je = cg_emit_jcc_false(g_na[node])
+        let s_r0 = g_bc_r0; let s_i0 = g_bc_i0; let s_r1 = g_bc_r1; let s_i1 = g_bc_i1
         cg_expr_i64(g_nb[node])
         if g_nc[node] > 0 {
             let jd = x_jmp_rel32()
             patch_rel(je, cpos())
+            g_bc_r0 = s_r0; g_bc_i0 = s_i0; g_bc_r1 = s_r1; g_bc_i1 = s_i1
             cg_expr_i64(g_nc[node])
             patch_rel(jd, cpos())
         } else {
             patch_rel(je, cpos())
         }
+        cg_bc_clear()
         return
     }
 
     if k == NK_WHILE {
+        let pre_r0 = g_bc_r0; let pre_i0 = g_bc_i0; let pre_r1 = g_bc_r1; let pre_i1 = g_bc_i1
         // LICM: hoist loop-invariant Bytes/Vec data pointers into free callee-saved GPRs!
         let hmark = g_hoist_li.len()
         let hgpr_mark = g_cg_gpr_used
-        if cg_loop_is_hoist_safe(g_na[node]) != 0 && cg_loop_is_hoist_safe(g_nb[node]) != 0 {
+        let hoist_safe = if cg_loop_is_hoist_safe(g_na[node]) != 0 && cg_loop_is_hoist_safe(g_nb[node]) != 0 { 1 } else { 0 }
+        if hoist_safe != 0 {
             var hcands: Vec[i64] = Vec.new()
             cg_scan_hoist_cands(g_na[node], g_cg_loff.len(), hcands)
             cg_scan_hoist_cands(g_nb[node], g_cg_loff.len(), hcands)
@@ -2667,11 +2803,13 @@ pub fn cg_expr_i64(node: i64) {
         if cg_try_unroll_byte_while(node) != 0 {
             while g_hoist_li.len() > hmark { let _ = g_hoist_li.pop(); let _ = g_hoist_reg.pop() }
             g_cg_gpr_used = hgpr_mark
+            cg_bc_clear()
             return
         }
         let cond = g_na[node]
         if g_nk[cond] == NK_BOOL && g_na[cond] != 0 {
             // `while true`: zero entry check
+            cg_bc_clear()
             x_align16()
             let ltop = cpos()
             g_lp_cont.push(ltop)
@@ -2684,9 +2822,11 @@ pub fn cg_expr_i64(node: i64) {
             let bs = g_lp_brk_start.pop()
             while g_lp_brks.len() > bs { patch_rel(g_lp_brks.pop(), end_p) }
             let _ = g_lp_cont.pop(); let _ = g_lp_cont_start.pop(); let _ = g_lp_raii_mark.pop()
+            cg_bc_clear()
         } else {
             // Loop Inversion: entry guard -> aligned body -> SINGLE macro-fused back-edge branch (ZERO jmp!)
             let jend = cg_emit_jcc_false(cond)
+            cg_bc_clear()
             x_align16()
             let ltop = cpos()
             g_lp_cont.push(-1)
@@ -2696,14 +2836,28 @@ pub fn cg_expr_i64(node: i64) {
             cg_expr_i64(g_nb[node])
             let cont_p = cpos()
             let cs = g_lp_cont_start.pop()
+            let had_cont = if g_lp_cont_jmps.len() > cs { 1 } else { 0 }
             while g_lp_cont_jmps.len() > cs { patch_rel(g_lp_cont_jmps.pop(), cont_p) }
+            if had_cont != 0 { cg_bc_clear() }
             let jback = cg_emit_jcc_true(cond)
             patch_rel(jback, ltop)
             let end_p = cpos()
             patch_rel(jend, end_p)
             let bs = g_lp_brk_start.pop()
+            let had_brk = if g_lp_brks.len() > bs { 1 } else { 0 }
             while g_lp_brks.len() > bs { patch_rel(g_lp_brks.pop(), end_p) }
             let _ = g_lp_cont.pop(); let _ = g_lp_raii_mark.pop()
+            if had_brk != 0 || hoist_safe == 0 {
+                cg_bc_clear()
+            } else {
+                // Preserve any pre-loop checked pair not mutated by this loop alongside cond's exit check!
+                if pre_r0 >= 0 && cg_expr_mutates_local(g_nb[node], pre_r0) == 0 && cg_expr_mutates_local(g_nb[node], pre_i0) == 0 {
+                    cg_bc_record(pre_r0, pre_i0)
+                }
+                if pre_r1 >= 0 && cg_expr_mutates_local(g_nb[node], pre_r1) == 0 && cg_expr_mutates_local(g_nb[node], pre_i1) == 0 {
+                    cg_bc_record(pre_r1, pre_i1)
+                }
+            }
         }
         while g_hoist_li.len() > hmark { let _ = g_hoist_li.pop(); let _ = g_hoist_reg.pop() }
         g_cg_gpr_used = hgpr_mark
@@ -2711,6 +2865,7 @@ pub fn cg_expr_i64(node: i64) {
     }
 
     if k == NK_LOOP {
+        cg_bc_clear()
         x_align16()
         let ltop = cpos()
         g_lp_cont.push(ltop)
@@ -2727,6 +2882,7 @@ pub fn cg_expr_i64(node: i64) {
     }
 
     if k == NK_FOR {
+        cg_bc_clear()
         let lmark = g_cg_loff.len()
         let gpr_mark = g_cg_gpr_used
         let xmm_mark = g_cg_xmm_used
@@ -2826,6 +2982,8 @@ pub fn cg_expr_i64(node: i64) {
         }
         g_cg_gpr_used = gpr_mark
         g_cg_xmm_used = xmm_mark
+        if g_bc_r0 >= lmark || g_bc_i0 >= lmark { g_bc_r0 = -1; g_bc_i0 = -1 }
+        if g_bc_r1 >= lmark || g_bc_i1 >= lmark { g_bc_r1 = -1; g_bc_i1 = -1 }
         return
     }
 
@@ -2861,8 +3019,17 @@ pub fn cg_expr_i64(node: i64) {
             x_mov_ri64(RAX, 0)
         }
         let _ = cg_tmp_push(RAX)
-        cg_emit_drops_from(0, skip_li)
-        cg_tmp_pop(RAX)
+        if g_cg_cur_fn >= 0 && cg_is_agg_ty(g_fn_ret[g_cg_cur_fn]) != 0 {
+            let rsz = cg_ty_size(g_fn_ret[g_cg_cur_fn])
+            x_lea_data(R11, DATA_RET_AGG)
+            cg_copy_agg(R11, RAX, if rsz <= 64 { rsz } else { 64 })
+            cg_emit_drops_from(0, skip_li)
+            cg_tmp_pop(RCX)
+            x_lea_data(RAX, DATA_RET_AGG)
+        } else {
+            cg_emit_drops_from(0, skip_li)
+            cg_tmp_pop(RAX)
+        }
         g_ret_jumps.push(x_jmp_rel32())
         return
     }
@@ -2940,10 +3107,12 @@ pub fn cg_expr_i64(node: i64) {
         return
     }
 
-    // Multi-Channel `select { v = ch1.recv() => ..., timeout(ms) => ..., default => ... }`
+    // Multi-Channel `select { v = ch1.recv() => ..., ch2.send(x) => ..., timeout(ms) => ..., default => ... }`
     if k == NK_SELECT {
+        cg_bc_clear()
         let co = g_ch_off[node]; let cl = g_ch_len[node]
         var ch_slots: Vec[i64] = Vec.new()
+        var sval_slots: Vec[i64] = Vec.new()
         var to_arm: i64 = -1
         var def_arm: i64 = -1
         var deadline_slot: i64 = 0
@@ -2955,9 +3124,17 @@ pub fn cg_expr_i64(node: i64) {
                 let s = cg_alloc_stack(8)
                 cg_expr_i64(g_nd[arm])
                 x_mov_mr64(RBP, 0 - s, RAX)
-                ch_slots.push(s)
+                ch_slots.push(s); sval_slots.push(0)
+            } else if ak == 3 {
+                let s = cg_alloc_stack(8)
+                cg_expr_i64(g_nb[arm])
+                x_mov_mr64(RBP, 0 - s, RAX)
+                let vs = cg_alloc_stack(8)
+                cg_expr_i64(g_nd[arm])
+                x_mov_mr64(RBP, 0 - vs, RAX)
+                ch_slots.push(s); sval_slots.push(vs)
             } else {
-                ch_slots.push(0)
+                ch_slots.push(0); sval_slots.push(0)
                 if ak == 1 {
                     to_arm = i
                     deadline_slot = cg_alloc_stack(8)
@@ -3004,6 +3181,15 @@ pub fn cg_expr_i64(node: i64) {
                 g_cg_gpr_used = gpr_mark; g_cg_xmm_used = xmm_mark
                 end_jmps.push(x_jmp_rel32())
                 patch_rel(jmiss, cpos())
+            } else if g_na[arm] == 3 {
+                x_mov_rm64(RCX, RBP, 0 - ch_slots[i])
+                x_mov_rm64(RDX, RBP, 0 - sval_slots[i])
+                x_call_sym(sym_cstr("__rt_chan_try_send"))
+                x_test_rr(RAX, RAX)
+                let jmiss = x_jcc_rel32(CC_E)
+                cg_expr_i64(g_ne[arm])
+                end_jmps.push(x_jmp_rel32())
+                patch_rel(jmiss, cpos())
             }
             i += 1
         }
@@ -3031,6 +3217,7 @@ pub fn cg_expr_i64(node: i64) {
 
     // Algebraic Effect `perform Eff.op(args)`
     if k == NK_PERFORM {
+        cg_bc_clear()
         let eid = find_effect(g_na[node], g_nb[node])
         let oid = if eid >= 0 { find_effect_op(eid, g_nc[node], g_nd[node]) } else { 0 }
         let key = ((eid + 1) << 32) | (oid + 1)
@@ -3052,16 +3239,29 @@ pub fn cg_expr_i64(node: i64) {
         return
     }
 
-    // Algebraic Effect `resume(val)`
+    // Algebraic Effect `resume(val)` (tail-resumptive jump OR true multi-shot delimited fiber resume!)
     if k == NK_RESUME {
         cg_expr_i64(g_na[node])
-        g_ret_jumps.push(x_jmp_rel32())
+        if g_cg_is_mshot_handler != 0 {
+            x_mov_rr(RCX, RAX)
+            x_call_sym(sym_cstr("__rt_mshot_resume"))
+        } else {
+            g_ret_jumps.push(x_jmp_rel32())
+        }
         return
     }
 
     // Algebraic Effect `handle { body } with { Eff.op(args) => ... }`
+    // Supports: zero-overhead tail-resumptive, abortive unwind, AND true native x86_64 multi-shot delimited continuations!
     if k == NK_HANDLE {
+        cg_bc_clear()
         let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var is_mshot: i64 = 0
+        var mi: i64 = 0
+        while mi < cl {
+            if expr_needs_mshot(g_ne[g_ch[co + mi]]) != 0 { is_mshot = 1; break }
+            mi += 1
+        }
         // Build stack capture env containing pointers to ALL current outer locals (so `s = v` mutates in place!)
         var cap_cnt: i64 = 0
         var ctmp_idx: Vec[i64] = Vec.new()
@@ -3088,7 +3288,8 @@ pub fn cg_expr_i64(node: i64) {
             let arm = g_ch[co + i]
             let eid = find_effect(g_na[arm], g_nb[arm])
             let oid = if eid >= 0 { find_effect_op(eid, g_nc[arm], g_nd[arm]) } else { 0 }
-            let key = ((eid + 1) << 32) | (oid + 1)
+            var key = ((eid + 1) << 32) | (oid + 1)
+            if is_mshot != 0 { key = key | 4611686018427387904 } // bit 62 = multi-shot delimited continuation!
             g_lift_id += 1
             let hst = sbuf_push_cstr("__eff_h_"); bytes_push_i64(g_sbuf, g_lift_id)
             let hsym = find_or_add_sym(hst, g_sbuf.len() - hst)
@@ -3099,7 +3300,7 @@ pub fn cg_expr_i64(node: i64) {
                 g_lift_poff.push(g_ch[aco + p]); g_lift_plen.push(g_ch[aco + p + 1]); g_lift_pty.push(TY_I64)
                 p += 2
             }
-            g_lift_sym.push(hsym); g_lift_kind.push(2); g_lift_node.push(g_ne[arm])
+            g_lift_sym.push(hsym); g_lift_kind.push(if is_mshot != 0 { 6 } else { 2 }); g_lift_node.push(g_ne[arm])
             g_lift_pstart.push(pstart); g_lift_pcount.push(acl / 2)
             g_lift_cstart.push(cstart); g_lift_ccount.push(cap_cnt)
 
@@ -3109,20 +3310,36 @@ pub fn cg_expr_i64(node: i64) {
             x_call_sym(sym_cstr("__rt_eff_push"))
             i += 1
         }
-        // Run handled body with an abort landing pad so abortive effects land right here!
+        if is_mshot != 0 {
+            // Lift handle body onto dedicated 64 KiB delimited fiber stack (0 leaks, arbitrary nesting!)
+            g_lift_id += 1
+            let bst = sbuf_push_cstr("__mshot_b_"); bytes_push_i64(g_sbuf, g_lift_id)
+            let bsym = find_or_add_sym(bst, g_sbuf.len() - bst)
+            g_lift_sym.push(bsym); g_lift_kind.push(5); g_lift_node.push(g_na[node])
+            g_lift_pstart.push(0); g_lift_pcount.push(0)
+            g_lift_cstart.push(cstart); g_lift_ccount.push(cap_cnt)
+            x_lea_fn(RCX, bsym)
+            x_lea_rm(RDX, RBP, 0 - env_slot)
+            x_call_sym(sym_cstr("__rt_mshot_enter"))
+            let res_slot = cg_alloc_stack(8)
+            x_mov_mr64(RBP, 0 - res_slot, RAX)
+            x_mov_ri64(RCX, cl)
+            x_call_sym(sym_cstr("__rt_eff_pop"))
+            x_mov_rm64(RAX, RBP, 0 - res_slot)
+            return
+        }
+        // Fast single-shot / abortive path: run handled body inline on current stack (0 allocation overhead!)
         g_hdl_raii_mark.push(g_cg_loff.len())
         g_hdl_jmp_start.push(g_hdl_jmps.len())
         cg_expr_i64(g_na[node])
         let res_slot = cg_alloc_stack(8)
         x_mov_mr64(RBP, 0 - res_slot, RAX)
-        // Patch any abort jumps from inside the handled body to land right here!
         let ab_land = cpos()
         let hjs = g_hdl_jmp_start.pop()
         while g_hdl_jmps.len() > hjs { patch_rel(g_hdl_jmps.pop(), ab_land) }
         let _ = g_hdl_raii_mark.pop()
         x_mov_ri64(RCX, cl)
         x_call_sym(sym_cstr("__rt_eff_pop"))
-        // If body aborted via non-resuming handler, clear abort & return abort value!
         x_call_sym(sym_cstr("__rt_eff_is_aborted"))
         x_test_rr(RAX, RAX)
         let no_ab = x_jcc_rel32(CC_E)
@@ -3255,6 +3472,7 @@ pub fn cg_expr_i64(node: i64) {
 
     // Function & Builtin Calls
     if k == NK_CALL {
+        cg_bc_clear()
         let callee = g_na[node]; let co = g_ch_off[node]; let cl = g_ch_len[node]
         if g_nk[callee] == NK_IDENT {
             let no = g_na[callee]; let nl = g_nb[callee]
@@ -3285,6 +3503,8 @@ pub fn cg_expr_i64(node: i64) {
             if li < 0 {
                 let fi = find_fn(no, nl)
                 if fi >= 0 {
+                    // Ghost `lemma` call: proved statically at compile time, ERASED to 0 bytes of machine code!
+                    if g_fn_is_lemma[fi] != 0 { return }
                     cg_eval_and_pass_args(co, cl, 0)
                     x_call_sym(find_or_add_sym(g_fn_off[fi], g_fn_len[fi]))
                     if g_fn_eff_count[fi] > 0 {
@@ -3318,11 +3538,15 @@ pub fn cg_expr_i64(node: i64) {
         x_mov_rm64(R11, RBP, 0 - cslot)
         x_mov_rm64(R11, R11, 0) // fn_ptr
         x_call_r(R11)
+        let _ = cg_tmp_push(RAX)
+        cg_emit_abort_check()
+        cg_tmp_pop(RAX)
         return
     }
 
     // Method & Static Namespace Calls
     if k == NK_MCALL {
+        cg_bc_clear()
         let recv = g_na[node]; let moff = g_nb[node]; let mlen = g_nc[node]
         let co = g_ch_off[node]; let cl = g_ch_len[node]
         // Static namespace (`Vec.new`, `Bytes.zeroed`, `fs.*`, `sys.*`, `str.*`, `math.*`, `time.*`, `mem.*`, `Map.new`, `json.*`, `crypto.*`, `enc.*`, `hash.*`, `sort.*`, `Chan.new`)
@@ -3348,6 +3572,29 @@ pub fn cg_expr_i64(node: i64) {
                     while vi < 4 {
                         cg_expr_f64(g_ch[co + vi])
                         x_movsd_mx(RBP, 0 - vslot + vi * 8, 0)
+                        vi += 1
+                    }
+                    x_lea_rm(RAX, RBP, 0 - vslot)
+                    return
+                }
+            }
+            // First-class 256-bit AVX2 integer `i64x4` constructors (`i64x4.splat(x)`, `i64x4.new(a,b,c,d)`)!
+            if slice_eq_str(no, nl, "i64x4") != 0 {
+                let vslot = cg_alloc_stack(32)
+                if slice_eq_str(moff, mlen, "splat") != 0 && cl == 1 {
+                    cg_expr_i64(g_ch[co])
+                    x_vmovq_xg(0, RAX)
+                    x_vpbroadcastq_yx(0, 0)
+                    x_vmovdqu_my(RBP, 0 - vslot, 0)
+                    x_vzeroupper()
+                    x_lea_rm(RAX, RBP, 0 - vslot)
+                    return
+                }
+                if slice_eq_str(moff, mlen, "new") != 0 && cl == 4 {
+                    var vi: i64 = 0
+                    while vi < 4 {
+                        cg_expr_i64(g_ch[co + vi])
+                        x_mov_mr64(RBP, 0 - vslot + vi * 8, RAX)
                         vi += 1
                     }
                     x_lea_rm(RAX, RBP, 0 - vslot)
@@ -3451,6 +3698,43 @@ pub fn cg_expr_i64(node: i64) {
                 return
             }
         }
+        // Direct 256-bit AVX2 integer `i64x4` SIMD methods (`add`/`sub`/`bitand`/`bitor`/`bitxor`/`hsum`/`lane`)!
+        if rvty == TY_I64X4 {
+            if slice_eq_str(moff, mlen, "hsum") != 0 {
+                cg_expr_i64(recv)
+                x_vmovdqu_ym(0, RAX, 0)
+                x_vextracti128_xyi(1, 0, 1)
+                x_vpaddq_xxx(0, 0, 1)
+                x_vpsrldq_xxi(1, 0, 8)
+                x_vpaddq_xxx(0, 0, 1)
+                x_vmovq_gx(RAX, 0)
+                x_vzeroupper()
+                return
+            }
+            if (slice_eq_str(moff, mlen, "lane") != 0 || slice_eq_str(moff, mlen, "get") != 0) && cl == 1 {
+                cg_expr_i64(recv); let _ = cg_tmp_push(RAX)
+                cg_expr_i64(g_ch[co]); x_mov_rr(RCX, RAX)
+                cg_tmp_pop(R11)
+                x_mov_rm64_sib(RAX, R11, RCX, 3)
+                return
+            }
+            if cl == 1 && (slice_eq_str(moff, mlen, "add") != 0 || slice_eq_str(moff, mlen, "sub") != 0 || slice_eq_str(moff, mlen, "bitand") != 0 || slice_eq_str(moff, mlen, "bitor") != 0 || slice_eq_str(moff, mlen, "bitxor") != 0) {
+                let rslot = cg_alloc_stack(32)
+                cg_expr_i64(recv); let _ = cg_tmp_push(RAX)
+                cg_expr_i64(g_ch[co]); x_mov_rr(R10, RAX)
+                cg_tmp_pop(R11)
+                x_vmovdqu_ym(0, R11, 0); x_vmovdqu_ym(1, R10, 0)
+                if slice_eq_str(moff, mlen, "add") != 0 { x_vpaddq_yyy(0, 0, 1) }
+                else if slice_eq_str(moff, mlen, "sub") != 0 { x_vpsubq_yyy(0, 0, 1) }
+                else if slice_eq_str(moff, mlen, "bitand") != 0 { x_vpand_yyy(0, 0, 1) }
+                else if slice_eq_str(moff, mlen, "bitor") != 0 { x_vpor_yyy(0, 0, 1) }
+                else { x_vpxor_yyy(0, 0, 1) }
+                x_vmovdqu_my(RBP, 0 - rslot, 0)
+                x_vzeroupper()
+                x_lea_rm(RAX, RBP, 0 - rslot)
+                return
+            }
+        }
         cg_expr_i64(recv)
         let _ = cg_tmp_push(RAX)
         cg_eval_and_pass_args(co, cl, 1)
@@ -3516,6 +3800,7 @@ pub fn cg_reset_fn_state() {
     g_cg_uses_f64 = 0
     g_cg_is_leaf = 0
     g_hoist_li = Vec.new(); g_hoist_reg = Vec.new()
+    cg_bc_clear()
     g_lp_cont = Vec.new(); g_lp_cont_start = Vec.new(); g_lp_cont_jmps = Vec.new()
     g_lp_brk_start = Vec.new(); g_lp_brks = Vec.new(); g_lp_raii_mark = Vec.new()
     g_ret_jumps = Vec.new()
@@ -3566,6 +3851,7 @@ pub fn cg_compile_user_fn(fi: i64) {
     g_cg_cur_fn = fi
     g_cg_in_env = 0
     g_cg_is_handler = 0
+    g_cg_is_mshot_handler = 0
     let sym = find_or_add_sym(g_fn_off[fi], g_fn_len[fi])
     g_sym_pos[sym] = cpos()
 
@@ -3641,6 +3927,12 @@ pub fn cg_compile_user_fn(fi: i64) {
     g_cg_tail_pos = cpos()
     if g_fn_ret[fi] == TY_F64 { cg_expr_f64(body); x_movq_gx(RAX, 0) }
     else { cg_expr_i64(body) }
+    if cg_is_agg_ty(g_fn_ret[fi]) != 0 {
+        let rsz = cg_ty_size(g_fn_ret[fi])
+        x_lea_data(R11, DATA_RET_AGG)
+        cg_copy_agg(R11, RAX, if rsz <= 64 { rsz } else { 64 })
+        x_lea_data(RAX, DATA_RET_AGG)
+    }
 
     // If this is a `test "..."` function, return 0 cleanly
     if g_fn_is_test[fi] != 0 { x_mov_ri64(RAX, 0) }
@@ -3653,6 +3945,7 @@ pub fn cg_compile_lifted(idx: i64) {
     g_cg_in_env = 1
     let kind = g_lift_kind[idx]
     g_cg_is_handler = if kind == 2 { 1 } else { 0 }
+    g_cg_is_mshot_handler = if kind == 6 { 1 } else { 0 }
     let body = g_lift_node[idx]
     let is_abortive = if kind == 2 && expr_has_resume(body) == 0 { 1 } else { 0 }
     g_sym_pos[g_lift_sym[idx]] = cpos()
@@ -3778,10 +4071,12 @@ pub fn compile_program_to_x64(is_elf: i64) {
     // 2. Runtime helpers
     emit_all_x64_runtime(is_elf)
 
-    // 3. All user & auto-loaded stdlib functions
+    // 3. All concrete non-lemma user & auto-loaded stdlib functions
     var fi: i64 = 0
     while fi < g_fn_nodes.len() {
-        cg_compile_user_fn(fi)
+        if g_fn_tp_count[fi] == 0 && g_fn_is_lemma[fi] == 0 {
+            cg_compile_user_fn(fi)
+        }
         fi += 1
     }
 

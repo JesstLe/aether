@@ -818,6 +818,12 @@ pub fn ver_proves_pred(pred: i64) -> i64 {
             if op == TK_GT { return if oct_has_hi(vb) != 0 && oct_get_hi(vb) < c { 1 } else { 0 } }
             if op == TK_GE { return if oct_has_hi(vb) != 0 && oct_get_hi(vb) <= c { 1 } else { 0 } }
         }
+        // Linear lower-bound proof: e.g. `a + b >= 15` proved via `ver_eval_lo(lhs)`!
+        if ver_eval_const(rhs) != 0 && ver_eval_lo(lhs) != 0 {
+            let c = g_cg_r
+            if op == TK_GE && g_ver_lo_val >= c { return 1 }
+            if op == TK_GT && g_ver_lo_val > c { return 1 }
+        }
     }
     0
 }
@@ -1159,11 +1165,16 @@ pub fn ver_check_ensures(ret_expr: i64, sp: i64) {
     let es = g_fn_ens_start[g_ver_cur_fn]; let ec = g_fn_ens_count[g_ver_cur_fn]
     if ec == 0 { return }
     let pre = oct_snap()
-    let roff = sbuf_push_cstr("result")
-    ver_assign_var(roff, 6, ret_expr)
+    var roff: i64 = 0
+    var rlen: i64 = 0
+    if ret_expr > 0 {
+        roff = sbuf_push_cstr("result")
+        rlen = 6
+        ver_assign_var(roff, 6, ret_expr)
+    }
     var i: i64 = 0
     while i < ec {
-        ver_check_obligation(g_fn_contracts[es + i], sp, "V0003", "postcondition `ensures` cannot be proven", roff, 6)
+        ver_check_obligation(g_fn_contracts[es + i], sp, "V0003", "postcondition `ensures` cannot be proven", roff, rlen)
         i += 1
     }
     oct_restore(pre)
@@ -1214,6 +1225,8 @@ pub fn ver_expr(node: i64) {
             if node == g_fn_body[g_ver_cur_fn] {
                 ver_check_ensures(g_na[node], g_nspan[g_na[node]])
             }
+        } else if node == g_fn_body[g_ver_cur_fn] && g_fn_ens_count[g_ver_cur_fn] > 0 {
+            ver_check_ensures(0, g_fn_span[g_ver_cur_fn])
         }
         // Exact Octagon existential projection of dead block-local variables (prevents O(N^3) bloat!)
         oct_shrink(vmark)
@@ -1313,6 +1326,19 @@ pub fn ver_expr(node: i64) {
                         ver_check_obligation(sub, g_nspan[arg], "V0002", "argument violates refinement type constraint", g_ref_voff[rf], g_ref_vlen[rf])
                     }
                     pi += 1
+                }
+                // Ghost `lemma` & verified contract postcondition injection into caller Octagon×Congruence state!
+                let es = g_fn_ens_start[fi]; let ec = g_fn_ens_count[fi]
+                var ei: i64 = 0
+                while ei < ec {
+                    var epred = g_fn_contracts[es + ei]
+                    var epi: i64 = 0
+                    while epi < pc && epi < cl {
+                        epred = subst_ast(epred, g_fnp_off[ps + epi], g_fnp_len[ps + epi], g_ch[co + epi])
+                        epi += 1
+                    }
+                    ver_assume_cond(epred, 1)
+                    ei += 1
                 }
             }
         }
@@ -1537,7 +1563,7 @@ pub fn ver_ast_needs_oct(node: i64) -> i64 {
         if g_nk[callee] == NK_IDENT {
             let cfi = find_fn(g_na[callee], g_nb[callee])
             if cfi >= 0 {
-                if g_fn_req_count[cfi] > 0 || g_fn_ens_count[cfi] > 0 { return 1 }
+                if g_fn_is_lemma[cfi] != 0 || g_fn_req_count[cfi] > 0 || g_fn_ens_count[cfi] > 0 { return 1 }
                 let ps = g_fn_pstart[cfi]; let pc = g_fn_pcount[cfi]
                 var pi: i64 = 0
                 while pi < pc {
@@ -1610,7 +1636,7 @@ pub fn ver_ast_needs_oct(node: i64) -> i64 {
 pub fn ver_fn_needs_oct(fi: i64) -> i64 {
     // Always verify every function when LSP hover facts are requested (`g_silent_diags != 0`)!
     if g_silent_diags != 0 { return 1 }
-    if g_fn_req_count[fi] > 0 || g_fn_ens_count[fi] > 0 { return 1 }
+    if g_fn_is_lemma[fi] != 0 || g_fn_req_count[fi] > 0 || g_fn_ens_count[fi] > 0 { return 1 }
     let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
     var p: i64 = 0
     while p < pc {
@@ -1623,7 +1649,7 @@ pub fn ver_fn_needs_oct(fi: i64) -> i64 {
 pub fn verify_all_functions() {
     var fi: i64 = 0
     while fi < g_fn_nodes.len() {
-        if ver_fn_needs_oct(fi) == 0 { fi += 1; continue }
+        if g_fn_tp_count[fi] > 0 || ver_fn_needs_oct(fi) == 0 { fi += 1; continue }
         g_ver_cur_fn = fi
         oct_init()
         let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
@@ -1668,4 +1694,59 @@ pub fn verify_emit_json() -> Bytes {
     bytes_push_i64(out, g_cert_kind.len())
     bytes_push_str(out, "\n}\n")
     out
+}
+
+// Tamper-evident machine-verifiable proof certificate (`aether verify --cert <file.ae>`)
+// Binds each verified function & ghost lemma's canonical AST SHA-256 to its proved obligations!
+pub fn verify_emit_cert() -> Bytes {
+    var payload = Bytes.with_capacity(2048)
+    var lemmas_cnt: i64 = 0
+    var fi: i64 = 0
+    while fi < g_fn_nodes.len() {
+        if g_fn_tp_count[fi] == 0 && g_fn_is_lemma[fi] != 0 { lemmas_cnt += 1 }
+        fi += 1
+    }
+    bytes_push_str(payload, "{\n  \"format\": \"aether-proof-cert-v1\",\n")
+    bytes_push_str(payload, "  \"domain\": \"Octagon x Granger-Congruence\",\n")
+    bytes_push_str(payload, "  \"summary\": {\n")
+    bytes_push_str(payload, "    \"bounds_elided\": "); bytes_push_i64(payload, g_stat_bounds)
+    bytes_push_str(payload, ",\n    \"div0_elided\": "); bytes_push_i64(payload, g_stat_div0)
+    bytes_push_str(payload, ",\n    \"exact_div_elided\": "); bytes_push_i64(payload, g_stat_exact_div)
+    bytes_push_str(payload, ",\n    \"contracts_proved\": "); bytes_push_i64(payload, g_stat_contracts)
+    bytes_push_str(payload, ",\n    \"lemmas_verified\": "); bytes_push_i64(payload, lemmas_cnt)
+    bytes_push_str(payload, ",\n    \"staged_folded\": "); bytes_push_i64(payload, g_stat_staged)
+    bytes_push_str(payload, ",\n    \"tailcalls_verified\": "); bytes_push_i64(payload, g_stat_tailcalls)
+    bytes_push_str(payload, "\n  },\n  \"functions\": [\n")
+    var emitted: i64 = 0
+    fi = 0
+    while fi < g_fn_nodes.len() {
+        if g_fn_tp_count[fi] == 0 {
+            if emitted > 0 { bytes_push_str(payload, ",\n") }
+            let h = hash_fn_sha256(fi)
+            bytes_push_str(payload, "    {\"name\": \"")
+            bytes_push_slice(payload, g_fn_off[fi], g_fn_len[fi])
+            bytes_push_str(payload, "\", \"kind\": \"")
+            bytes_push_str(payload, if g_fn_is_lemma[fi] != 0 { "lemma" } else { "fn" })
+            bytes_push_str(payload, "\", \"pure\": ")
+            bytes_push_i64(payload, g_fn_is_pure[fi])
+            bytes_push_str(payload, ", \"requires\": ")
+            bytes_push_i64(payload, g_fn_req_count[fi])
+            bytes_push_str(payload, ", \"ensures\": ")
+            bytes_push_i64(payload, g_fn_ens_count[fi])
+            bytes_push_str(payload, ", \"ast_sha256\": \"")
+            var k: i64 = 0
+            while k < h.len() { payload.push(h[k]); k += 1 }
+            bytes_push_str(payload, "\"}")
+            emitted += 1
+        }
+        fi += 1
+    }
+    bytes_push_str(payload, "\n  ],\n  \"obligations_proved\": ")
+    bytes_push_i64(payload, g_cert_kind.len())
+    let cert_hash = ha_sha256_hex(payload)
+    bytes_push_str(payload, ",\n  \"certificate_sha256\": \"")
+    var ck: i64 = 0
+    while ck < cert_hash.len() { payload.push(cert_hash[ck]); ck += 1 }
+    bytes_push_str(payload, "\"\n}\n")
+    payload
 }

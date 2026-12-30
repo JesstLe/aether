@@ -11,10 +11,10 @@ $script:fail = 0
 function Check($num, $name, [scriptblock]$body) {
     try {
         & $body
-        Write-Host ("  [PASS {0:D2}/32] {1}" -f $num, $name) -ForegroundColor Green
+        Write-Host ("  [PASS {0:D2}/42] {1}" -f $num, $name) -ForegroundColor Green
         $script:pass++
     } catch {
-        Write-Host ("  [FAIL {0:D2}/32] {1}: {2}" -f $num, $name, $_.Exception.Message) -ForegroundColor Red
+        Write-Host ("  [FAIL {0:D2}/42] {1}: {2}" -f $num, $name, $_.Exception.Message) -ForegroundColor Red
         $script:fail++
     }
 }
@@ -29,7 +29,7 @@ function Expect-CompileFail($code, $expectedToken) {
     }
 }
 
-Write-Host "=== AETHER 1.3.0 (100% PURE-AETHER) — 32/32 ANTI-CHEAT SOUNDNESS, ARCHITECTURE & SAFETY AUDIT ===" -ForegroundColor Cyan
+Write-Host "=== AETHER 1.4.0 (100% PURE-AETHER) — 42/42 ANTI-CHEAT SOUNDNESS, FULL-SPECTRUM & SAFETY AUDIT ===" -ForegroundColor Cyan
 
 # 1. Anti-cheat mutation: modulus change
 Check 1 "Anti-cheat mutation (modulus % 997 -> % 991)" {
@@ -436,6 +436,184 @@ fn bad_tri(t: Tri) -> i64 {
 '@ "E0501"
 }
 
+# 33. Full-Spectrum v1.4.0 PE64 Omni Showcase (Generics + Reflection + ? + Multi-Shot + Effect Poly + Lemma + HTTP/1.1 + i64x4, 0 leaks!)
+Check 33 "v1.4.0 PE64 Omni Showcase: Generics + Reflection + ? + Multi-Shot + Effect Poly + Lemma + HTTP/1.1 + i64x4 (0 leaks)" {
+    & $ae build examples/v14_omni.ae -o "$tmp\v14_omni.exe" --check-leaks | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "v14_omni PE64 build failed" }
+    $o = (& "$tmp\v14_omni.exe" 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o -notmatch "V14_OMNI_PASS mshot=66 http=200 i64x4=120 f64x4=108 generics=42" -or $o -notmatch "0 leaked allocations") {
+        throw "v14_omni PE64 mismatch: $o"
+    }
+}
+
+# 34. Full-Spectrum v1.4.0 Live Native JIT Showcase (0 leaks!)
+Check 34 "v1.4.0 Native JIT Omni Showcase executes multi-shot + HTTP/1.1 + AVX2 i64x4 live (0 leaks)" {
+    $o = (& $ae run --jit --check-leaks examples/v14_omni.ae 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o -notmatch "V14_OMNI_PASS mshot=66 http=200 i64x4=120 f64x4=108 generics=42" -or $o -notmatch "0 leaked allocations") {
+        throw "v14_omni JIT mismatch: $o"
+    }
+}
+
+# 35. Monomorphized Generics + @sizeof/@alignof/@fields/@type_name + @align(64)/@packed
+Check 35 "Monomorphized generics (i64 & f64 SSE2) + @sizeof/@alignof/@fields/@type_name + @align(64)/@packed" {
+    $f = "$tmp\gen35.ae"
+    @'
+@align(64)
+struct Line64 { a: i64, b: i64 }
+@packed
+struct Pack2 { x: i64, y: i64 }
+fn add_t[T](a: T, b: T) -> T { a + b }
+fn sz_t[T](x: T) -> i64 { @sizeof(T) }
+pub fn main() -> i64 {
+    assert(add_t(19, 23) == 42)
+    let f = add_t[f64](1.5, 2.75)
+    assert(f > 4.2 && f < 4.3)
+    assert(@sizeof(Line64) == 64 && @alignof(Line64) == 64 && @alignof(Pack2) == 1 && @fields(Line64) == 2)
+    assert(sz_t[f64x4](f64x4.splat(0.0)) == 32 && str.eq(@type_name(Pack2), "Pack2"))
+    println("GEN_OK")
+    0
+}
+'@ | Set-Content $f -Encoding UTF8
+    $o = (& $ae run --jit --check-leaks $f 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o -notmatch "GEN_OK" -or $o -notmatch "0 leaked allocations") { throw "Gen35 failed: $o" }
+}
+
+# 36. Rust-grade `?` operator early-return executes LIFO RAII + defer on Err path (0 leaks!)
+Check 36 "Rust-grade '?' early return runs LIFO Vec drops + defer on Err path (0 leaks)" {
+    $f = "$tmp\try36.ae"
+    @'
+enum Res { Ok(i64), Err(i64) }
+fn fail_neg(x: i64) -> Res { if x >= 0 { Res::Ok(x + 1) } else { Res::Err(-9) } }
+fn pipe(x: i64, mut log: Vec[i64]) -> Res {
+    var tmp: Vec[i64] = Vec.new()
+    tmp.push(10); tmp.push(20)
+    defer { log.push(99) }
+    let a = fail_neg(x)?
+    Res::Ok(a + tmp.len())
+}
+pub fn main() -> i64 {
+    var log: Vec[i64] = Vec.new()
+    let r = pipe(-1, log)
+    let v = match r { Res::Ok(n) => n, Res::Err(e) => e }
+    assert(v == -9 && log.len() == 1 && log[0] == 99)
+    println("TRY_OK")
+    0
+}
+'@ | Set-Content $f -Encoding UTF8
+    $o = (& $ae run --backend=aot --check-leaks $f 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o -notmatch "TRY_OK" -or $o -notmatch "0 leaked allocations") { throw "Try36 failed: $o" }
+}
+
+# 37. True Native x86_64 Multi-Shot Delimited Continuations (3-level = 8 branches + non-tail single-shot, 0 leaks!)
+Check 37 "Multi-shot delimited continuations: 3-level Choice (8 branches) + non-tail Yield (0 leaks)" {
+    $f = "$tmp\mshot37.ae"
+    @'
+effect Choice { fn flip() -> bool }
+effect Yield { fn emit(x: i64) -> i64 }
+fn tri_choice() -> i64 with Choice {
+    let a = if perform Choice.flip() { 100 } else { 200 }
+    let b = if perform Choice.flip() { 10 } else { 20 }
+    let c = if perform Choice.flip() { 1 } else { 2 }
+    a + b + c
+}
+fn emit_three() -> i64 with Yield {
+    let _ = perform Yield.emit(10)
+    let _ = perform Yield.emit(20)
+    let _ = perform Yield.emit(30)
+    5
+}
+pub fn main() -> i64 {
+    // 8 branches: 4*(100+200) + 4*(10+20) + 4*(1+2) = 1200 + 120 + 12 = 1332!
+    let s8 = handle { tri_choice() } with { Choice.flip() => resume(true) + resume(false) }
+    // Non-tail single-shot delimited continuation: 10 + (20 + (30 + 5)) = 65!
+    let sn = handle { emit_three() } with { Yield.emit(x) => x + resume(0) }
+    assert(s8 == 1332 && sn == 65)
+    println("MSHOT8_OK")
+    0
+}
+'@ | Set-Content $f -Encoding UTF8
+    $o = (& $ae run --backend=aot --check-leaks $f 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o -notmatch "MSHOT8_OK" -or $o -notmatch "0 leaked allocations") { throw "Mshot37 failed: $o" }
+}
+
+# 38. Effect Polymorphism (`with E` vs `with pure`) soundness rejection gates
+Check 38 "Effect polymorphism rejects passing effectful closure to 'with pure' callee or pure caller (E0402)" {
+    Expect-CompileFail @'
+effect Log { fn msg(x: i64) -> i64 }
+fn apply_pure(f: fn(i64) -> i64, x: i64) -> i64 with pure { f(x) }
+pub fn main() -> i64 {
+    handle {
+        apply_pure(|n: i64| { let _ = perform Log.msg(n); n }, 5)
+    } with { Log.msg(v) => resume(0) }
+}
+'@ "E0402"
+    Expect-CompileFail @'
+effect Log { fn msg(x: i64) -> i64 }
+fn apply_poly[E](f: fn(i64) -> i64, x: i64) -> i64 with E { f(x) }
+fn bad_pure() -> i64 with pure {
+    apply_poly(|n: i64| { let _ = perform Log.msg(n); n }, 5)
+}
+'@ "E0402"
+}
+
+# 39. Content-Addressed Canonical AST SHA-256 (`aether hash`): whitespace/comment invariant, AST-sensitive
+Check 39 "Content-addressed AST SHA-256 ('aether hash') is whitespace/comment-invariant & AST-sensitive" {
+    $f1 = "$tmp\h1.ae"; $f2 = "$tmp\h2.ae"; $f3 = "$tmp\h3.ae"
+    Set-Content $f1 -Encoding UTF8 "pub fn calc(x: i64) -> i64 { x * 2 + 1 }"
+    Set-Content $f2 -Encoding UTF8 "// different comment`n`npub fn calc(  x: i64  ) -> i64 {`n    x * 2 + 1`n}`n"
+    Set-Content $f3 -Encoding UTF8 "pub fn calc(x: i64) -> i64 { x * 2 + 2 }"
+    $j1 = (& $ae hash $f1 | Out-String) | ConvertFrom-Json
+    $j2 = (& $ae hash $f2 | Out-String) | ConvertFrom-Json
+    $j3 = (& $ae hash $f3 | Out-String) | ConvertFrom-Json
+    if ($j1.module_merkle_sha256 -ne $j2.module_merkle_sha256) { throw "Whitespace changed AST SHA-256!" }
+    if ($j1.module_merkle_sha256 -eq $j3.module_merkle_sha256) { throw "AST edit did not change SHA-256!" }
+}
+
+# 40. Ghost `lemma` soundness gate: false lemma MUST fail with V0003 + concrete counterexample
+Check 40 "Ghost 'lemma' rejects false theorem with V0003 + concrete counterexample" {
+    Expect-CompileFail @'
+lemma false_theorem(x: i64)
+    requires x >= 0
+    ensures x >= 10
+{}
+pub fn main() -> i64 { 0 }
+'@ "V0003"
+}
+
+# 41. Tamper-Evident Machine-Verifiable Proof Certificate (`aether verify --cert`)
+Check 41 "Tamper-evident proof certificate ('aether verify --cert') binds AST SHA-256 to proved lemmas" {
+    $cert = (& $ae verify examples/v14_omni.ae --cert | Out-String) | ConvertFrom-Json
+    if ($cert.format -ne "aether-proof-cert-v1" -or $cert.summary.lemmas_verified -lt 1 -or $cert.certificate_sha256.Length -ne 64) {
+        throw "Unexpected certificate: $($cert | ConvertTo-Json -Compress)"
+    }
+}
+
+# 42. 256-Bit Hardware AVX2 Integer `i64x4` SIMD + `Chan.close()` + `select` send arm (0 leaks!)
+Check 42 "256-bit AVX2 integer 'i64x4' + 'Chan.close()' + 'select' send arm execute bit-exact (0 leaks)" {
+    $f = "$tmp\simd_ch42.ae"
+    @'
+pub fn main() -> i64 {
+    let a = i64x4.new(3, 6, 9, 12)
+    let b = i64x4.splat(4)
+    assert(a.add(b).hsum() == 46)
+    assert(a.sub(i64x4.splat(1)).hsum() == 26)
+    assert(a.bitand(i64x4.splat(7)).hsum() == (3 & 7) + (6 & 7) + (9 & 7) + (12 & 7))
+    assert(a.bitor(b).bitxor(b).hsum() == ((3 | 4) ^ 4) + ((6 | 4) ^ 4) + ((9 | 4) ^ 4) + ((12 | 4) ^ 4))
+    let ch = Chan.new(2)
+    let r1 = select { ch.send(11) => 1, default => 0 }
+    let r2 = select { ch.send(22) => 1, default => 0 }
+    let r3 = select { ch.send(33) => 1, default => 0 }
+    assert(r1 == 1 && r2 == 1 && r3 == 0 && ch.recv() == 11 && ch.recv() == 22)
+    ch.close()
+    assert(ch.is_closed() == true && ch.recv() == 0)
+    println("SIMD_CH_OK")
+    0
+}
+'@ | Set-Content $f -Encoding UTF8
+    $o = (& $ae run --backend=aot --check-leaks $f 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o -notmatch "SIMD_CH_OK" -or $o -notmatch "0 leaked allocations") { throw "SimdCh42 failed: $o" }
+}
+
 Write-Host ""
-Write-Host ("=== AUDIT SUMMARY: {0}/32 PASSED, {1} FAILED ===" -f $script:pass, $script:fail) -ForegroundColor $(if ($script:fail -eq 0) { "Green" } else { "Red" })
+Write-Host ("=== AUDIT SUMMARY: {0}/42 PASSED, {1} FAILED ===" -f $script:pass, $script:fail) -ForegroundColor $(if ($script:fail -eq 0) { "Green" } else { "Red" })
 if ($script:fail -gt 0) { exit 1 }

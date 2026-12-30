@@ -8,12 +8,16 @@ const DATA_LIVE_ALLOCS: i64  = 0  // 8 bytes (atomic live alloc counter)
 const DATA_TOTAL_ALLOCS: i64 = 1  // 8 bytes
 const DATA_TOTAL_FREES: i64  = 2  // 8 bytes
 const DATA_EFF_STATE: i64    = 3  // 8192 bytes (algebraic effect stack)
-const DATA_SCRATCH: i64      = 4  // 256 bytes (general runtime scratch)
-const DATA_COUNT: i64        = 5
+const DATA_SCRATCH: i64      = 4  // 4096 bytes (general runtime scratch)
+const DATA_RET_AGG: i64      = 5  // 64 bytes (aggregate by-value return & `?` propagation buffer)
+const DATA_FIBER_CTX: i64    = 6  // 8192 bytes (multi-shot delimited continuation stack & descriptors)
+const DATA_COUNT: i64        = 7
 
 pub fn data_sym_size(idx: i64) -> i64 {
     if idx == DATA_EFF_STATE { return 8192 }
     if idx == DATA_SCRATCH { return 4096 }
+    if idx == DATA_RET_AGG { return 64 }
+    if idx == DATA_FIBER_CTX { return 8192 }
     16
 }
 

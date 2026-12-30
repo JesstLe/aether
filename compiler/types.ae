@@ -700,6 +700,7 @@ pub fn tc_check_expr(node: i64, fn_body: i64) -> i64 {
         while i < cl {
             let arm = g_ch[co + i]
             let ak = g_na[arm]
+            if ak == 3 && g_nb[arm] > 0 { let _ = tc_check_expr(g_nb[arm], fn_body) }
             if g_nd[arm] > 0 { let _ = tc_check_expr(g_nd[arm], fn_body) }
             let mark = g_tc_voff.len()
             g_tc_depth += 1
@@ -732,6 +733,18 @@ pub fn tc_check_expr(node: i64, fn_body: i64) -> i64 {
                         emit_diag("E0401", "callee performs unhandled algebraic effect", sp, eo, el, 0, 0)
                     }
                     ei += 1
+                }
+                // Effect Polymorphism (`with E`): a `with pure` callee CANNOT accept an effectful closure;
+                // an effect-polymorphic callee (`g_fn_eff_poly[fi] != 0`) propagates closure effects to caller!
+                if g_fn_is_pure[fi] != 0 && g_fn_eff_poly[fi] == 0 {
+                    var ai: i64 = 0
+                    while ai < cl {
+                        let arg = g_ch[co + ai]
+                        if g_nk[arg] == NK_CLOSURE && tc_expr_has_effect(g_na[arg]) != 0 {
+                            emit_diag("E0402", "cannot pass effectful closure to `with pure` function (use effect polymorphism `with E`)", sp, g_fn_off[fi], g_fn_len[fi], 0, 0)
+                        }
+                        ai += 1
+                    }
                 }
                 rty = g_fn_ret[fi]
             } else {
@@ -774,6 +787,7 @@ pub fn tc_check_expr(node: i64, fn_body: i64) -> i64 {
             }
             if slice_eq_str(no, nl, "math") != 0 { rty = TY_F64 }
             else if slice_eq_str(no, nl, "f64x4") != 0 { rty = TY_F64X4 }
+            else if slice_eq_str(no, nl, "i64x4") != 0 { rty = TY_I64X4 }
             else if slice_eq_str(no, nl, "Vec") != 0 { rty = TY_VEC_I64 }
             else if slice_eq_str(no, nl, "Bytes") != 0 { rty = TY_BYTES }
             else if slice_eq_str(no, nl, "Map") != 0 || slice_eq_str(no, nl, "HashMap") != 0 { rty = TY_MAP }
@@ -827,6 +841,14 @@ pub fn tc_check_expr(node: i64, fn_body: i64) -> i64 {
                 } else {
                     rty = TY_F64X4
                 }
+            } else if bty == TY_I64X4 {
+                if slice_eq_str(moff, mlen, "hsum") != 0 || slice_eq_str(moff, mlen, "lane") != 0 || slice_eq_str(moff, mlen, "get") != 0 {
+                    rty = TY_I64
+                } else {
+                    rty = TY_I64X4
+                }
+            } else if bty == TY_CHAN && slice_eq_str(moff, mlen, "is_closed") != 0 {
+                rty = TY_BOOL
             } else {
                 rty = TY_I64
             }
@@ -901,13 +923,84 @@ pub fn tc_check_expr(node: i64, fn_body: i64) -> i64 {
         if g_nc[node] > 0 { let _ = tc_check_expr(g_nc[node], fn_body) }
         rty = TY_SLICE
     }
-    else if k == NK_TUP_IDX || k == NK_TRY {
+    else if k == NK_TUP_IDX {
         let _ = tc_check_expr(g_na[node], fn_body)
         rty = TY_I64
+    }
+    else if k == NK_TRY {
+        let ity = ty_strip_ref(tc_check_expr(g_na[node], fn_body))
+        rty = TY_I64
+        if ity >= TY_ENUM_BASE && ity < TY_REF_BASE {
+            let eid = ity - TY_ENUM_BASE
+            if g_en_vcount[eid] > 0 {
+                let vs = g_en_vstart[eid]
+                if g_env_fcount[vs] > 0 { rty = g_envf_ty[g_env_fstart[vs]] }
+            }
+        }
     }
 
     g_nty[node] = rty
     rty
+}
+
+// Helper for Effect Polymorphism (`with E` vs `with pure`):
+// Returns 1 if an expression (e.g. a closure body) performs an unhandled effect or calls an effectful function.
+pub fn tc_expr_has_effect(node: i64) -> i64 {
+    if node <= 0 { return 0 }
+    let k = g_nk[node]
+    if k == NK_PERFORM { return 1 }
+    if k == NK_HANDLE {
+        // Effects handled inside the closure are local; check handler arm bodies
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if tc_expr_has_effect(g_ne[g_ch[co + i]]) != 0 { return 1 }; i += 1 }
+        return 0
+    }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if tc_expr_has_effect(g_ch[co + i]) != 0 { return 1 }; i += 1 }
+        return tc_expr_has_effect(g_na[node])
+    }
+    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_BECOME || k == NK_CAST || k == NK_TRY || k == NK_LOOP || k == NK_CLOSURE {
+        return tc_expr_has_effect(g_na[node])
+    }
+    if k == NK_LET { return tc_expr_has_effect(g_nd[node]) }
+    if k == NK_UNARY { return tc_expr_has_effect(g_nb[node]) }
+    if k == NK_BIN || k == NK_ASSIGN {
+        if tc_expr_has_effect(g_nb[node]) != 0 { return 1 }
+        return tc_expr_has_effect(g_nc[node])
+    }
+    if k == NK_IF {
+        if tc_expr_has_effect(g_na[node]) != 0 || tc_expr_has_effect(g_nb[node]) != 0 { return 1 }
+        return tc_expr_has_effect(g_nc[node])
+    }
+    if k == NK_WHILE {
+        if tc_expr_has_effect(g_na[node]) != 0 { return 1 }
+        return tc_expr_has_effect(g_nb[node])
+    }
+    if k == NK_CALL {
+        let callee = g_na[node]
+        if g_nk[callee] == NK_IDENT {
+            let fi = find_fn(g_na[callee], g_nb[callee])
+            if fi >= 0 && g_fn_eff_count[fi] > 0 { return 1 }
+        }
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if tc_expr_has_effect(g_ch[co + i]) != 0 { return 1 }; i += 1 }
+        return 0
+    }
+    if k == NK_MCALL {
+        let recv = g_na[node]
+        if g_nk[recv] == NK_IDENT && (slice_eq_str(g_na[recv], g_nb[recv], "fs") != 0 || slice_eq_str(g_na[recv], g_nb[recv], "sys") != 0) {
+            return 1
+        }
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if tc_expr_has_effect(g_ch[co + i]) != 0 { return 1 }; i += 1 }
+        return 0
+    }
+    0
 }
 
 pub fn check_all_types_and_borrows() {
@@ -939,6 +1032,8 @@ pub fn check_all_types_and_borrows() {
 
     var fi: i64 = 0
     while fi < g_fn_nodes.len() {
+        // Skip uninstantiated generic templates (`g_fn_tp_count > 0`) — concrete specializations are checked!
+        if g_fn_tp_count[fi] > 0 { fi += 1; continue }
         g_tc_cur_fn = fi
         g_tc_cur_pure = g_fn_is_pure[fi]
         g_tc_depth = 0

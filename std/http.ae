@@ -1,0 +1,123 @@
+// std/http.ae — 100% Pure-Aether Zero-C HTTP/1.1 Server & Client Library
+// Built directly on `std/net.ae` (`extern "ws2_32.dll"` + `defer` + zero-leak RAII `Bytes`)!
+// ZERO C compiler, ZERO libc, ZERO OpenSSL/curl, 0 leaked allocations!
+
+use std.net
+
+pub fn http_push_str(mut b: Bytes, s: str) {
+    let n = str.len(s)
+    var i: i64 = 0
+    while i < n { b.push(str.byte_at(s, i)); i += 1 }
+}
+
+pub fn http_push_i64(mut b: Bytes, mut v: i64) {
+    if v == 0 { b.push(48); return }
+    if v < 0 { b.push(45); v = 0 - v }
+    var tmp = Bytes.with_capacity(24)
+    while v > 0 { tmp.push(48 + (v % 10)); v = v / 10 }
+    var i = tmp.len() - 1
+    while i >= 0 { b.push(tmp[i]); i -= 1 }
+}
+
+// Parse numeric HTTP status code from `HTTP/1.1 200 OK\r\n...` -> 200 (or -1)
+pub fn http_parse_status(raw: Bytes) -> i64 {
+    let n = raw.len()
+    var i: i64 = 0
+    while i < n && raw[i] != 32 { i += 1 }
+    if i >= n { return -1 }
+    i += 1
+    var code: i64 = 0
+    var digits: i64 = 0
+    while i < n && raw[i] >= 48 && raw[i] <= 57 {
+        code = code * 10 + (raw[i] - 48)
+        digits += 1
+        i += 1
+    }
+    if digits == 3 { code } else { -1 }
+}
+
+// Parse request path from `GET /hello HTTP/1.1\r\n...` -> Bytes("/hello")
+pub fn http_parse_path(raw: Bytes) -> Bytes {
+    let n = raw.len()
+    var i: i64 = 0
+    while i < n && raw[i] != 32 { i += 1 }
+    if i < n { i += 1 }
+    var out = Bytes.with_capacity(64)
+    while i < n && raw[i] != 32 && raw[i] != 13 && raw[i] != 10 {
+        out.push(raw[i])
+        i += 1
+    }
+    out
+}
+
+// Find byte offset of HTTP body right after `\r\n\r\n` (or -1)
+pub fn http_find_body_offset(raw: Bytes) -> i64 {
+    let n = raw.len()
+    var i: i64 = 0
+    while i + 3 < n {
+        if raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 {
+            return i + 4
+        }
+        i += 1
+    }
+    -1
+}
+
+// Zero-allocation comparison of `raw[start..start+len(s)]` against string `s`
+pub fn http_slice_eq(raw: Bytes, start: i64, s: str) -> bool {
+    let sl = str.len(s)
+    if start < 0 || start + sl > raw.len() { return false }
+    var i: i64 = 0
+    while i < sl {
+        if raw[start + i] != str.byte_at(s, i) { return false }
+        i += 1
+    }
+    true
+}
+
+// Build standard RFC-9110 HTTP/1.1 response bytes
+pub fn http_build_response(status: i64, content_type: str, body: str) -> Bytes {
+    var out = Bytes.with_capacity(128 + str.len(body))
+    http_push_str(out, "HTTP/1.1 ")
+    http_push_i64(out, status)
+    if status == 200 { http_push_str(out, " OK\r\n") }
+    else if status == 404 { http_push_str(out, " Not Found\r\n") }
+    else { http_push_str(out, " Status\r\n") }
+    http_push_str(out, "Content-Type: ")
+    http_push_str(out, content_type)
+    http_push_str(out, "\r\nContent-Length: ")
+    http_push_i64(out, str.len(body))
+    http_push_str(out, "\r\nConnection: close\r\n\r\n")
+    http_push_str(out, body)
+    out
+}
+
+pub fn http_send_bytes(sock: i64, buf: Bytes) -> i64 {
+    if buf.len() <= 0 { return 0 }
+    net_i32_sext(send(sock, buf.data(), buf.len(), 0))
+}
+
+// Serve a single HTTP/1.1 request on an already-listening socket (returns 1 on success)
+pub fn http_serve_one(listener: i64, status: i64, content_type: str, body: str) -> i64 {
+    let cli = tcp_accept(listener)
+    if cli < 0 { return 0 }
+    defer { tcp_close(cli) }
+    let req = tcp_recv_bytes(cli, 2048)
+    if req.len() <= 0 { return 0 }
+    let resp = http_build_response(status, content_type, body)
+    let sent = http_send_bytes(cli, resp)
+    if sent == resp.len() { 1 } else { 0 }
+}
+
+// Perform a live HTTP/1.1 GET request against 127.0.0.1:<port><path>
+pub fn http_get_loopback(port: i64, path: str) -> Bytes {
+    let sock = tcp_connect_loopback(port)
+    if sock < 0 { return Bytes.with_capacity(1) }
+    defer { tcp_close(sock) }
+    var req = Bytes.with_capacity(128)
+    http_push_str(req, "GET ")
+    http_push_str(req, path)
+    http_push_str(req, " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    let _ = http_send_bytes(sock, req)
+    tcp_recv_bytes(sock, 4096)
+}

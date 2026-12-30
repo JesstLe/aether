@@ -1,0 +1,148 @@
+// examples/v14_omni.ae — Aether v1.4.0 Full-Spectrum Unified Architecture Showcase
+// Absorbs ALL crown-jewel capabilities in 100% Pure Aether (ZERO C, ZERO LLVM, ZERO Rust, 0 leaked allocations!):
+//   [Zig]     True Monomorphized Generics + @sizeof/@alignof/@fields/@type_name + @repr(C)/@packed/@align(64)
+//   [Rust]    Native `?` Error Propagation with LIFO RAII + `defer` Unwinding
+//   [Blood]   Native x86_64 Multi-Shot Delimited Continuations + Effect Polymorphism (`with E`)
+//   [Rattle]  Zero-Cost Ghost `lemma` Verification (0 bytes runtime) + Proof Certificates (`--cert`)
+//   [Go]      `Chan.close()` + `select` Send Arm + Pure-Aether Zero-C HTTP/1.1 Server & Client (`std/http.ae`)
+//   [C/C++]   256-Bit Hardware AVX2 Integer `i64x4` + Float `f64x4` FMA3 SIMD
+
+use std.http
+
+effect Choice { fn flip() -> bool }
+effect Log { fn record(v: i64) -> i64 }
+
+enum ResultI64 { Ok(i64), Err(i64) }
+
+@align(64)
+struct CacheBucket { head: i64, count: i64 }
+
+@packed
+struct WirePair { tag: i64, payload: i64 }
+
+// 1. Zig-grade Monomorphized Generics + Compile-Time Reflection
+fn max_of[T](a: T, b: T) -> T {
+    if a > b { a } else { b }
+}
+
+fn sizeof_generic[T](x: T) -> i64 {
+    @sizeof(T)
+}
+
+// 2. Rattle-grade Zero-Cost Ghost Lemma (verified at compile time, erased to 0 bytes!)
+lemma prove_pos_sum(x: i64, y: i64)
+    requires x >= 10 && y >= 5
+    ensures x >= 10 && y >= 5 && x + y >= 15
+{
+    stage assert(x >= 10 && y >= 5)
+}
+
+fn verified_add(a: i64, b: i64) -> i64
+    requires a >= 10 && b >= 5
+    ensures result >= 15
+{
+    prove_pos_sum(a, b)
+    a + b
+}
+
+// 3. Rust-grade `?` Early Return with LIFO RAII + `defer` Cleanup (0 leaks!)
+fn parse_positive(x: i64) -> ResultI64 {
+    if x > 0 { ResultI64::Ok(x * 10) } else { ResultI64::Err(-42) }
+}
+
+fn try_pipeline(x: i64, mut cleanups: Vec[i64]) -> ResultI64 {
+    var scratch: Vec[i64] = Vec.new()
+    scratch.push(1); scratch.push(2); scratch.push(3)
+    defer { cleanups.push(1) }
+    let v = parse_positive(x)?
+    ResultI64::Ok(v + scratch.len())
+}
+
+// 4. Blood-grade Multi-Shot Delimited Continuations + Effect Polymorphism
+fn choice_sum() -> i64 with Choice {
+    let a = if perform Choice.flip() { 10 } else { 20 }
+    let b = if perform Choice.flip() { 1 } else { 2 }
+    a + b
+}
+
+fn apply_eff[E](f: fn(i64) -> i64, x: i64) -> i64 with E {
+    f(x)
+}
+
+fn pure_double(x: i64) -> i64 with pure {
+    apply_eff(|n: i64| n * 2, x)
+}
+
+pub fn main() -> i64 {
+    // [Zig] Generics + Reflection + Explicit Struct Layouts
+    let g_i = max_of(17, 42)
+    let g_f = max_of[f64](1.25, 4.75)
+    assert(g_i == 42)
+    assert(g_f > 4.7 && g_f < 4.8)
+    assert(@sizeof(CacheBucket) == 64 && @alignof(CacheBucket) == 64 && @fields(CacheBucket) == 2)
+    assert(@alignof(WirePair) == 1 && str.eq(@type_name(CacheBucket), "CacheBucket"))
+    assert(sizeof_generic[i64x4](i64x4.splat(0)) == 32)
+
+    // [Rattle] Ghost Lemma Verified Function
+    let vsum = verified_add(12, 8)
+    assert(vsum == 20)
+
+    // [Rust] `?` Early Return + LIFO RAII + defer
+    var cleanups: Vec[i64] = Vec.new()
+    let r_ok = try_pipeline(5, cleanups)
+    let r_err = try_pipeline(-3, cleanups)
+    let ok_v = match r_ok { ResultI64::Ok(n) => n, ResultI64::Err(e) => e }
+    let err_v = match r_err { ResultI64::Ok(n) => n, ResultI64::Err(e) => e }
+    assert(ok_v == 53 && err_v == -42 && cleanups.len() == 2)
+
+    // [Blood] Multi-Shot Delimited Continuation (4 branches: 11+12+21+22 = 66) + Effect Poly
+    let mshot = handle {
+        choice_sum()
+    } with {
+        Choice.flip() => resume(true) + resume(false)
+    }
+    assert(mshot == 66)
+    assert(pure_double(21) == 42)
+    var log_acc: i64 = 0
+    let ep = handle {
+        apply_eff(|n: i64| { let _ = perform Log.record(n); n + 10 }, 32)
+    } with {
+        Log.record(v) => { log_acc += v; resume(0) }
+    }
+    assert(ep == 42 && log_acc == 32)
+
+    // [Go] Chan.close() + select send arm + Live Pure-Aether HTTP/1.1 Loopback GET -> 200 OK
+    let ch = Chan.new(1)
+    let s1 = select { ch.send(900) => 1, default => 0 }
+    let s2 = select { ch.send(901) => 1, default => 0 }
+    assert(s1 == 1 && s2 == 0 && ch.recv() == 900)
+    ch.close()
+    assert(ch.is_closed() == true && ch.recv() == 0)
+
+    let port: i64 = 18749
+    let srv = tcp_listen_loopback(port)
+    assert(srv >= 0)
+    defer { tcp_close(srv) }
+    let th = spawn {
+        let _ = http_serve_one(srv, 200, "text/plain", "Aether-v1.4.0-OK")
+    }
+    let resp = http_get_loopback(port, "/omni")
+    let _ = th.join()
+    let status = http_parse_status(resp)
+    let boff = http_find_body_offset(resp)
+    assert(status == 200 && http_slice_eq(resp, boff, "Aether-v1.4.0-OK"))
+
+    // [C/C++] 256-Bit AVX2 Integer i64x4 + Float f64x4
+    let vi = i64x4.new(10, 20, 30, 40).add(i64x4.splat(5)).bitxor(i64x4.splat(0))
+    let vf = f64x4.new(1.0, 2.0, 3.0, 4.0).fma(f64x4.splat(10.0), f64x4.splat(2.0))
+    let vi_sum = vi.hsum()
+    let vf_sum = vf.hsum() as i64
+    assert(vi_sum == 120 && vf_sum == 108)
+
+    print("V14_OMNI_PASS mshot="); print(mshot)
+    print(" http="); print(status)
+    print(" i64x4="); print(vi_sum)
+    print(" f64x4="); print(vf_sum)
+    print(" generics="); println(g_i)
+    0
+}

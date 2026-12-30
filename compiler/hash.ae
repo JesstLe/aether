@@ -1,0 +1,215 @@
+// compiler/hash.ae — Content-Addressed Structural AST Hashing (`aether hash`) & Proof Certificate SHA-256
+// 100% Pure Aether — Implements NIST FIPS 180-4 SHA-256 over canonical AST structure (invariant to whitespace/comments/formatting!)
+
+pub fn ha_rotr32(x: i64, n: i64) -> i64 {
+    let u = x & 4294967295
+    ((u >> n) | ((u << (32 - n)) & 4294967295)) & 4294967295
+}
+
+pub fn ha_u32_be(b: Bytes, at: i64) -> i64 {
+    ((b[at] & 255) << 24) | ((b[at + 1] & 255) << 16) | ((b[at + 2] & 255) << 8) | (b[at + 3] & 255)
+}
+
+pub fn ha_push_hex8(mut out: Bytes, v: i64) {
+    var sh: i64 = 28
+    while sh >= 0 {
+        let nib = (v >> sh) & 15
+        out.push(if nib < 10 { 48 + nib } else { 87 + nib })
+        sh -= 4
+    }
+}
+
+pub fn ha_sha256_hex(msg: Bytes) -> Bytes {
+    var k: Vec[i64] = Vec.with_capacity(64)
+    k.push(1116352408); k.push(1899447441); k.push(3049323471); k.push(3921009573)
+    k.push(961987163);  k.push(1508970993); k.push(2453635748); k.push(2870763221)
+    k.push(3624381080); k.push(310598401);  k.push(607225278);  k.push(1426881987)
+    k.push(1925078388); k.push(2162078206); k.push(2614888103); k.push(3248222580)
+    k.push(3835390401); k.push(4022224774); k.push(264347078);  k.push(604807628)
+    k.push(770255983);  k.push(1249150122); k.push(1555081692); k.push(1996064986)
+    k.push(2554220882); k.push(2821834349); k.push(2952996808); k.push(3210313671)
+    k.push(3336571891); k.push(3584528711); k.push(113926993);  k.push(338241895)
+    k.push(666307205);  k.push(773529912);  k.push(1294757372); k.push(1396182291)
+    k.push(1695183700); k.push(1986661051); k.push(2177026350); k.push(2456956037)
+    k.push(2730485921); k.push(2820302411); k.push(3259730800); k.push(3345764771)
+    k.push(3516065817); k.push(3600352804); k.push(4094571909); k.push(275423344)
+    k.push(430227734);  k.push(506948616);  k.push(659060556);  k.push(883997877)
+    k.push(958139571);  k.push(1322822218); k.push(1537002063); k.push(1747873779)
+    k.push(1955562222); k.push(2024104815); k.push(2227730452); k.push(2361852424)
+    k.push(2428436474); k.push(2756734187); k.push(3204031479); k.push(3329325298)
+
+    let orig_len = msg.len()
+    var pad = Bytes.with_capacity(orig_len + 72)
+    var i: i64 = 0
+    while i < orig_len { pad.push(msg[i]); i += 1 }
+    pad.push(128)
+    while (pad.len() % 64) != 56 { pad.push(0) }
+    let bit_len = orig_len * 8
+    var sh: i64 = 56
+    while sh >= 0 { pad.push((bit_len >> sh) & 255); sh -= 8 }
+
+    var h0: i64 = 1779033703; var h1: i64 = 3144134277
+    var h2: i64 = 1013904242; var h3: i64 = 2773480762
+    var h4: i64 = 1359893119; var h5: i64 = 2600822924
+    var h6: i64 = 528734635;  var h7: i64 = 1541459225
+
+    var w: Vec[i64] = Vec.with_capacity(64)
+    i = 0
+    while i < 64 { w.push(0); i += 1 }
+
+    var off: i64 = 0
+    while off < pad.len() {
+        var j: i64 = 0
+        while j < 16 { w[j] = ha_u32_be(pad, off + j * 4); j += 1 }
+        while j < 64 {
+            let s0 = ha_rotr32(w[j - 15], 7) ^ ha_rotr32(w[j - 15], 18) ^ ((w[j - 15] & 4294967295) >> 3)
+            let s1 = ha_rotr32(w[j - 2], 17) ^ ha_rotr32(w[j - 2], 19) ^ ((w[j - 2] & 4294967295) >> 10)
+            w[j] = (w[j - 16] + s0 + w[j - 7] + s1) & 4294967295
+            j += 1
+        }
+        var a = h0; var b = h1; var c = h2; var d = h3
+        var e = h4; var f = h5; var g = h6; var h = h7
+        j = 0
+        while j < 64 {
+            let S1 = ha_rotr32(e, 6) ^ ha_rotr32(e, 11) ^ ha_rotr32(e, 25)
+            let ch = (e & f) ^ (((4294967295 - e) & 4294967295) & g)
+            let t1 = (h + S1 + ch + k[j] + w[j]) & 4294967295
+            let S0 = ha_rotr32(a, 2) ^ ha_rotr32(a, 13) ^ ha_rotr32(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = (S0 + maj) & 4294967295
+            h = g; g = f; f = e; e = (d + t1) & 4294967295
+            d = c; c = b; b = a; a = (t1 + t2) & 4294967295
+            j += 1
+        }
+        h0 = (h0 + a) & 4294967295; h1 = (h1 + b) & 4294967295
+        h2 = (h2 + c) & 4294967295; h3 = (h3 + d) & 4294967295
+        h4 = (h4 + e) & 4294967295; h5 = (h5 + f) & 4294967295
+        h6 = (h6 + g) & 4294967295; h7 = (h7 + h) & 4294967295
+        off += 64
+    }
+    var hex = Bytes.with_capacity(64)
+    ha_push_hex8(hex, h0); ha_push_hex8(hex, h1); ha_push_hex8(hex, h2); ha_push_hex8(hex, h3)
+    ha_push_hex8(hex, h4); ha_push_hex8(hex, h5); ha_push_hex8(hex, h6); ha_push_hex8(hex, h7)
+    hex
+}
+
+// Canonical structural AST serialization (whitespace/comment/formatting-invariant!)
+pub fn ast_canon_emit(node: i64, mut out: Bytes) {
+    if node <= 0 { out.push(48); out.push(59); return }
+    let k = g_nk[node]
+    bytes_push_i64(out, k); out.push(40)
+    if k == NK_INT || k == NK_FLOAT || k == NK_BOOL {
+        bytes_push_i64(out, g_na[node])
+    } else if k == NK_STR || k == NK_IDENT {
+        bytes_push_slice(out, g_na[node], g_nb[node])
+    } else if k == NK_UNARY {
+        bytes_push_i64(out, g_na[node]); out.push(44); ast_canon_emit(g_nb[node], out)
+    } else if k == NK_BIN || k == NK_ASSIGN {
+        bytes_push_i64(out, g_na[node]); out.push(44)
+        ast_canon_emit(g_nb[node], out); out.push(44); ast_canon_emit(g_nc[node], out)
+    } else if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { ast_canon_emit(g_ch[co + i], out); i += 1 }
+        ast_canon_emit(g_na[node], out)
+    } else if k == NK_LET {
+        ast_canon_emit(g_na[node], out); out.push(44); bytes_push_i64(out, g_nb[node]); out.push(44)
+        bytes_push_i64(out, g_nc[node]); out.push(44); ast_canon_emit(g_nd[node], out)
+    } else if k == NK_IF {
+        ast_canon_emit(g_na[node], out); out.push(44); ast_canon_emit(g_nb[node], out); out.push(44); ast_canon_emit(g_nc[node], out)
+    } else if k == NK_WHILE {
+        ast_canon_emit(g_na[node], out); out.push(44); ast_canon_emit(g_nb[node], out); out.push(44); ast_canon_emit(g_nc[node], out)
+    } else if k == NK_FOR || k == NK_PARFOR {
+        bytes_push_slice(out, g_na[node], g_nb[node]); out.push(44)
+        ast_canon_emit(g_nc[node], out); out.push(44); ast_canon_emit(g_nd[node], out); out.push(44)
+        if g_ch_len[node] > 0 { ast_canon_emit(g_ch[g_ch_off[node]], out) }
+    } else if k == NK_CALL || k == NK_MCALL {
+        ast_canon_emit(g_na[node], out)
+        if k == NK_MCALL { out.push(46); bytes_push_slice(out, g_nb[node], g_nc[node]) }
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { out.push(44); ast_canon_emit(g_ch[co + i], out); i += 1 }
+    } else if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_BECOME || k == NK_TAKE || k == NK_TRY || k == NK_RESUME || k == NK_LOOP || k == NK_SPAWN || k == NK_DEFER || k == NK_STAGE {
+        bytes_push_i64(out, g_nb[node]); out.push(44); ast_canon_emit(g_na[node], out)
+    } else if k == NK_ASSERT || k == NK_INDEX {
+        ast_canon_emit(g_na[node], out); out.push(44); ast_canon_emit(g_nb[node], out)
+    } else if k == NK_CAST {
+        bytes_push_i64(out, g_nb[node]); out.push(44); ast_canon_emit(g_na[node], out)
+    } else if k == NK_MATCH {
+        ast_canon_emit(g_na[node], out)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            out.push(44); ast_canon_emit(g_na[arm], out); out.push(44); ast_canon_emit(g_nc[arm], out)
+            i += 1
+        }
+    } else if k == NK_HANDLE {
+        ast_canon_emit(g_na[node], out)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            out.push(44); bytes_push_slice(out, g_na[arm], g_nb[arm]); out.push(46)
+            bytes_push_slice(out, g_nc[arm], g_nd[arm]); out.push(61); ast_canon_emit(g_ne[arm], out)
+            i += 1
+        }
+    } else if k == NK_PERFORM {
+        bytes_push_slice(out, g_na[node], g_nb[node]); out.push(46); bytes_push_slice(out, g_nc[node], g_nd[node])
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { out.push(44); ast_canon_emit(g_ch[co + i], out); i += 1 }
+    } else if k == NK_PAT_IDENT {
+        bytes_push_slice(out, g_na[node], g_nb[node])
+    } else if k == NK_PAT_INT || k == NK_PAT_BOOL {
+        bytes_push_i64(out, g_na[node])
+    }
+    out.push(41)
+}
+
+pub fn hash_fn_sha256(fi: i64) -> Bytes {
+    var buf = Bytes.with_capacity(256)
+    bytes_push_str(buf, "fn:")
+    bytes_push_i64(buf, g_fn_pcount[fi]); buf.push(58)
+    bytes_push_i64(buf, g_fn_ret[fi]); buf.push(58)
+    bytes_push_i64(buf, g_fn_is_pure[fi]); buf.push(58)
+    let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+    var p: i64 = 0
+    while p < pc { bytes_push_i64(buf, g_fnp_ty[ps + p]); buf.push(44); p += 1 }
+    let rs = g_fn_req_start[fi]; let rc = g_fn_req_count[fi]
+    var ri: i64 = 0
+    while ri < rc { ast_canon_emit(g_fn_contracts[rs + ri], buf); ri += 1 }
+    let es = g_fn_ens_start[fi]; let ec = g_fn_ens_count[fi]
+    var ei: i64 = 0
+    while ei < ec { ast_canon_emit(g_fn_contracts[es + ei], buf); ei += 1 }
+    ast_canon_emit(g_fn_body[fi], buf)
+    ha_sha256_hex(buf)
+}
+
+pub fn hash_emit_report() -> Bytes {
+    var out = Bytes.with_capacity(1024)
+    var mod_acc = Bytes.with_capacity(512)
+    bytes_push_str(out, "{\n  \"functions\": [\n")
+    var emitted: i64 = 0
+    var fi: i64 = 0
+    while fi < g_fn_nodes.len() {
+        if g_fn_tp_count[fi] == 0 {
+            if emitted > 0 { bytes_push_str(out, ",\n") }
+            let h = hash_fn_sha256(fi)
+            bytes_push_str(out, "    {\"name\": \"")
+            bytes_push_slice(out, g_fn_off[fi], g_fn_len[fi])
+            bytes_push_str(out, "\", \"sha256\": \"")
+            var k: i64 = 0
+            while k < h.len() { out.push(h[k]); mod_acc.push(h[k]); k += 1 }
+            bytes_push_str(out, "\"}")
+            emitted += 1
+        }
+        fi += 1
+    }
+    let mh = ha_sha256_hex(mod_acc)
+    bytes_push_str(out, "\n  ],\n  \"module_merkle_sha256\": \"")
+    var k: i64 = 0
+    while k < mh.len() { out.push(mh[k]); k += 1 }
+    bytes_push_str(out, "\"\n}\n")
+    out
+}

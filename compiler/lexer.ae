@@ -300,6 +300,7 @@ pub fn lex_range(src_start: i64, src_end: i64) {
         else if c == 58 { push_tok(TK_COLON, i, 1, 0, nl) }
         else if c == 46 { push_tok(TK_DOT, i, 1, 0, nl) }
         else if c == 63 { push_tok(TK_QUESTION, i, 1, 0, nl) }
+        else if c == 64 { push_tok(TK_AT, i, 1, 0, nl) }
         else if c == 126 { push_tok(TK_TILDE, i, 1, 0, nl) }
         else if c == 43 { push_tok(TK_PLUS, i, 1, 0, nl) }
         else if c == 45 { push_tok(TK_MINUS, i, 1, 0, nl) }

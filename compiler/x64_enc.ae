@@ -240,6 +240,7 @@ pub fn x_lock_xadd_mr64(base: i64, disp: i64, src: i64) {
 pub fn x_jmp_rel32() -> i64 { e8(233); let p = cpos(); e32(0); p }
 pub fn x_jcc_rel32(cc: i64) -> i64 { e8(15); e8(128 + cc); let p = cpos(); e32(0); p }
 pub fn x_call_r(r: i64) { if r >= 8 { e8(65) }; e8(255); modrm_reg(2, r) }
+pub fn x_jmp_r(r: i64)  { if r >= 8 { e8(65) }; e8(255); modrm_reg(4, r) }
 
 pub fn x_call_sym(sym_idx: i64) { e8(232); let p = cpos(); e32(0); add_reloc(p, RK_CALL, sym_idx) }
 pub fn x_call_iat(imp_idx: i64) { e8(255); e8(21); let p = cpos(); e32(0); add_reloc(p, RK_IAT, imp_idx) }
@@ -405,6 +406,30 @@ pub fn x_vcvtsi2sd_xxg(d: i64, s1: i64, gpr: i64) { vex3(d, 0, gpr, 1, 1, s1, 0,
 pub fn x_vcvttsd2si_gx(gpr: i64, xmm: i64) { vex3(gpr, 0, xmm, 1, 1, 0, 0, 3); e8(44); modrm_reg(gpr, xmm) }
 pub fn x_vmovsd_mx(base: i64, disp: i64, src: i64) { vex3(src, 0, base, 1, 0, 0, 0, 3); e8(17); modrm_disp(src, base, disp) }
 pub fn x_vmovq_xg(xmm: i64, gpr: i64) { vex3(xmm, 0, gpr, 1, 1, 0, 0, 1); e8(110); modrm_reg(xmm, gpr) }
+pub fn x_vmovq_gx(gpr: i64, xmm: i64) { vex3(xmm, 0, gpr, 1, 1, 0, 0, 1); e8(126); modrm_reg(xmm, gpr) }
+
+// 256-bit AVX2 Integer `i64x4` VEX instructions (`YMM0..YMM15`)
+pub fn x_vmovdqu_ym(dst: i64, base: i64, disp: i64) {
+    vex3(dst, 0, base, 1, 0, 0, 1, 2); e8(111); modrm_disp(dst, base, disp)
+}
+pub fn x_vmovdqu_my(base: i64, disp: i64, src: i64) {
+    vex3(src, 0, base, 1, 0, 0, 1, 2); e8(127); modrm_disp(src, base, disp)
+}
+pub fn x_vpbroadcastq_yx(dst: i64, src_xmm: i64) {
+    vex3(dst, 0, src_xmm, 2, 0, 0, 1, 1); e8(89); modrm_reg(dst, src_xmm)
+}
+pub fn x_vpaddq_yyy(d: i64, s1: i64, s2: i64) { vex3(d, 0, s2, 1, 0, s1, 1, 1); e8(212); modrm_reg(d, s2) }
+pub fn x_vpsubq_yyy(d: i64, s1: i64, s2: i64) { vex3(d, 0, s2, 1, 0, s1, 1, 1); e8(251); modrm_reg(d, s2) }
+pub fn x_vpand_yyy(d: i64, s1: i64, s2: i64)  { vex3(d, 0, s2, 1, 0, s1, 1, 1); e8(219); modrm_reg(d, s2) }
+pub fn x_vpor_yyy(d: i64, s1: i64, s2: i64)   { vex3(d, 0, s2, 1, 0, s1, 1, 1); e8(235); modrm_reg(d, s2) }
+pub fn x_vpxor_yyy(d: i64, s1: i64, s2: i64)  { vex3(d, 0, s2, 1, 0, s1, 1, 1); e8(239); modrm_reg(d, s2) }
+pub fn x_vextracti128_xyi(xmm_d: i64, ymm_s: i64, imm8: i64) {
+    vex3(ymm_s, 0, xmm_d, 3, 0, 0, 1, 1); e8(57); modrm_reg(ymm_s, xmm_d); e8(imm8 & 255)
+}
+pub fn x_vpaddq_xxx(d: i64, s1: i64, s2: i64) { vex3(d, 0, s2, 1, 0, s1, 0, 1); e8(212); modrm_reg(d, s2) }
+pub fn x_vpsrldq_xxi(d: i64, s: i64, imm8: i64) {
+    vex3(0, 0, s, 1, 0, d, 0, 1); e8(115); modrm_reg(3, s); e8(imm8 & 255)
+}
 // `movzx edx, dl` / `sete` for branchless byte counting
 pub fn x_sete_r8(d: i64) {
     if d >= 4 { rex(0, 0, 0, d) }

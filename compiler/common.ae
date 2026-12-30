@@ -30,6 +30,7 @@ const TK_FATARROW: i64  = 24
 const TK_QUESTION: i64  = 25
 const TK_TILDE: i64     = 26
 const TK_PIPEGT: i64    = 27
+const TK_AT: i64        = 28
 
 const TK_PLUS: i64      = 30
 const TK_MINUS: i64     = 31
@@ -126,6 +127,7 @@ const NK_PAT_TUPLE: i64  = 56
 const NK_PAT_ENUM: i64   = 57
 const NK_PAT_STRUCT: i64 = 58
 const NK_SELECT_ARM: i64 = 59
+const NK_REFLECT: i64    = 60
 
 // Unary Ops
 const UN_NEG: i64    = 1
@@ -161,15 +163,18 @@ const TY_SLICE: i64   = 19
 const TY_ARRAY: i64   = 20
 const TY_TUPLE: i64   = 21
 const TY_F64X4: i64   = 22
+const TY_I64X4: i64   = 23
 // Composite IDs:
 //   TY_STRUCT_BASE + sid (1000..1999)
 //   TY_ENUM_BASE + eid   (2000..2999)
 //   TY_REF_BASE + inner  (10000 + inner)
 //   TY_MUTREF_BASE + inner (20000 + inner)
+//   TY_TPARAM_BASE + idx (30000 + idx)
 const TY_STRUCT_BASE: i64 = 1000
 const TY_ENUM_BASE: i64   = 2000
 const TY_REF_BASE: i64    = 10000
 const TY_MUTREF_BASE: i64 = 20000
+const TY_TPARAM_BASE: i64 = 30000
 
 // Proof Flag Bits stored per AST node in g_nflags[nid]
 const PF_BOUNDS_ELIDED: i64   = 1
@@ -335,6 +340,8 @@ static mut g_st_off: Vec[i64] = 0
 static mut g_st_len: Vec[i64] = 0
 static mut g_st_fstart: Vec[i64] = 0
 static mut g_st_fcount: Vec[i64] = 0
+static mut g_st_align: Vec[i64] = 0
+static mut g_st_packed: Vec[i64] = 0
 static mut g_stf_off: Vec[i64] = 0
 static mut g_stf_len: Vec[i64] = 0
 static mut g_stf_ty: Vec[i64] = 0
@@ -399,8 +406,15 @@ static mut g_fn_eff_start: Vec[i64] = 0
 static mut g_fn_eff_count: Vec[i64] = 0
 static mut g_fn_body: Vec[i64] = 0
 static mut g_fn_span: Vec[i64] = 0
+static mut g_fn_tp_start: Vec[i64] = 0
+static mut g_fn_tp_count: Vec[i64] = 0
+static mut g_fn_is_lemma: Vec[i64] = 0
+static mut g_fn_eff_poly: Vec[i64] = 0
 
-// Function params, contracts & effect-row flat lists
+// Generic type parameters, call type args, function params, contracts & effect-row flat lists
+static mut g_fn_tp_off: Vec[i64] = 0
+static mut g_fn_tp_len: Vec[i64] = 0
+static mut g_call_targs: Vec[i64] = 0
 static mut g_fnp_off: Vec[i64] = 0
 static mut g_fnp_len: Vec[i64] = 0
 static mut g_fnp_ty: Vec[i64] = 0
@@ -520,6 +534,7 @@ pub fn compiler_reset() {
     g_ref_base = Vec.new(); g_ref_pred = Vec.new()
 
     g_st_off = Vec.new(); g_st_len = Vec.new(); g_st_fstart = Vec.new(); g_st_fcount = Vec.new()
+    g_st_align = Vec.new(); g_st_packed = Vec.new()
     g_stf_off = Vec.new(); g_stf_len = Vec.new(); g_stf_ty = Vec.new()
 
     g_en_off = Vec.new(); g_en_len = Vec.new(); g_en_vstart = Vec.new(); g_en_vcount = Vec.new()
@@ -542,6 +557,9 @@ pub fn compiler_reset() {
     g_fn_ens_start = Vec.new(); g_fn_ens_count = Vec.new()
     g_fn_eff_start = Vec.new(); g_fn_eff_count = Vec.new()
     g_fn_body = Vec.new(); g_fn_span = Vec.new()
+    g_fn_tp_start = Vec.new(); g_fn_tp_count = Vec.new()
+    g_fn_is_lemma = Vec.new(); g_fn_eff_poly = Vec.new()
+    g_fn_tp_off = Vec.new(); g_fn_tp_len = Vec.new(); g_call_targs = Vec.new()
 
     g_fnp_off = Vec.new(); g_fnp_len = Vec.new(); g_fnp_ty = Vec.new(); g_fnp_mut = Vec.new(); g_fnp_refid = Vec.new()
     g_fn_contracts = Vec.new(); g_fn_eff_off = Vec.new(); g_fn_eff_len = Vec.new()

@@ -133,7 +133,7 @@ pub fn run_lsp_server() {
             var resp = Bytes.with_capacity(512)
             bytes_push_str(resp, "{\"jsonrpc\":\"2.0\",\"id\":")
             bytes_push_i64(resp, id)
-            bytes_push_str(resp, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]}},\"serverInfo\":{\"name\":\"aether-lsp\",\"version\":\"1.3.0-pure-aether\"}}}")
+            bytes_push_str(resp, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]}},\"serverInfo\":{\"name\":\"aether-lsp\",\"version\":\"1.4.0-pure-aether\"}}}")
             lsp_send_json(resp)
             continue
         }
@@ -152,7 +152,9 @@ pub fn run_lsp_server() {
             let en = g_sbuf.len()
             g_sbuf.push(10)
             parse_source_str(st, en)
+            monomorphize_and_reflect()
             check_all_types_and_borrows()
+            stage_all_program()
             verify_all_functions()
 
             // Emit textDocument/publishDiagnostics notification

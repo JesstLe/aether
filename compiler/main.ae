@@ -1,4 +1,4 @@
-// compiler/main.ae — Aether 1.4.0 100% Pure-Aether Self-Hosted Compiler & Toolchain CLI!
+// compiler/main.ae — Aether 1.4.1 100% Pure-Aether Self-Hosted Compiler & Toolchain CLI!
 // ZERO Rust · ZERO C · ZERO LLVM · ZERO Clang · ZERO MSVC · ZERO External Linker!
 
 use common
@@ -74,7 +74,7 @@ pub fn run_frontend(path: str, auto_std: i64) -> i64 {
 }
 
 pub fn print_help() {
-    println("Aether 1.4.0 (100% Pure-Aether Self-Hosted Native Toolchain — ZERO Rust/C/LLVM!)")
+    println("Aether 1.4.1 (100% Pure-Aether Self-Hosted Native Toolchain — ZERO Rust/C/LLVM!)")
     println("")
     println("USAGE:")
     println("  aether build <file.ae> [-o out] [--backend=x64|wasm32|elf64] [--check-leaks]")
@@ -92,7 +92,7 @@ pub fn print_help() {
 }
 
 pub fn run_repl() {
-    println("Aether 1.4.0 Pure-Aether Native x86_64 JIT REPL (type :quit to exit)")
+    println("Aether 1.4.1 Pure-Aether Native x86_64 JIT REPL (type :quit to exit)")
     var line = Bytes.with_capacity(512)
     while true {
         print("aether> ")
@@ -139,7 +139,7 @@ pub fn main() -> i64 {
     }
     let cmd = sys.arg(1)
     if str.eq(cmd, "--version") || str.eq(cmd, "-V") || str.eq(cmd, "version") {
-        println("aether 1.4.0 (100% Pure-Aether Self-Hosted · Direct x86_64+AVX2(f64x4+i64x4) PE64/ELF64/JIT + Wasm32 + Monomorphized Generics + Reflection + Multi-Shot Effects + Ghost Lemmas + Proof Certs + AST SHA-256 + HTTP/1.1)")
+        println("aether 1.4.1 (100% Pure-Aether Self-Hosted · Direct x86_64+AVX2(f64x4+i64x4) PE64/ELF64/JIT + Leaf Inlining + ror32/bswap32 + Generics + Multi-Shot Effects + Ghost Lemmas + Proof Certs + Keep-Alive HTTP/1.1)")
         return 0
     }
     if str.eq(cmd, "--help") || str.eq(cmd, "-h") || str.eq(cmd, "help") {
@@ -279,7 +279,7 @@ pub fn main() -> i64 {
 
         if str.eq(cmd, "inspect") {
             compile_program_to_x64(0)
-            print("Aether 1.4.0 Direct x86_64+AVX2 machine code: ")
+            print("Aether 1.4.1 Direct x86_64+AVX2 machine code: ")
             print(g_code.len()); print(" bytes, ")
             print(g_fn_nodes.len()); println(" functions")
             return 0

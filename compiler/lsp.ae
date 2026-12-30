@@ -133,7 +133,7 @@ pub fn run_lsp_server() {
             var resp = Bytes.with_capacity(512)
             bytes_push_str(resp, "{\"jsonrpc\":\"2.0\",\"id\":")
             bytes_push_i64(resp, id)
-            bytes_push_str(resp, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]}},\"serverInfo\":{\"name\":\"aether-lsp\",\"version\":\"1.4.0-pure-aether\"}}}")
+            bytes_push_str(resp, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]}},\"serverInfo\":{\"name\":\"aether-lsp\",\"version\":\"1.4.1-pure-aether\"}}}")
             lsp_send_json(resp)
             continue
         }

@@ -1,0 +1,140 @@
+{
+  "cpu": "Intel Core i5-14600K (14C/20T)",
+  "target_repo": "E:\\bc",
+  "parity": {
+    "fns": 767,
+    "code_loc": 20697,
+    "files": 66,
+    "bin_aether_sha256": "b19e35f7cfa0d6104331cc5331d3947003eb1a0d0e3aeec113b60d0175aeda05"
+  },
+  "build": {
+    "node": {
+      "runtime_size_kb": 90649.8,
+      "compile_ms": null
+    },
+    "go": {
+      "size_kb": 8651.5,
+      "compile_ms": 1986.12
+    },
+    "rust": {
+      "size_kb": 329.0,
+      "compile_ms": 1063.35
+    },
+    "aether": {
+      "size_kb": 143.0,
+      "compile_ms": 32.98
+    }
+  },
+  "cli_scan_5round_median": {
+    "node": {
+      "in_proc_ms": 15.62,
+      "wall_ms": 108.82
+    },
+    "go": {
+      "in_proc_ms": 3.28,
+      "wall_ms": 49.07
+    },
+    "rust": {
+      "in_proc_ms": 5.38,
+      "wall_ms": 16.4
+    },
+    "aether": {
+      "in_proc_ms": 8.68,
+      "wall_ms": 16.88
+    }
+  },
+  "http_server": {
+    "node": {
+      "name": "Node.js v24",
+      "cold_server_first200_ms": 102.63,
+      "total_files": 66,
+      "total_code": 20697,
+      "total_fns": 767,
+      "bin_sha256": "b19e35f7cfa0d6104331cc5331d3947003eb1a0d0e3aeec113b60d0175aeda05",
+      "rss_mb": 58.39,
+      "http_default": {
+        "reqs": 200,
+        "total_ms": 82.59,
+        "req_per_sec": 2421.7,
+        "p50_ms": 5.9,
+        "p95_ms": 8.06
+      },
+      "http_close": {
+        "reqs": 200,
+        "total_ms": 78.56,
+        "req_per_sec": 2545.9,
+        "p50_ms": 5.22,
+        "p95_ms": 7.25
+      }
+    },
+    "go": {
+      "name": "Go 1.26",
+      "cold_server_first200_ms": 57.42,
+      "total_files": 66,
+      "total_code": 20697,
+      "total_fns": 767,
+      "bin_sha256": "b19e35f7cfa0d6104331cc5331d3947003eb1a0d0e3aeec113b60d0175aeda05",
+      "rss_mb": 16.24,
+      "http_default": {
+        "reqs": 200,
+        "total_ms": 81.71,
+        "req_per_sec": 2447.7,
+        "p50_ms": 6.66,
+        "p95_ms": 8.36
+      },
+      "http_close": {
+        "reqs": 200,
+        "total_ms": 95.26,
+        "req_per_sec": 2099.4,
+        "p50_ms": 6.74,
+        "p95_ms": 9.33
+      }
+    },
+    "rust": {
+      "name": "Rust 1.98 -O3",
+      "cold_server_first200_ms": 35.38,
+      "total_files": 66,
+      "total_code": 20697,
+      "total_fns": 767,
+      "bin_sha256": "b19e35f7cfa0d6104331cc5331d3947003eb1a0d0e3aeec113b60d0175aeda05",
+      "rss_mb": 5.67,
+      "http_default": {
+        "reqs": 200,
+        "total_ms": 86.91,
+        "req_per_sec": 2301.1,
+        "p50_ms": 5.98,
+        "p95_ms": 8.44
+      },
+      "http_close": {
+        "reqs": 200,
+        "total_ms": 80.91,
+        "req_per_sec": 2471.9,
+        "p50_ms": 5.69,
+        "p95_ms": 8.15
+      }
+    },
+    "aether": {
+      "name": "Aether 1.4.1",
+      "cold_server_first200_ms": 34.1,
+      "total_files": 66,
+      "total_code": 20697,
+      "total_fns": 767,
+      "bin_sha256": "b19e35f7cfa0d6104331cc5331d3947003eb1a0d0e3aeec113b60d0175aeda05",
+      "rss_mb": 5.97,
+      "http_default": {
+        "reqs": 200,
+        "total_ms": 81,
+        "req_per_sec": 2469.1,
+        "p50_ms": 5.43,
+        "p95_ms": 8.41
+      },
+      "http_close": {
+        "reqs": 200,
+        "total_ms": 79.44,
+        "req_per_sec": 2517.7,
+        "p50_ms": 5.64,
+        "p95_ms": 8.04
+      }
+    }
+  }
+}

@@ -28,6 +28,9 @@ static mut g_cg_lmoved: Vec[i64] = 0  // 1 if moved/returned
 static mut g_cg_lcap: Vec[i64] = 0    // >=0 byte offset in __env if captured inside lifted fn
 static mut g_cg_lckind: Vec[i64] = 0  // 0=runtime local, 1=compile-time i64 const, 2=compile-time f64 const
 static mut g_cg_lcval: Vec[i64] = 0   // compile-time constant value / IEEE-754 bits
+static mut g_cg_inline_depth: i64 = 0
+static mut g_cg_u32_a: i64 = -1       // recent immutable u32-masked local indices (0..0xFFFFFFFF)
+static mut g_cg_u32_b: i64 = -1
 
 static mut g_cg_next_slot: i64 = 152
 static mut g_cg_tmp_d: i64 = 0
@@ -572,7 +575,7 @@ pub fn cg_try_cmov_if(node: i64) -> i64 {
     0
 }
 
-// Compile-time scalar constant helpers (immutable `let` + `const` propagation!)
+// Compile-time scalar constant helpers (immutable `let` + `const` + binary const-folding!)
 pub fn cg_try_i64_const(node: i64) -> i64 {
     if node <= 0 { return 0 }
     let k = g_nk[node]
@@ -588,6 +591,205 @@ pub fn cg_try_i64_const(node: i64) -> i64 {
         }
         let cid = find_const(g_na[node], g_nb[node])
         if cid >= 0 && g_const_ty[cid] != TY_F64 { g_cg_cval = g_const_val[cid]; return 1 }
+    }
+    if k == NK_BIN {
+        let op = g_na[node]
+        if op == TK_PLUS || op == TK_MINUS || op == TK_STAR || op == TK_AMP || op == TK_PIPE || op == TK_CARET || op == TK_SHL || op == TK_SHR {
+            if cg_try_i64_const(g_nb[node]) != 0 {
+                let lv = g_cg_cval
+                if cg_try_i64_const(g_nc[node]) != 0 {
+                    let rv = g_cg_cval
+                    if op == TK_PLUS { g_cg_cval = lv + rv; return 1 }
+                    if op == TK_MINUS { g_cg_cval = lv - rv; return 1 }
+                    if op == TK_STAR { g_cg_cval = lv * rv; return 1 }
+                    if op == TK_AMP { g_cg_cval = lv & rv; return 1 }
+                    if op == TK_PIPE { g_cg_cval = lv | rv; return 1 }
+                    if op == TK_CARET { g_cg_cval = lv ^ rv; return 1 }
+                    if op == TK_SHL { g_cg_cval = lv << rv; return 1 }
+                    if op == TK_SHR { g_cg_cval = lv >> rv; return 1 }
+                }
+            }
+        }
+    }
+    0
+}
+
+// General Small Pure-Scalar Leaf Auto-Inlining (eliminates call overhead on helpers like rotr32/u32_be/align_up!)
+pub fn cg_inline_expr_safe(node: i64) -> i64 {
+    if node <= 0 { return 1 }
+    let k = g_nk[node]
+    if k == NK_INT || k == NK_BOOL || k == NK_IDENT { return 1 }
+    if k == NK_UNARY {
+        if g_na[node] == UN_REF || g_na[node] == UN_MUTREF { return 0 }
+        return cg_inline_expr_safe(g_nb[node])
+    }
+    if k == NK_BIN {
+        if cg_is_f64_expr(g_nb[node]) != 0 || cg_is_f64_expr(g_nc[node]) != 0 { return 0 }
+        if cg_inline_expr_safe(g_nb[node]) == 0 { return 0 }
+        return cg_inline_expr_safe(g_nc[node])
+    }
+    if k == NK_INDEX {
+        if cg_inline_expr_safe(g_na[node]) == 0 { return 0 }
+        return cg_inline_expr_safe(g_nb[node])
+    }
+    if k == NK_CAST {
+        if g_nb[node] == TY_F64 { return 0 }
+        return cg_inline_expr_safe(g_na[node])
+    }
+    if k == NK_IF {
+        if cg_inline_expr_safe(g_na[node]) == 0 || cg_inline_expr_safe(g_nb[node]) == 0 { return 0 }
+        return cg_inline_expr_safe(g_nc[node])
+    }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        if cl > 4 { return 0 }
+        var i: i64 = 0
+        while i < cl {
+            let st = g_ch[co + i]
+            if g_nk[st] != NK_LET || g_nb[st] != 0 || g_nk[g_na[st]] != NK_PAT_IDENT { return 0 }
+            let vty = if g_nc[st] != 0 { g_nc[st] } else { g_nty[g_nd[st]] }
+            if vty != TY_I64 && vty != TY_BOOL { return 0 }
+            if cg_inline_expr_safe(g_nd[st]) == 0 { return 0 }
+            i += 1
+        }
+        return cg_inline_expr_safe(g_na[node])
+    }
+    0
+}
+
+pub fn cg_can_inline_leaf(fi: i64) -> i64 {
+    if fi < 0 || fi == g_cg_cur_fn || g_cg_inline_depth >= 2 { return 0 }
+    if g_fn_is_lemma[fi] != 0 || g_fn_tp_count[fi] != 0 || g_fn_eff_count[fi] != 0 || g_fn_is_test[fi] != 0 { return 0 }
+    if g_fn_ret[fi] != TY_I64 && g_fn_ret[fi] != TY_BOOL { return 0 }
+    let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+    if pc > 4 { return 0 }
+    var p: i64 = 0
+    while p < pc {
+        let pt = g_fnp_ty[ps + p]
+        if g_fnp_mut[ps + p] != 0 { return 0 }
+        if pt != TY_I64 && pt != TY_BOOL && pt != TY_BYTES && pt != TY_VEC_I64 && pt != TY_PTR { return 0 }
+        p += 1
+    }
+    let body = g_fn_body[fi]
+    if body <= 0 || g_nk[body] != NK_BLOCK || g_na[body] <= 0 { return 0 }
+    cg_inline_expr_safe(body)
+}
+
+pub fn cg_try_inline_leaf_call(fi: i64, co: i64, cl: i64) -> i64 {
+    if cl != g_fn_pcount[fi] || cg_can_inline_leaf(fi) == 0 { return 0 }
+    let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+    var is_c: Vec[i64] = Vec.new()
+    var cvals: Vec[i64] = Vec.new()
+    var alias_li: Vec[i64] = Vec.new()
+    var tmp_offs: Vec[i64] = Vec.new()
+    let base_tmp = g_cg_tmp_d
+    var p: i64 = 0
+    while p < pc {
+        let arg = g_ch[co + p]
+        let pt = g_fnp_ty[ps + p]
+        if (pt == TY_I64 || pt == TY_BOOL) && cg_try_i64_const(arg) != 0 {
+            is_c.push(1); cvals.push(g_cg_cval); alias_li.push(-1); tmp_offs.push(0)
+        } else if g_nk[arg] == NK_IDENT {
+            let ali = cg_find_local(g_na[arg], g_nb[arg])
+            if ali >= 0 && g_cg_lcap[ali] < 0 && g_cg_lckind[ali] == 0 && cg_is_agg_ty(g_cg_lty[ali]) == 0 && g_cg_lty[ali] != TY_F64 {
+                is_c.push(2); cvals.push(0); alias_li.push(ali); tmp_offs.push(0)
+            } else {
+                cg_expr_i64(arg)
+                is_c.push(0); cvals.push(0); alias_li.push(-1); tmp_offs.push(cg_tmp_push(RAX))
+            }
+        } else {
+            cg_expr_i64(arg)
+            is_c.push(0); cvals.push(0); alias_li.push(-1); tmp_offs.push(cg_tmp_push(RAX))
+        }
+        p += 1
+    }
+    let lmark = g_cg_loff.len()
+    let gpr_mark = g_cg_gpr_used
+    let xmm_mark = g_cg_xmm_used
+    let slot_mark = g_cg_next_slot
+    p = 0
+    while p < pc {
+        let poff = g_fnp_off[ps + p]; let plen = g_fnp_len[ps + p]; let pt = g_fnp_ty[ps + p]
+        if is_c[p] == 1 {
+            let _ = cg_add_const_local(poff, plen, pt, 1, cvals[p])
+        } else if is_c[p] == 2 {
+            // Zero-copy register/slot alias directly to caller's local!
+            let ali = alias_li[p]
+            g_cg_loff.push(poff); g_cg_llen.push(plen); g_cg_lty.push(pt)
+            g_cg_lreg.push(g_cg_lreg[ali]); g_cg_lslot.push(g_cg_lslot[ali]); g_cg_lsize.push(8)
+            g_cg_ldrop.push(0); g_cg_lmoved.push(0); g_cg_lcap.push(-1)
+            g_cg_lckind.push(0); g_cg_lcval.push(0)
+        } else {
+            let li = cg_add_local(poff, plen, pt, 0)
+            x_mov_rm64(RAX, RBP, 0 - tmp_offs[p])
+            cg_store_local_i64(li, RAX)
+        }
+        p += 1
+    }
+    g_cg_tmp_d = base_tmp
+    g_cg_inline_depth += 1
+    cg_expr_i64(g_fn_body[fi])
+    g_cg_inline_depth -= 1
+    while g_cg_loff.len() > lmark {
+        let _ = g_cg_loff.pop(); let _ = g_cg_llen.pop(); let _ = g_cg_lty.pop()
+        let _ = g_cg_lreg.pop(); let _ = g_cg_lslot.pop(); let _ = g_cg_lsize.pop()
+        let _ = g_cg_ldrop.pop(); let _ = g_cg_lmoved.pop(); let _ = g_cg_lcap.pop()
+        let _ = g_cg_lckind.pop(); let _ = g_cg_lcval.pop()
+    }
+    g_cg_gpr_used = gpr_mark; g_cg_xmm_used = xmm_mark
+    g_cg_next_slot = slot_mark
+    if g_bc_r0 >= lmark || g_bc_i0 >= lmark { g_bc_r0 = -1; g_bc_i0 = -1 }
+    if g_bc_r1 >= lmark || g_bc_i1 >= lmark { g_bc_r1 = -1; g_bc_i1 = -1 }
+    1
+}
+
+// Helper: returns 1 if `node` is guaranteed unsigned 32-bit (`0..0xFFFFFFFF`) so `ror eax, k` is 100% sound!
+pub fn cg_is_u32_expr(node: i64) -> i64 {
+    if node <= 0 { return 0 }
+    if g_nk[node] == NK_BIN && g_na[node] == TK_AMP && cg_try_i64_const(g_nc[node]) != 0 && g_cg_cval >= 0 && g_cg_cval <= 4294967295 {
+        return 1
+    }
+    if g_nk[node] == NK_MCALL && g_nk[g_na[node]] == NK_IDENT && slice_eq_str(g_na[g_na[node]], g_nb[g_na[node]], "mem") != 0 && (slice_eq_str(g_nb[node], g_nc[node], "load32") != 0 || slice_eq_str(g_nb[node], g_nc[node], "load32_be") != 0 || slice_eq_str(g_nb[node], g_nc[node], "load8") != 0) {
+        return 1
+    }
+    if g_nk[node] == NK_IDENT {
+        let li = cg_find_local(g_na[node], g_nb[node])
+        if li >= 0 && (li == g_cg_u32_a || li == g_cg_u32_b) { return 1 }
+    }
+    0
+}
+
+// Hardware 1-cycle `ror eax, k` fusion for:
+//   - `((u >> k) | ((u << (32 - k)) & 4294967295))` where `u` is u32-masked
+//   - `(((x & 4294967295) >> k) | ((x << (32 - k)) & 4294967295))` (zero intermediate local!)
+pub fn cg_try_ror32(lhs: i64, rhs: i64) -> i64 {
+    var a = lhs; var b = rhs
+    if g_nk[b] == NK_BIN && g_na[b] == TK_AMP && cg_try_i64_const(g_nc[b]) != 0 && g_cg_cval == 4294967295 { b = g_nb[b] }
+    if g_nk[a] == NK_BIN && g_na[a] == TK_AMP && cg_try_i64_const(g_nc[a]) != 0 && g_cg_cval == 4294967295 { a = g_nb[a] }
+    if g_nk[a] == NK_BIN && g_nk[b] == NK_BIN {
+        var shr_n: i64 = 0; var shl_n: i64 = 0
+        if g_na[a] == TK_SHR && g_na[b] == TK_SHL { shr_n = a; shl_n = b }
+        else if g_na[a] == TK_SHL && g_na[b] == TK_SHR { shl_n = a; shr_n = b }
+        if shr_n > 0 && shl_n > 0 {
+            if cg_try_i64_const(g_nc[shr_n]) != 0 {
+                let k = g_cg_cval
+                if k >= 1 && k <= 31 && cg_try_i64_const(g_nc[shl_n]) != 0 && g_cg_cval == 32 - k {
+                    var va = g_nb[shr_n]; var vb = g_nb[shl_n]
+                    var va_masked: i64 = 0
+                    if g_nk[va] == NK_BIN && g_na[va] == TK_AMP && cg_try_i64_const(g_nc[va]) != 0 && g_cg_cval == 4294967295 {
+                        va = g_nb[va]; va_masked = 1
+                    }
+                    if g_nk[vb] == NK_BIN && g_na[vb] == TK_AMP && cg_try_i64_const(g_nc[vb]) != 0 && g_cg_cval == 4294967295 {
+                        vb = g_nb[vb]
+                    }
+                    if g_nk[va] == NK_IDENT && g_nk[vb] == NK_IDENT && slice_eq(g_na[va], g_nb[va], g_na[vb], g_nb[vb]) != 0 && (va_masked != 0 || cg_is_u32_expr(va) != 0) {
+                        cg_expr_i64(va)
+                        x_ror32_imm(RAX, k)
+                        return 1
+                    }
+                }
+            }
+        }
     }
     0
 }
@@ -2199,10 +2401,17 @@ pub fn cg_expr_i64(node: i64) {
                 }
             }
         }
+        // Fast 1-cycle `ror eax, k` fusion for 32-bit rotate-right idiom `(u >> k) | ((u << (32 - k)) & 0xFFFFFFFF)`!
+        if op == TK_PIPE && cg_try_ror32(lhs, rhs) != 0 { return }
+
         // Fast integer paths: `3 * x + 1` or `rhs` is immediate/const/register-pinned local!
         cg_expr_i64(lhs)
         if cg_try_i64_const(rhs) != 0 {
             let imm = g_cg_cval
+            // 1-cycle 2-byte `mov eax, eax` for `& 0xFFFFFFFF` (4294967295) — zero spill!
+            if op == TK_AMP && imm == 4294967295 {
+                x_mov32_rr(RAX, RAX); return
+            }
             if imm >= -2147483648 && imm <= 2147483647 {
                 if op == TK_PLUS { x_add_ri32(RAX, imm); return }
                 if op == TK_MINUS { x_sub_ri32(RAX, imm); return }
@@ -2301,6 +2510,8 @@ pub fn cg_expr_i64(node: i64) {
             let li = cg_find_local(g_na[lhs], g_nb[lhs])
             if li >= 0 {
                 cg_bc_inval_var(li)
+                if li == g_cg_u32_a { g_cg_u32_a = -1 }
+                if li == g_cg_u32_b { g_cg_u32_b = -1 }
                 g_cg_lmoved[li] = 0
                 if g_cg_lty[li] == TY_F64 {
                     if op == TK_EQ {
@@ -2666,7 +2877,13 @@ pub fn cg_expr_i64(node: i64) {
                     cg_store_local_f64(li, 0)
                 } else {
                     cg_expr_i64(init)
+                    let before_bind = g_cg_loff.len()
                     cg_bind_pattern(pat, vty, can_drop)
+                    // Mark immutable u32-masked locals (`let u = expr & 4294967295`) for sound `ror eax, imm8` fusion!
+                    if is_mut == 0 && g_nk[pat] == NK_PAT_IDENT && before_bind < g_cg_loff.len() && cg_is_u32_expr(init) != 0 {
+                        g_cg_u32_b = g_cg_u32_a
+                        g_cg_u32_a = before_bind
+                    }
                 }
             } else if sk == NK_ASSERT {
                 cg_expr_i64(g_na[st])
@@ -2720,6 +2937,8 @@ pub fn cg_expr_i64(node: i64) {
         g_cg_xmm_used = xmm_mark
         if g_bc_r0 >= lmark || g_bc_i0 >= lmark { g_bc_r0 = -1; g_bc_i0 = -1 }
         if g_bc_r1 >= lmark || g_bc_i1 >= lmark { g_bc_r1 = -1; g_bc_i1 = -1 }
+        if g_cg_u32_a >= lmark { g_cg_u32_a = -1 }
+        if g_cg_u32_b >= lmark { g_cg_u32_b = -1 }
         return
     }
 
@@ -2984,6 +3203,8 @@ pub fn cg_expr_i64(node: i64) {
         g_cg_xmm_used = xmm_mark
         if g_bc_r0 >= lmark || g_bc_i0 >= lmark { g_bc_r0 = -1; g_bc_i0 = -1 }
         if g_bc_r1 >= lmark || g_bc_i1 >= lmark { g_bc_r1 = -1; g_bc_i1 = -1 }
+        if g_cg_u32_a >= lmark { g_cg_u32_a = -1 }
+        if g_cg_u32_b >= lmark { g_cg_u32_b = -1 }
         return
     }
 
@@ -3505,6 +3726,8 @@ pub fn cg_expr_i64(node: i64) {
                 if fi >= 0 {
                     // Ghost `lemma` call: proved statically at compile time, ERASED to 0 bytes of machine code!
                     if g_fn_is_lemma[fi] != 0 { return }
+                    // General pure-scalar leaf auto-inlining (rotr32, u32_be, align_up, etc.)!
+                    if cg_try_inline_leaf_call(fi, co, cl) != 0 { return }
                     cg_eval_and_pass_args(co, cl, 0)
                     x_call_sym(find_or_add_sym(g_fn_off[fi], g_fn_len[fi]))
                     if g_fn_eff_count[fi] > 0 {
@@ -3555,6 +3778,25 @@ pub fn cg_expr_i64(node: i64) {
             // Inline `math.sqrt(x)` -> single SSE2 `sqrtsd`!
             if slice_eq_str(no, nl, "math") != 0 && slice_eq_str(moff, mlen, "sqrt") != 0 && cl == 1 {
                 cg_expr_f64(g_ch[co]); x_sqrtsd_xx(0, 0); x_movq_gx(RAX, 0); return
+            }
+            // Inline `mem.load`/`load8`/`load32`/`load32_be`/`store`/`store8`/`store32` -> 1-2 hardware instructions!
+            if slice_eq_str(no, nl, "mem") != 0 {
+                if cl == 1 {
+                    if slice_eq_str(moff, mlen, "load") != 0 { cg_expr_i64(g_ch[co]); x_mov_rm64(RAX, RAX, 0); return }
+                    if slice_eq_str(moff, mlen, "load32") != 0 { cg_expr_i64(g_ch[co]); x_mov_rm32(RAX, RAX, 0); return }
+                    if slice_eq_str(moff, mlen, "load32_be") != 0 { cg_expr_i64(g_ch[co]); x_mov_rm32(RAX, RAX, 0); x_bswap32(RAX); return }
+                    if slice_eq_str(moff, mlen, "load8") != 0 { cg_expr_i64(g_ch[co]); x_movzx_rm8(RAX, RAX, 0); return }
+                } else if cl == 2 {
+                    if slice_eq_str(moff, mlen, "store") != 0 || slice_eq_str(moff, mlen, "store32") != 0 || slice_eq_str(moff, mlen, "store8") != 0 {
+                        cg_expr_i64(g_ch[co]); let _ = cg_tmp_push(RAX)
+                        cg_expr_i64(g_ch[co + 1]); x_mov_rr(RDX, RAX)
+                        cg_tmp_pop(RCX)
+                        if slice_eq_str(moff, mlen, "store") != 0 { x_mov_mr64(RCX, 0, RDX) }
+                        else if slice_eq_str(moff, mlen, "store32") != 0 { x_mov_mr32(RCX, 0, RDX) }
+                        else { x_mov_mr8(RCX, 0, RDX) }
+                        x_mov_ri64(RAX, 0); return
+                    }
+                }
             }
             // First-class 256-bit AVX2 `f64x4` constructors (`f64x4.splat(x)`, `f64x4.new(a,b,c,d)`)!
             if slice_eq_str(no, nl, "f64x4") != 0 {
@@ -3800,6 +4042,8 @@ pub fn cg_reset_fn_state() {
     g_cg_uses_f64 = 0
     g_cg_is_leaf = 0
     g_hoist_li = Vec.new(); g_hoist_reg = Vec.new()
+    g_cg_inline_depth = 0
+    g_cg_u32_a = -1; g_cg_u32_b = -1
     cg_bc_clear()
     g_lp_cont = Vec.new(); g_lp_cont_start = Vec.new(); g_lp_cont_jmps = Vec.new()
     g_lp_brk_start = Vec.new(); g_lp_brks = Vec.new(); g_lp_raii_mark = Vec.new()

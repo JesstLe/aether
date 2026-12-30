@@ -11,10 +11,10 @@ $script:fail = 0
 function Check($num, $name, [scriptblock]$body) {
     try {
         & $body
-        Write-Host ("  [PASS {0:D2}/42] {1}" -f $num, $name) -ForegroundColor Green
+        Write-Host ("  [PASS {0:D2}/45] {1}" -f $num, $name) -ForegroundColor Green
         $script:pass++
     } catch {
-        Write-Host ("  [FAIL {0:D2}/42] {1}: {2}" -f $num, $name, $_.Exception.Message) -ForegroundColor Red
+        Write-Host ("  [FAIL {0:D2}/45] {1}: {2}" -f $num, $name, $_.Exception.Message) -ForegroundColor Red
         $script:fail++
     }
 }
@@ -29,7 +29,7 @@ function Expect-CompileFail($code, $expectedToken) {
     }
 }
 
-Write-Host "=== AETHER 1.4.0 (100% PURE-AETHER) — 42/42 ANTI-CHEAT SOUNDNESS, FULL-SPECTRUM & SAFETY AUDIT ===" -ForegroundColor Cyan
+Write-Host "=== AETHER 1.4.1 (100% PURE-AETHER) — 45/45 ANTI-CHEAT SOUNDNESS, FULL-SPECTRUM & PRODUCTION APP AUDIT ===" -ForegroundColor Cyan
 
 # 1. Anti-cheat mutation: modulus change
 Check 1 "Anti-cheat mutation (modulus % 997 -> % 991)" {
@@ -614,6 +614,68 @@ pub fn main() -> i64 {
     if ($LASTEXITCODE -ne 0 -or $o -notmatch "SIMD_CH_OK" -or $o -notmatch "0 leaked allocations") { throw "SimdCh42 failed: $o" }
 }
 
+# 43. Gen-5 Compiler Passes: Leaf Auto-Inlining + Hardware `ror32` + `mov32` (`& 0xFFFFFFFF`) + `mem.load32_be` (`bswap32`)
+Check 43 "Gen-5 passes: leaf auto-inlining + hardware ror32 + mov32 + inline mem.load32_be (bswap32)" {
+    $f = "$tmp\gen5_43.ae"
+    @'
+fn rotr32(x: i64, n: i64) -> i64 {
+    ((x & 4294967295) >> n) | ((x << (32 - n)) & 4294967295)
+}
+pub fn main() -> i64 {
+    // 0x12345678 rotated right by 8 = 0x78123456 (2014458966)
+    assert(rotr32(305419896, 8) == 2014458966)
+    // Negative 64-bit input must mask cleanly to u32 before ror32: (-1 & 0xFFFFFFFF) ror 7 == 0xFFFFFFFF
+    assert(rotr32(-1, 7) == 4294967295)
+    // Big-endian bswap32 via mem.load32_be
+    var b = Bytes.zeroed(4)
+    b[0] = 18; b[1] = 52; b[2] = 86; b[3] = 120 // 0x12 0x34 0x56 0x78
+    assert(mem.load32_be(b.data()) == 305419896)
+    println("GEN5_ROR_BSWAP_OK")
+    0
+}
+'@ | Set-Content $f -Encoding UTF8
+    $o = (& $ae run --backend=aot --check-leaks $f 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o -notmatch "GEN5_ROR_BSWAP_OK" -or $o -notmatch "0 leaked allocations") { throw "Gen5_43 failed: $o" }
+}
+
+# 44. Pure-Aether `std/fs.ae` directory enumeration + `std/http.ae` HTTP/1.1 Keep-Alive connection reuse (0 leaks!)
+Check 44 "Pure-Aether std/fs.ae directory walker + std/http.ae HTTP/1.1 Keep-Alive & query decoder (0 leaks)" {
+    $f = "$tmp\fs_ka_44.ae"
+    @'
+use std.fs
+use std.http
+pub fn main() -> i64 {
+    let cwd = fs_getcwd()
+    var names = Bytes.with_capacity(2048)
+    var no: Vec[i64] = Vec.new(); var nl: Vec[i64] = Vec.new(); var id: Vec[i64] = Vec.new(); var sz: Vec[i64] = Vec.new()
+    let cnt = fs_list_dir(cwd, names, no, nl, id, sz)
+    assert(cnt > 5)
+    var req_ka = Bytes.with_capacity(64)
+    http_push_str(req_ka, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert(http_wants_close(req_ka) == 0)
+    var req_cl = Bytes.with_capacity(64)
+    http_push_str(req_cl, "GET / HTTP/1.1\r\nConnection: close\r\n\r\n")
+    assert(http_wants_close(req_cl) == 1)
+    let resp = http_build_response_str_ka(200, "text/plain", "OK", 1)
+    assert(http_contains_ci(resp, "connection: keep-alive") == 1)
+    println("FS_KA_OK")
+    0
+}
+'@ | Set-Content $f -Encoding UTF8
+    $o = (& $ae run --backend=aot --check-leaks $f 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o -notmatch "FS_KA_OK" -or $o -notmatch "0 leaked allocations") { throw "FsKa44 failed: $o" }
+}
+
+# 45. Production Application Dogfooding: AetherScope PE64 build + 20-thread full repo scan + 0 leaked allocations!
+Check 45 "Production App AetherScope (apps/aetherscope/main.ae) PE64 build + 20T scan + 0 leaks" {
+    & $ae build apps/aetherscope/main.ae -o "$tmp\scope_45.exe" --check-leaks | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "AetherScope build failed" }
+    $o = (& "$tmp\scope_45.exe" --scan-only 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o -notmatch '"total_files":' -or $o -notmatch "0 leaked allocations") {
+        throw "AetherScope scan failed: $o"
+    }
+}
+
 Write-Host ""
-Write-Host ("=== AUDIT SUMMARY: {0}/42 PASSED, {1} FAILED ===" -f $script:pass, $script:fail) -ForegroundColor $(if ($script:fail -eq 0) { "Green" } else { "Red" })
+Write-Host ("=== AUDIT SUMMARY: {0}/45 PASSED, {1} FAILED ===" -f $script:pass, $script:fail) -ForegroundColor $(if ($script:fail -eq 0) { "Green" } else { "Red" })
 if ($script:fail -gt 0) { exit 1 }

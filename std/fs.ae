@@ -1,0 +1,104 @@
+// std/fs.ae — 100% Pure-Aether Zero-C Native Filesystem & Directory Walker
+// Built directly on capability-typed `extern "kernel32.dll"` + `defer` + zero-leak RAII `Bytes`!
+// ZERO C compiler, ZERO `.lib` files, ZERO external linker, 0 leaked allocations/handles!
+
+extern "kernel32.dll" {
+    fn FindFirstFileA(lpFileName: Ptr, lpFindFileData: Ptr) -> i64 with fs
+    fn FindNextFileA(hFindFile: i64, lpFindFileData: Ptr) -> i64 with fs
+    fn FindClose(hFindFile: i64) -> i64 with fs
+    fn GetCurrentDirectoryA(nBufferLength: i64, lpBuffer: Ptr) -> i64 with fs
+}
+
+pub fn fs_push_str(mut b: Bytes, s: str) {
+    let n = str.len(s)
+    var i: i64 = 0
+    while i < n { b.push(str.byte_at(s, i)); i += 1 }
+}
+
+pub fn fs_push_slice(mut dst: Bytes, src: Bytes, off: i64, len: i64) {
+    var i: i64 = 0
+    while i < len { dst.push(src[off + i]); i += 1 }
+}
+
+pub fn fs_u32_le(b: Bytes, at: i64) -> i64 {
+    (b[at] & 255) | ((b[at + 1] & 255) << 8) | ((b[at + 2] & 255) << 16) | ((b[at + 3] & 255) << 24)
+}
+
+// Return current working directory as Bytes (without trailing NUL)
+pub fn fs_getcwd() -> Bytes {
+    var tmp = Bytes.zeroed(1024)
+    let n = GetCurrentDirectoryA(1020, tmp.data()) & 4294967295
+    var out = Bytes.with_capacity(if n > 0 { n + 1 } else { 16 })
+    var i: i64 = 0
+    while i < n && i < 1020 { out.push(tmp[i]); i += 1 }
+    out
+}
+
+pub fn fs_slice_eq_str(b: Bytes, off: i64, len: i64, s: str) -> bool {
+    let sl = str.len(s)
+    if len != sl { return false }
+    var i: i64 = 0
+    while i < sl {
+        if b[off + i] != str.byte_at(s, i) { return false }
+        i += 1
+    }
+    true
+}
+
+// Enumerate all direct entries in `dir` (skipping "." and "..") via Win32 FindFirstFileA/FindNextFileA.
+// Appends NUL-terminated names into `names_buf` and metadata into `name_offs`, `name_lens`, `is_dirs`, `sizes`.
+// Returns number of entries appended (or -1 if directory cannot be opened).
+pub fn fs_list_dir(
+    dir: Bytes,
+    mut names_buf: Bytes,
+    mut name_offs: Vec[i64],
+    mut name_lens: Vec[i64],
+    mut is_dirs: Vec[i64],
+    mut sizes: Vec[i64]
+) -> i64 {
+    var pat = Bytes.with_capacity(dir.len() + 8)
+    fs_push_slice(pat, dir, 0, dir.len())
+    if pat.len() > 0 {
+        let last = pat[pat.len() - 1]
+        if last != 47 && last != 92 { pat.push(92) }
+    }
+    pat.push(42) // '*'
+    pat.push(0)  // NUL
+
+    // WIN32_FIND_DATAA is 320 bytes:
+    //   +0: dwFileAttributes (DWORD, 0x10 = FILE_ATTRIBUTE_DIRECTORY)
+    //   +28: nFileSizeHigh (DWORD), +32: nFileSizeLow (DWORD)
+    //   +44: cFileName[260]
+    var fd = Bytes.zeroed(336)
+    let h = FindFirstFileA(pat.data(), fd.data())
+    if h == -1 { return -1 }
+    defer { let _ = FindClose(h) }
+
+    var count: i64 = 0
+    while true {
+        var nlen: i64 = 0
+        while nlen < 260 && fd[44 + nlen] != 0 { nlen += 1 }
+        var skip: i64 = 0
+        if nlen == 1 && fd[44] == 46 { skip = 1 }
+        else if nlen == 2 && fd[44] == 46 && fd[45] == 46 { skip = 1 }
+        if skip == 0 && nlen > 0 {
+            let attrs = fs_u32_le(fd, 0)
+            let is_d = if (attrs & 16) != 0 { 1 } else { 0 }
+            let sz_hi = fs_u32_le(fd, 28)
+            let sz_lo = fs_u32_le(fd, 32)
+            let fsz = (sz_hi << 32) | sz_lo
+            let noff = names_buf.len()
+            var k: i64 = 0
+            while k < nlen { names_buf.push(fd[44 + k]); k += 1 }
+            names_buf.push(0)
+            name_offs.push(noff)
+            name_lens.push(nlen)
+            is_dirs.push(is_d)
+            sizes.push(fsz)
+            count += 1
+        }
+        let nxt = FindNextFileA(h, fd.data()) & 4294967295
+        if nxt == 0 { break }
+    }
+    count
+}

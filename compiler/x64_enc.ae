@@ -220,6 +220,10 @@ pub fn x_shr_imm(d: i64, cnt: i64) { rex(1, 0, 0, d); e8(193); modrm_reg(5, d); 
 pub fn x_sar_imm(d: i64, cnt: i64) { rex(1, 0, 0, d); e8(193); modrm_reg(7, d); e8(cnt & 63) }
 pub fn x_shl_cl(d: i64)            { rex(1, 0, 0, d); e8(211); modrm_reg(4, d) }
 pub fn x_sar_cl(d: i64)            { rex(1, 0, 0, d); e8(211); modrm_reg(7, d) }
+// 32-bit zero-extending `mov r32, r32` (1-cycle `& 0xFFFFFFFF`), `ror r32, imm8` & `bswap r32`!
+pub fn x_mov32_rr(d: i64, s: i64)  { if d >= 8 || s >= 8 { rex(0, s, 0, d) }; e8(137); modrm_reg(s, d) }
+pub fn x_ror32_imm(d: i64, cnt: i64) { if d >= 8 { rex(0, 0, 0, d) }; e8(193); modrm_reg(1, d); e8(cnt & 31) }
+pub fn x_bswap32(d: i64)           { if d >= 8 { rex(0, 0, 0, d) }; e8(15); e8(200 + (d & 7)) }
 
 pub fn x_setcc(cc: i64, d: i64) {
     if d >= 4 { rex(0, 0, 0, d) }

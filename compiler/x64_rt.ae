@@ -616,6 +616,8 @@ pub fn emit_all_x64_runtime(is_elf: i64) {
     x_movzx_rm8(RAX, RCX, 0); x_ret()
     let _ = def_sym_cstr("__rt_mem_load32")
     x_mov_rm32(RAX, RCX, 0); x_ret()
+    let _ = def_sym_cstr("__rt_mem_load32_be")
+    x_mov_rm32(RAX, RCX, 0); x_bswap32(RAX); x_ret()
     let _ = def_sym_cstr("__rt_mem_store")
     x_mov_mr64(RCX, 0, RDX); x_ret()
     let _ = def_sym_cstr("__rt_mem_store8")

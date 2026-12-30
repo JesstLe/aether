@@ -1,5 +1,5 @@
 ﻿# bench/run_bench.ps1 — Zero-Cheat Multi-Language Head-to-Head Benchmark Suite
-# Intel Core i5-14600K (14C/20T): Aether 1.4.0 (100% Pure-Aether Self-Hosted Native x86_64+AVX2+Win32-MT, ZERO C/LLVM/MSVC!)
+# Intel Core i5-14600K (14C/20T): Aether 1.4.1 (100% Pure-Aether Self-Hosted Native x86_64+AVX2+Win32-MT, ZERO C/LLVM/MSVC!)
 #                                 vs MSVC C /O2 vs Rust 1.98 -O vs Go 1.26
 # Methodology: 1 warmup + 5 cyclic-interleaved rounds, bit-exact checksum parity across all compilers!
 $ErrorActionPreference = "Stop"
@@ -11,7 +11,7 @@ $vcvars = "D:\DEV\VisualStudio\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 
 Write-Host "=== COMPILING BENCHMARK BINARIES & MEASURING COMPILE TIMES ===" -ForegroundColor Cyan
 
-# 1. Aether 1.4.0 (100% Pure-Aether Direct x86_64+AVX2 PE64 — ZERO Rust, ZERO C, ZERO LLVM, ZERO linker!)
+# 1. Aether 1.4.1 (100% Pure-Aether Direct x86_64+AVX2 PE64 — ZERO Rust, ZERO C, ZERO LLVM, ZERO linker!)
 $t0 = [System.Diagnostics.Stopwatch]::StartNew()
 & $ae build bench/bench_aether.ae -o "$outDir\bench_ae.exe" 2>&1 | Out-Null
 $t0.Stop()
@@ -41,11 +41,11 @@ $t0.Stop()
 if ($LASTEXITCODE -ne 0) { throw "Go build failed!" }
 $ct_go = [math]::Round($t0.Elapsed.TotalMilliseconds, 2)
 
-# 5. Aether 1.4.0 Native Win32 20-Thread AVX2 Parallel Mandelbrot (ZERO C/LLVM!)
+# 5. Aether 1.4.1 Native Win32 20-Thread AVX2 Parallel Mandelbrot (ZERO C/LLVM!)
 & $ae build bench/bench_parallel.ae -o "$outDir\bench_par.exe" 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Aether parallel build failed!" }
 
-Write-Host ("Compile Times: Aether 1.4.0 (Pure-Aether Direct x64+AVX2) = {0} ms | Rust = {1} ms | Go = {2} ms | MSVC C = {3} ms" -f $ct_ae, $ct_rs, $ct_go, $ct_c) -ForegroundColor Yellow
+Write-Host ("Compile Times: Aether 1.4.1 (Pure-Aether Direct x64+AVX2) = {0} ms | Rust = {1} ms | Go = {2} ms | MSVC C = {3} ms" -f $ct_ae, $ct_rs, $ct_go, $ct_c) -ForegroundColor Yellow
 
 function Run-One($exe, $kernel) {
     $line = (& $exe $kernel | Out-String).Trim()
@@ -107,7 +107,7 @@ Write-Host "  $par_out" -ForegroundColor Green
 
 $report = [pscustomobject]@{
     cpu = "Intel Core i5-14600K (14C/20T)"
-    compiler = "Aether 1.4.0 (100% Pure-Aether Self-Hosted Native x86_64+AVX2+Win32-MT, ZERO Rust/C/LLVM/MSVC)"
+    compiler = "Aether 1.4.1 (100% Pure-Aether Self-Hosted Native x86_64+AVX2+Win32-MT, ZERO Rust/C/LLVM/MSVC)"
     compile_ms = @{ aether_pure_x64 = $ct_ae; msvc_c = $ct_c; rustc = $ct_rs; go = $ct_go }
     geomean = @{ vs_c = [math]::Round($geo_c, 3); vs_rust = [math]::Round($geo_rs, 3); vs_go = [math]::Round($geo_go, 3) }
     kernels = $results

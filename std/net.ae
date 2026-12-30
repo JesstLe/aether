@@ -13,6 +13,7 @@ extern "ws2_32.dll" {
     fn connect(s: i64, addr: Ptr, namelen: i64) -> i64 with net
     fn send(s: i64, buf: Ptr, len: i64, flags: i64) -> i64 with net
     fn recv(s: i64, buf: Ptr, len: i64, flags: i64) -> i64 with net
+    fn shutdown(s: i64, how: i64) -> i64 with net
     fn closesocket(s: i64) -> i64 with net
 }
 
@@ -56,7 +57,7 @@ pub fn tcp_listen_loopback(port: i64) -> i64 {
         let _ = closesocket(s)
         return -1
     }
-    if net_i32_sext(listen(s, 16)) != 0 {
+    if net_i32_sext(listen(s, 128)) != 0 {
         let _ = closesocket(s)
         return -1
     }
@@ -102,6 +103,37 @@ pub fn tcp_recv_bytes(sock: i64, max_len: i64) -> Bytes {
         i += 1
     }
     out
+}
+
+pub fn tcp_send_ptr(sock: i64, ptr: Ptr, len: i64) -> i64 {
+    if len <= 0 { return 0 }
+    net_i32_sext(send(sock, ptr, len, 0))
+}
+
+pub fn tcp_recv_into(sock: i64, ptr: Ptr, max_len: i64) -> i64 {
+    if max_len <= 0 { return 0 }
+    net_i32_sext(recv(sock, ptr, max_len, 0))
+}
+
+pub fn tcp_set_nodelay(sock: i64) {
+    if sock < 0 { return }
+    var opt = Bytes.zeroed(8)
+    opt[0] = 1
+    let _ = setsockopt(sock, 6, 1, opt.data(), 4) // IPPROTO_TCP=6, TCP_NODELAY=1
+}
+
+pub fn tcp_set_recv_timeout(sock: i64, ms: i64) {
+    if sock < 0 { return }
+    var opt = Bytes.zeroed(8)
+    opt[0] = ms & 255
+    opt[1] = (ms >> 8) & 255
+    opt[2] = (ms >> 16) & 255
+    opt[3] = (ms >> 24) & 255
+    let _ = setsockopt(sock, 65535, 4102, opt.data(), 4)
+}
+
+pub fn tcp_shutdown_send(sock: i64) {
+    if sock >= 0 { let _ = shutdown(sock, 1) }
 }
 
 pub fn tcp_close(sock: i64) {

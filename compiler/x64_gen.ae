@@ -10,11 +10,16 @@
 //   - Unboxed stack structs, enums, tuples, arrays + LIFO RAII drops (0 leaked bytes!)
 //   - Executable algebraic effects (tail-resumptive + abortive unwind) & Win32 multi-threading!
 
-const CG_FRAME_SIZE: i64 = 3976  // 3976 % 16 == 8 AND < 4096 (single Win64 guard page, zero __chkstk!)
-const CG_ENV_SLOT: i64   = 64    // [rbp-64]: lifted closure/handler/spawn/parfor env_ptr (after 7 GPR pushes)
-const CG_XMM_SAVE: i64   = 72    // [rbp-72 .. rbp-144]: XMM6..XMM15 save area (only saved when fn uses f64!)
-const CG_LOCAL_BASE: i64 = 152   // [rbp-152 .. rbp-3192]: 3040B stack locals & unboxed aggregates
-const CG_TEMP_BASE: i64  = 3200  // [rbp-3200 .. rbp-3968]: 96 nested expression temporaries
+// Dynamic per-function Win64 stack frame layout (ZERO hardcoded 3976B frame!):
+//   [rbp - 8  .. rbp - 56]  : 7 Win64 callee-saved GPRs
+//   [rbp - 64]              : CG_ENV_SLOT (lifted closure/handler/spawn env_ptr)
+//   [rbp - 72 .. rbp - 144] : CG_XMM_SAVE (XMM6..XMM15, ONLY reserved & saved when fn uses f64!)
+//   [rbp - base_local ..]   : exact per-function local & unboxed aggregate area
+//   [rbp - tbase ..]        : exact per-function expression temp area + Win64 shadow/arg space
+const CG_ENV_SLOT: i64   = 64
+const CG_XMM_SAVE: i64   = 72
+const CG_LOCAL_INT: i64  = 72    // integer-only functions skip the 80B XMM save block completely!
+const CG_LOCAL_F64: i64  = 152   // f64-using functions start locals right after XMM6..XMM15 save area
 
 // Per-function codegen state
 static mut g_cg_loff: Vec[i64] = 0
@@ -32,15 +37,17 @@ static mut g_cg_inline_depth: i64 = 0
 static mut g_cg_u32_a: i64 = -1       // recent immutable u32-masked local indices (0..0xFFFFFFFF)
 static mut g_cg_u32_b: i64 = -1
 
-static mut g_cg_next_slot: i64 = 152
+static mut g_cg_next_slot: i64 = 72
 static mut g_cg_tmp_d: i64 = 0
 static mut g_cg_xtmp_d: i64 = 0       // caller-saved XMM2..XMM5 zero-spill expression temp depth
 static mut g_cg_gpr_used: i64 = 0
 static mut g_cg_xmm_used: i64 = 0
 static mut g_cg_uses_f64: i64 = 0     // 0=integer-only fn (skip all 20 XMM save/restore instructions!)
 static mut g_cg_is_leaf: i64 = 0      // 1=leaf fn (can pin XMM4, XMM5 for 12 total XMM locals!)
-static mut g_cg_frame_sz: i64 = 3976  // 3976 default, or 312 compact L1-friendly frame for simple int fns!
-static mut g_cg_tbase: i64 = 3200     // 3200 default, or 200 compact frame temp base
+static mut g_cg_frame_sz: i64 = 152   // dynamically computed per function (minimum 88B; probes Win64 pages if > 4096B!)
+static mut g_cg_tbase: i64 = 104      // dynamically placed right after locals
+static mut g_cg_est_locals: i64 = 0
+static mut g_cg_est_temps: i64 = 0
 static mut g_cg_tail_if_node: i64 = -1 // AST node of tail-position `if cond { self_call(...) }` for auto-TCO!
 static mut g_cg_cval: i64 = 0         // scratch return for cg_try_i64_const / cg_try_f64_const
 static mut g_hoist_li: Vec[i64] = 0   // LICM hoisted Bytes/Vec local indices
@@ -240,59 +247,188 @@ pub fn cg_fn_is_leaf(node: i64) -> i64 {
     0
 }
 
-// Returns 1 if integer-only function can safely use a compact 312B L1-friendly stack frame
-pub fn cg_can_compact_frame(node: i64) -> i64 {
-    if node <= 0 { return 1 }
+// Dynamic stack frame estimator: computes exact conservative local byte size & expression temp depth!
+// Completely replaces fixed CG_FRAME_SIZE=3976 with per-function minimal L1 frames (+ Win64 >4KB probing).
+pub fn cg_measure_ast_frame(node: i64, depth: i64) {
+    if node <= 0 { return }
+    if depth + 4 > g_cg_est_temps { g_cg_est_temps = depth + 4 }
     let k = g_nk[node]
-    if k == NK_CLOSURE || k == NK_SPAWN || k == NK_PARFOR || k == NK_HANDLE || k == NK_PERFORM || k == NK_STRUCT_LIT || k == NK_ENUM_LIT || k == NK_TUPLE || k == NK_ARRAY || k == NK_ARR_REP || k == NK_SLICE || k == NK_MATCH || k == NK_DEFER || k == NK_SELECT {
-        return 0
-    }
-    if k == NK_CALL || k == NK_MCALL {
-        if g_ch_len[node] > 4 { return 0 }
-        if cg_can_compact_frame(g_na[node]) == 0 { return 0 }
-        let co = g_ch_off[node]; let cl = g_ch_len[node]
-        var i: i64 = 0
-        while i < cl { if cg_can_compact_frame(g_ch[co + i]) == 0 { return 0 }; i += 1 }
-        return 1
-    }
     if k == NK_LET {
         let ann = g_nc[node]; let init = g_nd[node]
-        let vty = if ann != 0 { ann } else { g_nty[init] }
-        if cg_is_agg_ty(vty) != 0 { return 0 }
-        return cg_can_compact_frame(init)
+        let vty = if ann != 0 { ann } else if init > 0 { g_nty[init] } else { TY_I64 }
+        var sz = cg_ty_size(vty)
+        if sz < 8 { sz = 8 }
+        // Unboxed arrays / repeat literals can be larger than default cg_ty_size
+        if init > 0 && g_nk[init] == NK_ARRAY {
+            let asz = g_ch_len[init] * 8
+            if asz > sz { sz = asz }
+        } else if init > 0 && g_nk[init] == NK_ARR_REP {
+            let cnt = g_nb[init]
+            if cnt > 0 && cnt * 8 > sz { sz = cnt * 8 }
+        }
+        g_cg_est_locals += ((sz + 7) / 8) * 8
+        cg_measure_ast_frame(init, depth + 1)
+        return
     }
     if k == NK_BLOCK {
         let co = g_ch_off[node]; let cl = g_ch_len[node]
-        if cl > 12 { return 0 }
         var i: i64 = 0
-        while i < cl { if cg_can_compact_frame(g_ch[co + i]) == 0 { return 0 }; i += 1 }
-        return cg_can_compact_frame(g_na[node])
-    }
-    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_BECOME || k == NK_LOOP || k == NK_CAST || k == NK_FIELD { return cg_can_compact_frame(g_na[node]) }
-    if k == NK_UNARY { return cg_can_compact_frame(g_nb[node]) }
-    if k == NK_BIN || k == NK_ASSIGN {
-        if cg_can_compact_frame(g_nb[node]) == 0 { return 0 }
-        return cg_can_compact_frame(g_nc[node])
-    }
-    if k == NK_IF {
-        if cg_can_compact_frame(g_na[node]) == 0 || cg_can_compact_frame(g_nb[node]) == 0 { return 0 }
-        return cg_can_compact_frame(g_nc[node])
-    }
-    if k == NK_WHILE {
-        if cg_can_compact_frame(g_na[node]) == 0 { return 0 }
-        return cg_can_compact_frame(g_nb[node])
+        while i < cl { cg_measure_ast_frame(g_ch[co + i], depth); i += 1 }
+        cg_measure_ast_frame(g_na[node], depth)
+        return
     }
     if k == NK_FOR {
-        cg_bc_clear()
-        if cg_can_compact_frame(g_nc[node]) == 0 || cg_can_compact_frame(g_nd[node]) == 0 { return 0 }
-        if g_ch_len[node] > 0 { return cg_can_compact_frame(g_ch[g_ch_off[node]]) }
-        return 1
+        g_cg_est_locals += 32 // loop var + end slot + step
+        cg_measure_ast_frame(g_nc[node], depth + 1)
+        cg_measure_ast_frame(g_nd[node], depth + 1)
+        if g_ch_len[node] > 0 { cg_measure_ast_frame(g_ch[g_ch_off[node]], depth + 1) }
+        return
+    }
+    if k == NK_WHILE {
+        cg_measure_ast_frame(g_na[node], depth + 1)
+        cg_measure_ast_frame(g_nb[node], depth + 1)
+        return
+    }
+    if k == NK_IF {
+        cg_measure_ast_frame(g_na[node], depth + 1)
+        cg_measure_ast_frame(g_nb[node], depth + 1)
+        cg_measure_ast_frame(g_nc[node], depth + 1)
+        return
+    }
+    if k == NK_CALL || k == NK_MCALL || k == NK_PERFORM || k == NK_TUPLE || k == NK_ARRAY || k == NK_FSTR {
+        let cl = g_ch_len[node]
+        if depth + cl + 8 > g_cg_est_temps { g_cg_est_temps = depth + cl + 8 }
+        if k == NK_TUPLE || k == NK_ARRAY {
+            let asz = if cl * 8 + 16 > 64 { cl * 8 + 16 } else { 64 }
+            g_cg_est_locals += asz
+        } else if k == NK_FSTR {
+            g_cg_est_locals += 32
+        }
+        if k == NK_CALL || k == NK_MCALL {
+            cg_measure_ast_frame(g_na[node], depth + 1)
+            if cg_is_agg_ty(g_nty[node]) != 0 { g_cg_est_locals += 64 }
+        }
+        let co = g_ch_off[node]
+        var i: i64 = 0
+        while i < cl { cg_measure_ast_frame(g_ch[co + i], depth + 2); i += 1 }
+        return
+    }
+    if k == NK_STRUCT_LIT || k == NK_ENUM_LIT {
+        let cl = g_ch_len[node]; let co = g_ch_off[node]
+        g_cg_est_locals += if cl * 8 + 16 > 64 { cl * 8 + 16 } else { 64 }
+        if k == NK_STRUCT_LIT || g_ne[node] != 0 {
+            var i: i64 = 0
+            while i + 2 < cl { cg_measure_ast_frame(g_ch[co + i + 2], depth + 2); i += 3 }
+        } else {
+            var i: i64 = 0
+            while i < cl { cg_measure_ast_frame(g_ch[co + i], depth + 2); i += 1 }
+        }
+        return
+    }
+    if k == NK_ARR_REP {
+        let cnt = g_nb[node]
+        g_cg_est_locals += if cnt > 0 { cnt * 8 + 16 } else { 64 }
+        cg_measure_ast_frame(g_na[node], depth + 1)
+        return
+    }
+    if k == NK_SLICE {
+        g_cg_est_locals += 32
+        cg_measure_ast_frame(g_na[node], depth + 1)
+        cg_measure_ast_frame(g_nb[node], depth + 1)
+        cg_measure_ast_frame(g_nc[node], depth + 1)
+        return
+    }
+    if k == NK_MATCH {
+        g_cg_est_locals += 64
+        cg_measure_ast_frame(g_na[node], depth + 1)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            g_cg_est_locals += 32
+            cg_measure_ast_frame(g_nb[arm], depth + 2)
+            cg_measure_ast_frame(g_nc[arm], depth + 2)
+            i += 1
+        }
+        return
+    }
+    if k == NK_HANDLE {
+        g_cg_est_locals += 128
+        if depth + 16 > g_cg_est_temps { g_cg_est_temps = depth + 16 }
+        cg_measure_ast_frame(g_na[node], depth + 2)
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            g_cg_est_locals += 32
+            cg_measure_ast_frame(g_ne[arm], depth + 2)
+            i += 1
+        }
+        return
+    }
+    if k == NK_SELECT {
+        g_cg_est_locals += 128
+        if depth + 16 > g_cg_est_temps { g_cg_est_temps = depth + 16 }
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            g_cg_est_locals += 32
+            if g_na[arm] == 3 { cg_measure_ast_frame(g_nb[arm], depth + 2) }
+            if g_nd[arm] > 0 { cg_measure_ast_frame(g_nd[arm], depth + 2) }
+            cg_measure_ast_frame(g_ne[arm], depth + 2)
+            i += 1
+        }
+        return
+    }
+    if k == NK_CLOSURE || k == NK_SPAWN || k == NK_PARFOR {
+        g_cg_est_locals += 128
+        if depth + 12 > g_cg_est_temps { g_cg_est_temps = depth + 12 }
+        if k == NK_PARFOR {
+            cg_measure_ast_frame(g_nc[node], depth + 1)
+            cg_measure_ast_frame(g_nd[node], depth + 1)
+        }
+        return
+    }
+    if k == NK_DEFER {
+        g_cg_est_locals += 16
+        cg_measure_ast_frame(g_na[node], depth + 1)
+        return
+    }
+    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_BECOME || k == NK_TAKE || k == NK_TRY || k == NK_RESUME || k == NK_LOOP || k == NK_CAST || k == NK_FIELD || k == NK_TUP_IDX {
+        cg_measure_ast_frame(g_na[node], depth + 1)
+        return
+    }
+    if k == NK_UNARY { cg_measure_ast_frame(g_nb[node], depth + 1); return }
+    if k == NK_BIN || k == NK_ASSIGN {
+        cg_measure_ast_frame(g_nb[node], depth + 1)
+        cg_measure_ast_frame(g_nc[node], depth + 1)
+        return
     }
     if k == NK_INDEX || k == NK_ASSERT {
-        if cg_can_compact_frame(g_na[node]) == 0 { return 0 }
-        return cg_can_compact_frame(g_nb[node])
+        cg_measure_ast_frame(g_na[node], depth + 1)
+        cg_measure_ast_frame(g_nb[node], depth + 1)
+        return
     }
-    1
+}
+
+pub fn cg_finalize_dynamic_frame(body: i64, param_bytes: i64) {
+    let base_local = if g_cg_uses_f64 != 0 { CG_LOCAL_F64 } else { CG_LOCAL_INT }
+    g_cg_est_locals = param_bytes + 32
+    g_cg_est_temps = 8
+    cg_measure_ast_frame(body, 0)
+    // Align temp base & total frame size; preserve Win64 RSP % 16 == 0 (frame % 16 == 8 after 7 GPR pushes)
+    g_cg_next_slot = base_local
+    g_cg_tbase = ((base_local + g_cg_est_locals + 7) / 8) * 8
+    let need_rbp = g_cg_tbase + g_cg_est_temps * 8
+    // RSP = RBP - 56 - frame; require RSP + 96 <= RBP - need_rbp (32B shadow + up to 8 stack args)
+    var fsz = need_rbp + 40
+    if fsz < 88 { fsz = 88 }
+    let rem16 = fsz & 15
+    if rem16 < 8 { fsz += 8 - rem16 }
+    else if rem16 > 8 { fsz += 24 - rem16 }
+    g_cg_frame_sz = fsz
+    g_last_fn_frame_sz = fsz
 }
 
 // LICM helpers: check if a loop body is call-free & does not resize/reassign any Bytes/Vec local!
@@ -881,11 +1017,12 @@ pub fn cg_scan_forbid_pin(node: i64, inside_capture: i64) {
         return
     }
     if k == NK_UNARY && (g_na[node] == UN_REF || g_na[node] == UN_MUTREF) {
-        let inner = g_nb[node]
-        if g_nk[inner] == NK_IDENT {
-            g_pin_forbid_off.push(g_na[inner]); g_pin_forbid_len.push(g_nb[inner])
+        var root = g_nb[node]
+        while g_nk[root] == NK_FIELD || g_nk[root] == NK_TUP_IDX { root = g_na[root] }
+        if g_nk[root] == NK_IDENT {
+            g_pin_forbid_off.push(g_na[root]); g_pin_forbid_len.push(g_nb[root])
         }
-        cg_scan_forbid_pin(inner, inside_capture)
+        cg_scan_forbid_pin(g_nb[node], inside_capture)
         return
     }
     if k == NK_CLOSURE || k == NK_SPAWN {
@@ -2310,6 +2447,21 @@ pub fn cg_expr_i64(node: i64) {
                 let gi = find_global(g_na[inner], g_nb[inner])
                 if gi >= 0 { x_lea_glob(RAX, gi); return }
             }
+            if g_nk[inner] == NK_FIELD {
+                let recv = g_na[inner]; let rty = ty_strip_ref(g_nty[recv])
+                cg_expr_i64(recv)
+                if rty >= TY_STRUCT_BASE && rty < TY_ENUM_BASE {
+                    let fi = find_struct_field(rty - TY_STRUCT_BASE, g_nb[inner], g_nc[inner])
+                    if fi > 0 { x_lea_rm(RAX, RAX, fi * 8) }
+                }
+                return
+            }
+            if g_nk[inner] == NK_TUP_IDX {
+                cg_expr_i64(g_na[inner])
+                let idx = g_nb[inner]
+                if idx > 0 { x_lea_rm(RAX, RAX, idx * 8) }
+                return
+            }
             cg_expr_i64(inner); return
         }
         if op == UN_DEREF {
@@ -3149,8 +3301,10 @@ pub fn cg_expr_i64(node: i64) {
             return
         }
 
-        // Pass 2: General 4-Wide 256-Bit AVX2 Escape-Time Loop Auto-Vectorizer (advances `iv` in steps of 4, falls through to exact scalar tail!)
-        let _ = cg_try_avx2_escape_for(node, iv, end_is_imm, end_imm, end_slot)
+        // Pass 2: General 4-Wide 256-Bit AVX2 Escape-Time Loop Auto-Vectorizer (disabled under --no-spec!)
+        if g_no_spec == 0 {
+            let _ = cg_try_avx2_escape_for(node, iv, end_is_imm, end_imm, end_slot)
+        }
 
         // Inverted `for` loop: entry guard -> aligned body -> step -> SINGLE macro-fused back-edge branch!
         if end_is_imm != 0 {
@@ -4031,9 +4185,9 @@ pub fn cg_reset_fn_state() {
     g_cg_lreg = Vec.new(); g_cg_lslot = Vec.new(); g_cg_lsize = Vec.new()
     g_cg_ldrop = Vec.new(); g_cg_lmoved = Vec.new(); g_cg_lcap = Vec.new()
     g_cg_lckind = Vec.new(); g_cg_lcval = Vec.new()
-    g_cg_next_slot = CG_LOCAL_BASE
-    g_cg_frame_sz = CG_FRAME_SIZE
-    g_cg_tbase = CG_TEMP_BASE
+    g_cg_next_slot = CG_LOCAL_INT
+    g_cg_frame_sz = 152
+    g_cg_tbase = 104
     g_cg_tail_if_node = -1
     g_cg_tmp_d = 0
     g_cg_xtmp_d = 0
@@ -4057,7 +4211,14 @@ pub fn cg_emit_prologue() {
     x_push(RBP); x_mov_rr(RBP, RSP)
     // 7 Win64 callee-saved GPR pushes (56 bytes -> RSP % 16 == 8; sub g_cg_frame_sz(%16==8) -> RSP % 16 == 0!)
     x_push(RBX); x_push(RSI); x_push(RDI); x_push(R12); x_push(R13); x_push(R14); x_push(R15)
-    x_sub_ri32(RSP, g_cg_frame_sz)
+    // Exact per-function dynamic stack allocation with Win64 guard-page probing for frames > 4096B!
+    var rem_sp = g_cg_frame_sz
+    while rem_sp > 4096 {
+        x_sub_ri32(RSP, 4096)
+        x_mov_mr64(RSP, 0, RAX)
+        rem_sp -= 4096
+    }
+    if rem_sp > 0 { x_sub_ri32(RSP, rem_sp) }
     // Lazy XMM save: integer-only functions emit ZERO SSE2 instructions in prologue/epilogue!
     if g_cg_uses_f64 != 0 {
         var xk: i64 = 0
@@ -4099,27 +4260,36 @@ pub fn cg_compile_user_fn(fi: i64) {
     let sym = find_or_add_sym(g_fn_off[fi], g_fn_len[fi])
     g_sym_pos[sym] = cpos()
 
-    // Pass 1: General 8x Algebraic Affine Tail-Recursion Unrolling (exact ring homomorphism mod 2^k!)
-    if cg_try_affine_tail_unroll(fi) != 0 { return }
+    // Pass 1: Optional Algebraic Affine Tail-Recursion Unrolling (disabled under --no-spec!)
+    if g_no_spec == 0 && cg_try_affine_tail_unroll(fi) != 0 { return }
 
+    // Default v2.0.0 Optimizing Pipeline: AST -> MIR -> SSA (SCCP+GVN+LICM+IfConv+DCE) -> Linear-Scan RegAlloc (11 GPR + 14 XMM) -> x86_64/AVX!
+    // Only keep legacy x64_gen when default mode encounters an actual nested 2D AVX2 escape loop (not single-loop f64 like nbody!).
     let body = g_fn_body[fi]
+    let keep_avx2_for = if g_no_spec == 0 && cg_scan_uses_f64(body) != 0 && cg_body_has_nested_for_while(body) != 0 { 1 } else { 0 }
+    if g_use_mir != 0 && g_mir_compiled_fns < g_mir_limit && keep_avx2_for == 0 && mir_can_lower_codegen(fi) != 0 {
+        g_mir_compiled_fns += 1
+        mir_compile_fn_to_x64(fi)
+        return
+    }
+    g_mir_fallback_fns += 1
     cg_scan_forbid_pin(body, 0)
     // Determine whether this function touches f64 (params, return, or body)
     if g_fn_ret[fi] == TY_F64 || cg_scan_uses_f64(body) != 0 { g_cg_uses_f64 = 1 }
     let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
     var fp_chk: i64 = 0
+    var pbytes: i64 = 0
     while fp_chk < pc {
-        if g_fnp_ty[ps + fp_chk] == TY_F64 { g_cg_uses_f64 = 1 }
+        let pty = g_fnp_ty[ps + fp_chk]
+        if pty == TY_F64 { g_cg_uses_f64 = 1 }
+        let psz = cg_ty_size(pty)
+        pbytes += if psz > 8 { ((psz + 7) / 8) * 8 } else { 8 }
         fp_chk += 1
     }
     // Check if leaf function (allows 12 pinned XMMs: XMM6..XMM15 + caller-saved XMM4, XMM5!)
     if g_cg_uses_f64 != 0 && cg_fn_is_leaf(body) != 0 { g_cg_is_leaf = 1 }
-    // Compact 312B L1-friendly stack frame for simple integer functions (e.g. recursive qsort_rec!)
-    if g_cg_uses_f64 == 0 && pc <= 4 && cg_can_compact_frame(body) != 0 {
-        g_cg_frame_sz = 312
-        g_cg_next_slot = 72
-        g_cg_tbase = 200
-    }
+    // Compute exact dynamic per-function stack frame (replaces hardcoded 3976B!)
+    cg_finalize_dynamic_frame(body, pbytes)
     // Detect tail-position `if cond { self_call(args...) }` for zero-stack Auto-TCO!
     if g_nk[body] == NK_BLOCK && g_na[body] == 0 && g_ch_len[body] > 0 && g_fn_is_test[fi] == 0 {
         let last_st = g_ch[g_ch_off[body] + g_ch_len[body] - 1]
@@ -4196,6 +4366,8 @@ pub fn cg_compile_lifted(idx: i64) {
 
     cg_scan_forbid_pin(body, 0)
     if cg_scan_uses_f64(body) != 0 { g_cg_uses_f64 = 1 }
+    let ps0 = g_lift_pstart[idx]; let pc0 = g_lift_pcount[idx]
+    cg_finalize_dynamic_frame(body, pc0 * 8 + 32)
     cg_emit_prologue()
     // Save env_ptr (RCX) into [rbp - 64]!
     x_mov_mr64(RBP, 0 - CG_ENV_SLOT, RCX)
@@ -4294,7 +4466,49 @@ pub fn emit_entry_body(call_exit_proc: i64, is_elf: i64) {
     x_ret()
 }
 
+pub fn cg_body_has_while(node: i64) -> i64 {
+    if node <= 0 { return 0 }
+    let k = g_nk[node]
+    if k == NK_WHILE { return 1 }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if cg_body_has_while(g_ch[co + i]) != 0 { return 1 }; i += 1 }
+        return cg_body_has_while(g_na[node])
+    }
+    if k == NK_FOR && g_ch_len[node] > 0 { return cg_body_has_while(g_ch[g_ch_off[node]]) }
+    if k == NK_IF {
+        if cg_body_has_while(g_nb[node]) != 0 { return 1 }
+        return cg_body_has_while(g_nc[node])
+    }
+    if k == NK_EXPR_STMT || k == NK_LOOP { return cg_body_has_while(g_na[node]) }
+    0
+}
+
+pub fn cg_body_has_nested_for_while(node: i64) -> i64 {
+    if node <= 0 { return 0 }
+    let k = g_nk[node]
+    if k == NK_FOR && g_ch_len[node] > 0 {
+        if cg_body_has_while(g_ch[g_ch_off[node]]) != 0 { return 1 }
+    }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if cg_body_has_nested_for_while(g_ch[co + i]) != 0 { return 1 }; i += 1 }
+        return cg_body_has_nested_for_while(g_na[node])
+    }
+    if k == NK_WHILE { return cg_body_has_nested_for_while(g_nb[node]) }
+    if k == NK_IF {
+        if cg_body_has_nested_for_while(g_nb[node]) != 0 { return 1 }
+        return cg_body_has_nested_for_while(g_nc[node])
+    }
+    if k == NK_EXPR_STMT || k == NK_LOOP { return cg_body_has_nested_for_while(g_na[node]) }
+    0
+}
+
 pub fn compile_program_to_x64(is_elf: i64) {
+    g_mir_compiled_fns = 0
+    g_mir_fallback_fns = 0
     g_code.clear()
     g_rel_at.clear(); g_rel_kind.clear(); g_rel_idx.clear()
     g_sym_off.clear(); g_sym_len.clear(); g_sym_pos.clear()

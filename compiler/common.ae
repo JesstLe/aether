@@ -485,6 +485,13 @@ static mut g_lit_ht: Vec[i64] = 0
 static mut g_lit_ht_len: i64 = 0
 static mut g_check_leaks: i64 = 0
 static mut g_test_mode: i64 = 0
+static mut g_no_spec: i64 = 0
+static mut g_use_mir: i64 = 1
+static mut g_mir_limit: i64 = 999999
+static mut g_mir_compiled_fns: i64 = 0
+static mut g_mir_fallback_fns: i64 = 0
+static mut g_last_fn_frame_sz: i64 = 0
+static mut g_std_rt_loaded: i64 = 0
 static mut g_entry_dir_off: i64 = 0
 static mut g_entry_dir_len: i64 = 0
 

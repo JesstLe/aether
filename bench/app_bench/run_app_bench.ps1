@@ -1,5 +1,5 @@
 ﻿# bench/app_bench/run_app_bench.ps1 — Real-World Application Benchmark: AetherScope
-# Compares Aether 1.4.1 (100% Pure Aether, ZERO C/LLVM/Rust) vs Go 1.26 vs Rust 1.98 (-O3) vs Node.js v24
+# Compares Aether 2.0.0 (100% Pure Aether MIR/SSA+RegAlloc, ZERO C/LLVM/Rust) vs Go 1.26 vs Rust 1.98 (-O3) vs Node.js v24
 # Identical task: Recursive repo scan (E:\bc) + 20-thread LOC/symbol analysis + full-repo NIST SHA-256 + Live HTTP/1.1 JSON API server!
 $ErrorActionPreference = "Stop"
 
@@ -9,7 +9,7 @@ $target = "E:\bc"
 
 Write-Host "=== 1. BUILDING ALL 4 AETHERSCOPE IMPLEMENTATIONS ===" -ForegroundColor Cyan
 
-# Aether 1.4.1
+# Aether 2.0.0
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 .\bin\aether.exe build apps\aetherscope\main.ae -o "$outDir\scope_ae.exe" | Out-Null
 $sw.Stop()
@@ -37,7 +37,7 @@ $sz_rs = [math]::Round((Get-Item "$outDir\scope_rs.exe").Length / 1024.0, 1)
 $nodeExe = (Get-Command node).Source
 $sz_node_rt = [math]::Round((Get-Item $nodeExe).Length / 1024.0, 1)
 
-Write-Host ("  Aether 1.4.1 : compile = {0,7:F2} ms | standalone exe = {1,7:F1} KB" -f $ct_ae, $sz_ae) -ForegroundColor Green
+Write-Host ("  Aether 2.0.0 : compile = {0,7:F2} ms | standalone exe = {1,7:F1} KB" -f $ct_ae, $sz_ae) -ForegroundColor Green
 Write-Host ("  Rust 1.98 -O3: compile = {0,7:F2} ms | standalone exe = {1,7:F1} KB" -f $ct_rs, $sz_rs)
 Write-Host ("  Go 1.26      : compile = {0,7:F2} ms | standalone exe = {1,7:F1} KB" -f $ct_go, $sz_go)
 Write-Host ("  Node.js v24  : compile =     N/A    | runtime exe    = {0,7:F1} KB (+ script)" -f $sz_node_rt)
@@ -88,7 +88,7 @@ $mw_go = [math]::Round(($w_go | Sort-Object)[2], 2); $ms_go = [math]::Round(($s_
 $mw_nd = [math]::Round(($w_nd | Sort-Object)[2], 2); $ms_nd = [math]::Round(($s_nd | Sort-Object)[2], 2)
 
 Write-Host ("  Parity VERIFIED: files={0}, code_loc={1}, fns={2} (4/4 EXACT MATCH!)" -f $parity.files, $parity.code, $parity.fns) -ForegroundColor Yellow
-Write-Host ("  Aether 1.4.1 : wall = {0,6:F2} ms | in-proc scan = {1,5:F2} ms (pure-Aether SW SHA-256, 20T)" -f $mw_ae, $ms_ae) -ForegroundColor Green
+Write-Host ("  Aether 2.0.0 : wall = {0,6:F2} ms | in-proc scan = {1,5:F2} ms (pure-Aether MIR/SSA SHA-256, 20T)" -f $mw_ae, $ms_ae) -ForegroundColor Green
 Write-Host ("  Rust 1.98 -O3: wall = {0,6:F2} ms | in-proc scan = {1,5:F2} ms (pure-Rust SW SHA-256, 20T)" -f $mw_rs, $ms_rs)
 Write-Host ("  Go 1.26      : wall = {0,6:F2} ms | in-proc scan = {1,5:F2} ms (Go asm SHA-NI, 20 goroutines)" -f $mw_go, $ms_go)
 Write-Host ("  Node.js v24  : wall = {0,6:F2} ms | in-proc scan = {1,5:F2} ms (OpenSSL C++ SHA-NI, 1T)" -f $mw_nd, $ms_nd)
@@ -96,7 +96,7 @@ Write-Host ("  Node.js v24  : wall = {0,6:F2} ms | in-proc scan = {1,5:F2} ms (O
 Write-Host ""
 Write-Host "=== 3. LIVE HTTP/1.1 API SERVER LOAD TEST (200 reqs = 10x20 concurrent, Default & Connection:close + Peak RSS) ===" -ForegroundColor Cyan
 
-$ht_ae = (node bench\app_bench\load_driver.mjs "Aether 1.4.1" "$outDir\scope_ae.exe" (@("--dir",$target,"--port","18890") | ConvertTo-Json -Compress) 18890 $target | Out-String) | ConvertFrom-Json
+$ht_ae = (node bench\app_bench\load_driver.mjs "Aether 2.0.0" "$outDir\scope_ae.exe" (@("--dir",$target,"--port","18890") | ConvertTo-Json -Compress) 18890 $target | Out-String) | ConvertFrom-Json
 $ht_rs = (node bench\app_bench\load_driver.mjs "Rust 1.98 -O3" "$outDir\scope_rs.exe" (@("--dir",$target,"--port","18891") | ConvertTo-Json -Compress) 18891 $target | Out-String) | ConvertFrom-Json
 $ht_go = (node bench\app_bench\load_driver.mjs "Go 1.26" "$outDir\scope_go.exe" (@("--dir",$target,"--port","18892") | ConvertTo-Json -Compress) 18892 $target | Out-String) | ConvertFrom-Json
 $ht_nd = (node bench\app_bench\load_driver.mjs "Node.js v24" "node" (@("bench\app_bench\scope_node.mjs","--dir",$target,"--port","18893") | ConvertTo-Json -Compress) 18893 $target | Out-String) | ConvertFrom-Json

@@ -1,0 +1,1645 @@
+// compiler/mir.ae — Control-Flow Graph (CFG) & Three-Address Mid-Level IR (MIR)
+// 100% Pure Aether — ZERO Rust, ZERO C, ZERO LLVM!
+// Provides:
+//   - Explicit basic-block CFG with predecessors, successors, terminators, doubly-linked instructions
+//   - LLVM-style VLOAD/VSTORE pre-SSA variables ready for Cytron mem2reg SSA promotion (compiler/ssa.ae)
+//   - Universal Borrow-CFG lowering for ALL functions (consumed by CFG NLL borrow checker compiler/borrow.ae)
+//   - Full Codegen-MIR lowering (with pure-scalar leaf function inlining) for SSA + Linear-Scan RegAlloc
+//   - Human-readable IR dumper (`aether inspect --mir <file.ae>`)
+
+use common
+
+// ===========================================================================
+// 1. MIR Instruction Opcodes & Basic Block Terminators
+// ===========================================================================
+const MO_NOP: i64          = 0
+const MO_PARAM: i64        = 1   // dst = param[imm]
+const MO_CONST_I64: i64    = 2   // dst = imm
+const MO_CONST_F64: i64    = 3   // dst = f64_bits(imm)
+const MO_COPY: i64         = 4   // dst = a1
+const MO_PHI: i64          = 5   // dst = phi(g_mp_*[a1 .. a1+a2])
+const MO_VLOAD: i64        = 6   // pre-SSA: dst = load_var(var_id=imm)
+const MO_VSTORE: i64       = 7   // pre-SSA: store_var(var_id=imm, a1)
+
+// Integer ALU (i64 / Ptr)
+const MO_ADD: i64          = 10
+const MO_SUB: i64          = 11
+const MO_MUL: i64          = 12
+const MO_SDIV: i64         = 13
+const MO_SREM: i64         = 14
+const MO_AND: i64          = 15
+const MO_OR: i64           = 16
+const MO_XOR: i64          = 17
+const MO_SHL: i64          = 18
+const MO_SHR: i64          = 19
+const MO_NEG: i64          = 20
+const MO_NOT: i64          = 21
+const MO_BITNOT: i64       = 22
+const MO_MASK32: i64       = 23  // dst = a1 & 0xFFFFFFFF (1-cycle mov r32, r32)
+const MO_ROR32: i64        = 24  // dst = ror32(a1, imm) (1-cycle ror r32, imm8)
+const MO_ADD_IMM: i64      = 25  // dst = a1 + imm
+const MO_SHL_IMM: i64      = 26  // dst = a1 << imm
+const MO_SHR_IMM: i64      = 27  // dst = a1 >> imm (arithmetic or logical when u32)
+const MO_USHR_IMM: i64     = 28  // dst = (u32)a1 >> imm (logical 32-bit shr)
+
+// Floating-Point ALU (f64)
+const MO_FADD: i64         = 30
+const MO_FSUB: i64         = 31
+const MO_FMUL: i64         = 32
+const MO_FDIV: i64         = 33
+const MO_FNEG: i64         = 34
+const MO_FSQRT: i64        = 35
+const MO_I2F: i64          = 36
+const MO_F2I: i64          = 37
+
+// Comparisons (result is i64 0/1)
+const MO_EQ: i64           = 40
+const MO_NE: i64           = 41
+const MO_LT: i64           = 42
+const MO_LE: i64           = 43
+const MO_GT: i64           = 44
+const MO_GE: i64           = 45
+const MO_FEQ: i64          = 46
+const MO_FNE: i64          = 47
+const MO_FLT: i64          = 48
+const MO_FLE: i64          = 49
+const MO_FGT: i64          = 50
+const MO_FGE: i64          = 51
+
+// Raw Memory, Globals & Collections
+const MO_LOAD64: i64       = 60  // dst = *(i64*)(a1 + imm)
+const MO_LOAD32: i64       = 61  // dst = *(u32*)(a1 + imm)
+const MO_LOAD32_BE: i64    = 62  // dst = bswap32(*(u32*)(a1 + imm))
+const MO_LOAD8: i64        = 63  // dst = *(u8*)(a1 + imm)
+const MO_STORE64: i64      = 64  // *(i64*)(a1 + imm) = a2
+const MO_STORE32: i64      = 65  // *(u32*)(a1 + imm) = a2
+const MO_STORE8: i64       = 66  // *(u8*)(a1 + imm) = a2
+const MO_GLOAD: i64        = 67  // dst = global[imm]
+const MO_GSTORE: i64       = 68  // global[imm] = a1
+const MO_VEC_DATA: i64     = 69  // dst = *(Ptr*)(a1 + 0)
+const MO_VEC_LEN: i64      = 70  // dst = *(i64*)(a1 + 8)
+const MO_BOUNDS_CHK: i64   = 71  // bounds check: 0 <= a2 < len(a1)
+const MO_IDX_LOAD8: i64    = 72  // dst = *(u8*)(a1 + a2)
+const MO_IDX_STORE8: i64   = 73  // *(u8*)(a1 + a2) = a3
+const MO_IDX_LOAD64: i64   = 74  // dst = *(i64*)(a1 + a2*8)
+const MO_IDX_STORE64: i64  = 75  // *(i64*)(a1 + a2*8) = a3
+const MO_IDX_LOADF64: i64  = 76  // dst = *(f64*)(a1 + a2*8)
+const MO_IDX_STOREF64: i64 = 77  // *(f64*)(a1 + a2*8) = a3
+
+// Calls & Tail Calls
+const MO_CALL: i64         = 80  // dst = call fn_idx=imm, args in g_mc_args[a1..a1+a2]
+const MO_TAILCALL: i64     = 81  // become self(args in g_mc_args[a1..a1+a2])
+const MO_SELECT: i64       = 82  // dst = a1 != 0 ? a2 : a3 (branchless cmov!)
+
+// Borrow-Checker CFG Event Markers (consumed by compiler/borrow.ae; 0 runtime bytes!)
+const MO_B_DEF: i64        = 90  // var_id=imm, is_mut=a1, span=a2
+const MO_B_USE: i64        = 91  // var_id=imm, span=a1, field_hash=a2
+const MO_B_ASSIGN: i64     = 92  // var_id=imm, span=a1, field_hash=a2
+const MO_B_MOVE: i64       = 93  // var_id=imm, span=a1
+const MO_B_BORROW_IMM: i64 = 94  // dst_var=a1, src_var=imm, span=a2, field_hash=a3
+const MO_B_BORROW_MUT: i64 = 95  // dst_var=a1, src_var=imm, span=a2, field_hash=a3
+const MO_B_REINIT: i64     = 96  // var_id=imm, span=a1 (re-initializes moved var!)
+
+// Basic Block Terminators
+const MT_NONE: i64         = 0
+const MT_JMP: i64          = 1   // goto succ0
+const MT_BR: i64           = 2   // if term_val != 0 goto succ0 else succ1
+const MT_RET: i64          = 3   // return term_val
+const MT_RET_VOID: i64     = 4   // return (unit)
+const MT_TRAP: i64         = 5   // unreachable / trap
+
+// ===========================================================================
+// 2. Per-Function Flat MIR Arenas (Reset cleanly for each compiled/checked fn)
+// ===========================================================================
+// Basic blocks
+static mut g_mb_head: Vec[i64] = 0
+static mut g_mb_tail: Vec[i64] = 0
+static mut g_mb_term: Vec[i64] = 0
+static mut g_mb_tval: Vec[i64] = 0
+static mut g_mb_succ0: Vec[i64] = 0
+static mut g_mb_succ1: Vec[i64] = 0
+static mut g_mb_pstart: Vec[i64] = 0
+static mut g_mb_plen: Vec[i64] = 0
+static mut g_mb_preds: Vec[i64] = 0
+static mut g_mb_idom: Vec[i64] = 0
+static mut g_mb_rpo_idx: Vec[i64] = 0
+static mut g_mb_rpo_ord: Vec[i64] = 0
+static mut g_mb_depth: Vec[i64] = 0
+static mut g_mb_dead: Vec[i64] = 0
+
+// Doubly-linked instructions
+static mut g_mi_op: Vec[i64] = 0
+static mut g_mi_dst: Vec[i64] = 0
+static mut g_mi_a1: Vec[i64] = 0
+static mut g_mi_a2: Vec[i64] = 0
+static mut g_mi_a3: Vec[i64] = 0
+static mut g_mi_imm: i64 = 0 // unused placeholder; per-inst imm vector below
+static mut g_mi_val: Vec[i64] = 0
+static mut g_mi_ty: Vec[i64] = 0
+static mut g_mi_bb: Vec[i64] = 0
+static mut g_mi_prev: Vec[i64] = 0
+static mut g_mi_next: Vec[i64] = 0
+static mut g_mi_dead: Vec[i64] = 0
+
+// Virtual registers
+static mut g_mv_ty: Vec[i64] = 0
+static mut g_mv_def: Vec[i64] = 0
+static mut g_mv_var: Vec[i64] = 0   // source var_id (or -1)
+static mut g_mv_u32: Vec[i64] = 0   // 1 if provably in [0, 0xFFFFFFFF]
+
+// PHI incoming pairs (parallel slices indexed by phi's a1..a1+a2)
+static mut g_mp_val: Vec[i64] = 0
+static mut g_mp_bb: Vec[i64] = 0
+
+// Call argument flat table (indexed by call's a1..a1+a2)
+static mut g_mc_args: Vec[i64] = 0
+
+// Source variable table for the current function
+static mut g_mvar_off: Vec[i64] = 0
+static mut g_mvar_len: Vec[i64] = 0
+static mut g_mvar_ty: Vec[i64] = 0
+static mut g_mvar_mut: Vec[i64] = 0
+static mut g_mvar_param: Vec[i64] = 0 // >=0 if parameter index, -1 otherwise
+static mut g_mvar_scope: Vec[i64] = 0
+static mut g_mvar_span: Vec[i64] = 0
+
+// Lowering cursor state
+static mut g_mir_cur_bb: i64 = 0
+static mut g_mir_cur_fn: i64 = -1
+static mut g_mir_scope_depth: i64 = 0
+static mut g_mir_brk_bb: Vec[i64] = 0
+static mut g_mir_cont_bb: Vec[i64] = 0
+static mut g_mir_inline_depth: i64 = 0
+static mut g_mir_is_leaf: i64 = 1
+static mut g_mir_uses_f64: i64 = 0
+
+// ===========================================================================
+// 3. MIR Arena & CFG Manipulation Primitives
+// ===========================================================================
+pub fn mir_reset() {
+    g_mb_head = Vec.new(); g_mb_tail = Vec.new()
+    g_mb_term = Vec.new(); g_mb_tval = Vec.new()
+    g_mb_succ0 = Vec.new(); g_mb_succ1 = Vec.new()
+    g_mb_pstart = Vec.new(); g_mb_plen = Vec.new(); g_mb_preds = Vec.new()
+    g_mb_idom = Vec.new(); g_mb_rpo_idx = Vec.new(); g_mb_rpo_ord = Vec.new()
+    g_mb_depth = Vec.new(); g_mb_dead = Vec.new()
+
+    g_mi_op = Vec.new(); g_mi_dst = Vec.new()
+    g_mi_a1 = Vec.new(); g_mi_a2 = Vec.new(); g_mi_a3 = Vec.new()
+    g_mi_val = Vec.new(); g_mi_ty = Vec.new()
+    g_mi_bb = Vec.new(); g_mi_prev = Vec.new(); g_mi_next = Vec.new(); g_mi_dead = Vec.new()
+
+    g_mv_ty = Vec.new(); g_mv_def = Vec.new(); g_mv_var = Vec.new(); g_mv_u32 = Vec.new()
+    g_mp_val = Vec.new(); g_mp_bb = Vec.new()
+    g_mc_args = Vec.new()
+
+    g_mvar_off = Vec.new(); g_mvar_len = Vec.new(); g_mvar_ty = Vec.new()
+    g_mvar_mut = Vec.new(); g_mvar_param = Vec.new(); g_mvar_scope = Vec.new(); g_mvar_span = Vec.new()
+
+    g_mir_cur_bb = 0; g_mir_cur_fn = -1; g_mir_scope_depth = 0
+    g_mir_brk_bb = Vec.new(); g_mir_cont_bb = Vec.new()
+    g_mir_inline_depth = 0; g_mir_is_leaf = 1; g_mir_uses_f64 = 0
+}
+
+pub fn mir_new_bb() -> i64 {
+    let bb = g_mb_head.len()
+    g_mb_head.push(-1); g_mb_tail.push(-1)
+    g_mb_term.push(MT_NONE); g_mb_tval.push(-1)
+    g_mb_succ0.push(-1); g_mb_succ1.push(-1)
+    g_mb_pstart.push(0); g_mb_plen.push(0)
+    g_mb_idom.push(-1); g_mb_rpo_idx.push(-1)
+    g_mb_depth.push(0); g_mb_dead.push(0)
+    bb
+}
+
+pub fn mir_new_vreg(ty: i64) -> i64 {
+    let v = g_mv_ty.len()
+    g_mv_ty.push(ty)
+    g_mv_def.push(-1)
+    g_mv_var.push(-1)
+    g_mv_u32.push(0)
+    if ty == TY_F64 { g_mir_uses_f64 = 1 }
+    v
+}
+
+pub fn mir_new_var(off: i64, len: i64, ty: i64, is_mut: i64, param_idx: i64, span: i64) -> i64 {
+    let id = g_mvar_off.len()
+    g_mvar_off.push(off); g_mvar_len.push(len); g_mvar_ty.push(ty)
+    g_mvar_mut.push(is_mut); g_mvar_param.push(param_idx)
+    g_mvar_scope.push(g_mir_scope_depth); g_mvar_span.push(span)
+    if ty == TY_F64 { g_mir_uses_f64 = 1 }
+    id
+}
+
+pub fn mir_find_var(off: i64, len: i64) -> i64 {
+    var i = g_mvar_off.len() - 1
+    while i >= 0 {
+        if g_mvar_scope[i] >= 0 && slice_eq(g_mvar_off[i], g_mvar_len[i], off, len) != 0 {
+            return i
+        }
+        i -= 1
+    }
+    -1
+}
+
+pub fn mir_pop_scope(target_depth: i64) {
+    var i = g_mvar_scope.len() - 1
+    while i >= 0 {
+        if g_mvar_scope[i] > target_depth { g_mvar_scope[i] = -1 }
+        i -= 1
+    }
+}
+
+pub fn mir_alloc_inst(op: i64, dst: i64, a1: i64, a2: i64, a3: i64, val: i64, ty: i64) -> i64 {
+    let id = g_mi_op.len()
+    g_mi_op.push(op); g_mi_dst.push(dst)
+    g_mi_a1.push(a1); g_mi_a2.push(a2); g_mi_a3.push(a3)
+    g_mi_val.push(val); g_mi_ty.push(ty)
+    g_mi_bb.push(-1); g_mi_prev.push(-1); g_mi_next.push(-1); g_mi_dead.push(0)
+    if dst >= 0 { g_mv_def[dst] = id }
+    id
+}
+
+pub fn mir_append(bb: i64, id: i64) {
+    let t = g_mb_tail[bb]
+    g_mi_bb[id] = bb
+    g_mi_prev[id] = t
+    g_mi_next[id] = -1
+    if t >= 0 { g_mi_next[t] = id } else { g_mb_head[bb] = id }
+    g_mb_tail[bb] = id
+}
+
+pub fn mir_prepend(bb: i64, id: i64) {
+    let h = g_mb_head[bb]
+    g_mi_bb[id] = bb
+    g_mi_prev[id] = -1
+    g_mi_next[id] = h
+    if h >= 0 { g_mi_prev[h] = id } else { g_mb_tail[bb] = id }
+    g_mb_head[bb] = id
+}
+
+pub fn mir_insert_after(anchor: i64, id: i64) {
+    let bb = g_mi_bb[anchor]
+    let nxt = g_mi_next[anchor]
+    g_mi_bb[id] = bb
+    g_mi_prev[id] = anchor
+    g_mi_next[id] = nxt
+    g_mi_next[anchor] = id
+    if nxt >= 0 { g_mi_prev[nxt] = id } else { g_mb_tail[bb] = id }
+}
+
+pub fn mir_unlink(id: i64) {
+    let bb = g_mi_bb[id]
+    if bb < 0 { g_mi_dead[id] = 1; return }
+    let p = g_mi_prev[id]
+    let n = g_mi_next[id]
+    if p >= 0 { g_mi_next[p] = n } else { g_mb_head[bb] = n }
+    if n >= 0 { g_mi_prev[n] = p } else { g_mb_tail[bb] = p }
+    g_mi_bb[id] = -1; g_mi_prev[id] = -1; g_mi_next[id] = -1
+    g_mi_dead[id] = 1
+}
+
+pub fn mir_emit(op: i64, dst: i64, a1: i64, a2: i64, a3: i64, val: i64, ty: i64) -> i64 {
+    let id = mir_alloc_inst(op, dst, a1, a2, a3, val, ty)
+    mir_append(g_mir_cur_bb, id)
+    id
+}
+
+pub fn mir_term_jmp(bb: i64, target: i64) {
+    if g_mb_term[bb] != MT_NONE { return }
+    g_mb_term[bb] = MT_JMP; g_mb_tval[bb] = -1
+    g_mb_succ0[bb] = target; g_mb_succ1[bb] = -1
+}
+
+pub fn mir_term_br(bb: i64, cond: i64, t_bb: i64, f_bb: i64) {
+    if g_mb_term[bb] != MT_NONE { return }
+    g_mb_term[bb] = MT_BR; g_mb_tval[bb] = cond
+    g_mb_succ0[bb] = t_bb; g_mb_succ1[bb] = f_bb
+}
+
+pub fn mir_term_ret(bb: i64, val: i64) {
+    if g_mb_term[bb] != MT_NONE { return }
+    if val >= 0 { g_mb_term[bb] = MT_RET; g_mb_tval[bb] = val }
+    else { g_mb_term[bb] = MT_RET_VOID; g_mb_tval[bb] = -1 }
+    g_mb_succ0[bb] = -1; g_mb_succ1[bb] = -1
+}
+
+// Recompute exact CFG predecessor lists from current basic block successors
+pub fn mir_build_preds() {
+    let nb = g_mb_head.len()
+    var cnt: Vec[i64] = Vec.with_capacity(nb + 1)
+    var b: i64 = 0
+    while b < nb { cnt.push(0); b += 1 }
+    b = 0
+    while b < nb {
+        if g_mb_dead[b] == 0 {
+            let s0 = g_mb_succ0[b]; let s1 = g_mb_succ1[b]
+            if s0 >= 0 && g_mb_dead[s0] == 0 { cnt[s0] = cnt[s0] + 1 }
+            if s1 >= 0 && s1 != s0 && g_mb_dead[s1] == 0 { cnt[s1] = cnt[s1] + 1 }
+        }
+        b += 1
+    }
+    var tot: i64 = 0
+    b = 0
+    while b < nb {
+        g_mb_pstart[b] = tot
+        g_mb_plen[b] = 0
+        tot += cnt[b]
+        b += 1
+    }
+    g_mb_preds = Vec.with_capacity(tot + 1)
+    var k: i64 = 0
+    while k < tot { g_mb_preds.push(-1); k += 1 }
+    b = 0
+    while b < nb {
+        if g_mb_dead[b] == 0 {
+            let s0 = g_mb_succ0[b]; let s1 = g_mb_succ1[b]
+            if s0 >= 0 && g_mb_dead[s0] == 0 {
+                let pos = g_mb_pstart[s0] + g_mb_plen[s0]
+                g_mb_preds[pos] = b
+                g_mb_plen[s0] = g_mb_plen[s0] + 1
+            }
+            if s1 >= 0 && s1 != s0 && g_mb_dead[s1] == 0 {
+                let pos = g_mb_pstart[s1] + g_mb_plen[s1]
+                g_mb_preds[pos] = b
+                g_mb_plen[s1] = g_mb_plen[s1] + 1
+            }
+        }
+        b += 1
+    }
+}
+
+// ===========================================================================
+// 4. Codegen Eligibility Check (`mir_can_lower_codegen`)
+// ===========================================================================
+pub fn mir_ty_ok(ty: i64) -> i64 {
+    if ty == TY_UNKNOWN || ty == TY_UNIT || ty == TY_I64 || ty == TY_F64 || ty == TY_BOOL || ty == TY_PTR { return 1 }
+    if ty == TY_BYTES || ty == TY_VEC_I64 || ty == TY_VEC_F64 { return 1 }
+    0
+}
+
+pub fn mir_node_codegen_ok(node: i64) -> i64 {
+    if node <= 0 { return 1 }
+    let k = g_nk[node]
+    if k == NK_INT || k == NK_FLOAT || k == NK_BOOL || k == NK_IDENT || k == NK_BREAK || k == NK_CONT { return 1 }
+    if k == NK_UNARY {
+        let op = g_na[node]
+        if op == UN_REF || op == UN_MUTREF || op == UN_DEREF { return 0 }
+        return mir_node_codegen_ok(g_nb[node])
+    }
+    if k == NK_CAST {
+        let dt = g_nb[node]
+        if dt != TY_I64 && dt != TY_F64 && dt != TY_BOOL && dt != TY_PTR { return 0 }
+        return mir_node_codegen_ok(g_na[node])
+    }
+    if k == NK_BIN {
+        if mir_node_codegen_ok(g_nb[node]) == 0 { return 0 }
+        return mir_node_codegen_ok(g_nc[node])
+    }
+    if k == NK_LET {
+        let pat = g_na[node]; let ann = g_nc[node]; let init = g_nd[node]
+        if pat <= 0 || (g_nk[pat] != NK_PAT_IDENT && g_nk[pat] != NK_PAT_WILD) { return 0 }
+        let vty = if ann != 0 { ann } else if init > 0 { g_nty[init] } else { TY_I64 }
+        // Only non-droppable scalars/Ptr in locals (borrowed Bytes/Vec params are fine!)
+        if vty != TY_I64 && vty != TY_F64 && vty != TY_BOOL && vty != TY_PTR && vty != TY_UNKNOWN { return 0 }
+        if init > 0 && (g_nty[init] == TY_BYTES || g_nty[init] == TY_VEC_I64 || g_nty[init] == TY_VEC_F64) { return 0 }
+        return mir_node_codegen_ok(init)
+    }
+    if k == NK_ASSIGN {
+        let lhs = g_nb[node]; let rhs = g_nc[node]
+        if g_nk[lhs] == NK_IDENT { return mir_node_codegen_ok(rhs) }
+        if g_nk[lhs] == NK_INDEX {
+            if mir_node_codegen_ok(g_na[lhs]) == 0 || mir_node_codegen_ok(g_nb[lhs]) == 0 { return 0 }
+            return mir_node_codegen_ok(rhs)
+        }
+        return 0
+    }
+    if k == NK_INDEX {
+        let base = g_na[node]; let idx = g_nb[node]
+        let bty = g_nty[base]
+        if bty != TY_BYTES && bty != TY_VEC_I64 && bty != TY_VEC_F64 { return 0 }
+        if mir_node_codegen_ok(base) == 0 { return 0 }
+        return mir_node_codegen_ok(idx)
+    }
+    if k == NK_BLOCK {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if mir_node_codegen_ok(g_ch[co + i]) == 0 { return 0 }; i += 1 }
+        return mir_node_codegen_ok(g_na[node])
+    }
+    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_LOOP { return mir_node_codegen_ok(g_na[node]) }
+    if k == NK_BECOME {
+        let call = g_na[node]
+        if call <= 0 || g_nk[call] != NK_CALL || g_nk[g_na[call]] != NK_IDENT { return 0 }
+        if find_fn(g_na[g_na[call]], g_nb[g_na[call]]) != g_mir_cur_fn { return 0 }
+        let co = g_ch_off[call]; let cl = g_ch_len[call]
+        var i: i64 = 0
+        while i < cl { if mir_node_codegen_ok(g_ch[co + i]) == 0 { return 0 }; i += 1 }
+        return 1
+    }
+    if k == NK_IF {
+        if mir_node_codegen_ok(g_na[node]) == 0 || mir_node_codegen_ok(g_nb[node]) == 0 { return 0 }
+        return mir_node_codegen_ok(g_nc[node])
+    }
+    if k == NK_WHILE {
+        if mir_node_codegen_ok(g_na[node]) == 0 { return 0 }
+        return mir_node_codegen_ok(g_nb[node])
+    }
+    if k == NK_FOR {
+        if mir_node_codegen_ok(g_nc[node]) == 0 || mir_node_codegen_ok(g_nd[node]) == 0 { return 0 }
+        if g_ch_len[node] > 0 { return mir_node_codegen_ok(g_ch[g_ch_off[node]]) }
+        return 1
+    }
+    if k == NK_CALL {
+        let cal = g_na[node]
+        if cal <= 0 || g_nk[cal] != NK_IDENT { return 0 }
+        let fi = find_fn(g_na[cal], g_nb[cal])
+        if fi < 0 { return 0 }
+        if g_fn_tp_count[fi] != 0 || g_fn_is_lemma[fi] != 0 { return 0 }
+        if mir_ty_ok(g_fn_ret[fi]) == 0 { return 0 }
+        if g_ch_len[node] > 8 { return 0 }
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { if mir_node_codegen_ok(g_ch[co + i]) == 0 { return 0 }; i += 1 }
+        return 1
+    }
+    if k == NK_MCALL {
+        let recv = g_na[node]; let moff = g_nb[node]; let mlen = g_nc[node]
+        let cl = g_ch_len[node]; let co = g_ch_off[node]
+        if recv > 0 && g_nk[recv] == NK_IDENT && slice_eq_str(g_na[recv], g_nb[recv], "math") != 0 && slice_eq_str(moff, mlen, "sqrt") != 0 && cl == 1 {
+            return mir_node_codegen_ok(g_ch[co])
+        }
+        if recv > 0 && g_nk[recv] == NK_IDENT && slice_eq_str(g_na[recv], g_nb[recv], "mem") != 0 {
+            if (slice_eq_str(moff, mlen, "load") != 0 || slice_eq_str(moff, mlen, "load8") != 0 || slice_eq_str(moff, mlen, "load32") != 0 || slice_eq_str(moff, mlen, "load32_be") != 0) && cl == 1 {
+                return mir_node_codegen_ok(g_ch[co])
+            }
+            if (slice_eq_str(moff, mlen, "store") != 0 || slice_eq_str(moff, mlen, "store8") != 0 || slice_eq_str(moff, mlen, "store32") != 0) && cl == 2 {
+                if mir_node_codegen_ok(g_ch[co]) == 0 { return 0 }
+                return mir_node_codegen_ok(g_ch[co + 1])
+            }
+            return 0
+        }
+        let rty = g_nty[recv]
+        if (rty == TY_BYTES || rty == TY_VEC_I64 || rty == TY_VEC_F64) && cl == 0 {
+            if slice_eq_str(moff, mlen, "len") != 0 || slice_eq_str(moff, mlen, "data") != 0 {
+                return mir_node_codegen_ok(recv)
+            }
+        }
+        return 0
+    }
+    0
+}
+
+pub fn mir_can_lower_codegen(fi: i64) -> i64 {
+    if g_fn_is_test[fi] != 0 || g_fn_is_lemma[fi] != 0 || g_fn_tp_count[fi] != 0 { return 0 }
+    if mir_ty_ok(g_fn_ret[fi]) == 0 { return 0 }
+    // Keep return value strictly scalar/Ptr
+    let rt = g_fn_ret[fi]
+    if rt == TY_BYTES || rt == TY_VEC_I64 || rt == TY_VEC_F64 { return 0 }
+    let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+    if pc > 8 { return 0 }
+    var i: i64 = 0
+    while i < pc {
+        if mir_ty_ok(g_fnp_ty[ps + i]) == 0 { return 0 }
+        i += 1
+    }
+    g_mir_cur_fn = fi
+    mir_node_codegen_ok(g_fn_body[fi])
+}
+
+// ===========================================================================
+// 5. Pure-Scalar Leaf Inlining Helper inside MIR Lowering
+// ===========================================================================
+pub fn mir_is_pure_leaf_expr(node: i64) -> i64 {
+    if node <= 0 { return 1 }
+    let k = g_nk[node]
+    if k == NK_INT || k == NK_FLOAT || k == NK_BOOL || k == NK_IDENT { return 1 }
+    if k == NK_UNARY {
+        let op = g_na[node]
+        if op == UN_REF || op == UN_MUTREF || op == UN_DEREF { return 0 }
+        return mir_is_pure_leaf_expr(g_nb[node])
+    }
+    if k == NK_CAST { return mir_is_pure_leaf_expr(g_na[node]) }
+    if k == NK_BIN {
+        if g_na[node] == TK_ANDAND || g_na[node] == TK_OROR { return 0 }
+        if mir_is_pure_leaf_expr(g_nb[node]) == 0 { return 0 }
+        return mir_is_pure_leaf_expr(g_nc[node])
+    }
+    if k == NK_IF {
+        if mir_is_pure_leaf_expr(g_na[node]) == 0 || mir_is_pure_leaf_expr(g_nb[node]) == 0 { return 0 }
+        return mir_is_pure_leaf_expr(g_nc[node])
+    }
+    0
+}
+
+pub fn mir_can_inline_fn(fi: i64) -> i64 {
+    if g_mir_inline_depth >= 2 || fi == g_mir_cur_fn { return 0 }
+    if g_fn_ret[fi] != TY_I64 && g_fn_ret[fi] != TY_F64 && g_fn_ret[fi] != TY_BOOL { return 0 }
+    let pc = g_fn_pcount[fi]
+    if pc > 4 { return 0 }
+    let ps = g_fn_pstart[fi]
+    var i: i64 = 0
+    while i < pc {
+        let pt = g_fnp_ty[ps + i]
+        if pt != TY_I64 && pt != TY_F64 && pt != TY_BOOL && pt != TY_PTR { return 0 }
+        i += 1
+    }
+    let body = g_fn_body[fi]
+    if g_nk[body] != NK_BLOCK { return 0 }
+    let cl = g_ch_len[body]
+    if cl > 3 { return 0 }
+    let co = g_ch_off[body]
+    i = 0
+    while i < cl {
+        let s = g_ch[co + i]
+        if g_nk[s] == NK_LET {
+            if mir_is_pure_leaf_expr(g_nd[s]) == 0 { return 0 }
+        } else { return 0 }
+        i += 1
+    }
+    if g_na[body] <= 0 { return 0 }
+    mir_is_pure_leaf_expr(g_na[body])
+}
+
+// ===========================================================================
+// 6. AST -> Codegen-MIR Lowering
+// ===========================================================================
+pub fn mir_expr_ty(node: i64) -> i64 {
+    if node <= 0 { return TY_I64 }
+    let t = g_nty[node]
+    if t != TY_UNKNOWN { return t }
+    let k = g_nk[node]
+    if k == NK_FLOAT { return TY_F64 }
+    if k == NK_BOOL { return TY_BOOL }
+    if k == NK_IDENT {
+        let vid = mir_find_var(g_na[node], g_nb[node])
+        if vid >= 0 { return g_mvar_ty[vid] }
+        let ci = find_const(g_na[node], g_nb[node])
+        if ci >= 0 { return g_const_ty[ci] }
+        let gi = find_global(g_na[node], g_nb[node])
+        if gi >= 0 { return g_glob_ty[gi] }
+    }
+    TY_I64
+}
+
+pub fn mir_lower_expr(node: i64) -> i64 {
+    if node <= 0 {
+        let v = mir_new_vreg(TY_I64)
+        let _ = mir_emit(MO_CONST_I64, v, -1, -1, -1, 0, TY_I64)
+        return v
+    }
+    let k = g_nk[node]
+    if k == NK_INT {
+        let v = mir_new_vreg(TY_I64)
+        let _ = mir_emit(MO_CONST_I64, v, -1, -1, -1, g_na[node], TY_I64)
+        return v
+    }
+    if k == NK_BOOL {
+        let v = mir_new_vreg(TY_I64)
+        let _ = mir_emit(MO_CONST_I64, v, -1, -1, -1, g_na[node], TY_I64)
+        return v
+    }
+    if k == NK_FLOAT {
+        let v = mir_new_vreg(TY_F64)
+        let _ = mir_emit(MO_CONST_F64, v, -1, -1, -1, g_na[node], TY_F64)
+        return v
+    }
+    if k == NK_IDENT {
+        let vid = mir_find_var(g_na[node], g_nb[node])
+        if vid >= 0 {
+            let vty = g_mvar_ty[vid]
+            let v = mir_new_vreg(vty)
+            let _ = mir_emit(MO_VLOAD, v, -1, -1, -1, vid, vty)
+            return v
+        }
+        let ci = find_const(g_na[node], g_nb[node])
+        if ci >= 0 {
+            let cty = g_const_ty[ci]
+            if cty == TY_F64 {
+                let v = mir_new_vreg(TY_F64)
+                let _ = mir_emit(MO_CONST_F64, v, -1, -1, -1, g_const_val[ci], TY_F64)
+                return v
+            }
+            let v = mir_new_vreg(TY_I64)
+            let _ = mir_emit(MO_CONST_I64, v, -1, -1, -1, g_const_val[ci], TY_I64)
+            return v
+        }
+        let gi = find_global(g_na[node], g_nb[node])
+        if gi >= 0 {
+            let gty = g_glob_ty[gi]
+            let v = mir_new_vreg(gty)
+            let _ = mir_emit(MO_GLOAD, v, -1, -1, -1, gi, gty)
+            return v
+        }
+        let v = mir_new_vreg(TY_I64)
+        let _ = mir_emit(MO_CONST_I64, v, -1, -1, -1, 0, TY_I64)
+        return v
+    }
+    if k == NK_UNARY {
+        let op = g_na[node]
+        let xv = mir_lower_expr(g_nb[node])
+        let xty = g_mv_ty[xv]
+        if op == UN_NEG {
+            let mop = if xty == TY_F64 { MO_FNEG } else { MO_NEG }
+            let d = mir_new_vreg(xty)
+            let _ = mir_emit(mop, d, xv, -1, -1, 0, xty)
+            return d
+        }
+        if op == UN_NOT {
+            let d = mir_new_vreg(TY_I64)
+            let _ = mir_emit(MO_NOT, d, xv, -1, -1, 0, TY_I64)
+            return d
+        }
+        if op == UN_BITNOT {
+            let d = mir_new_vreg(TY_I64)
+            let _ = mir_emit(MO_BITNOT, d, xv, -1, -1, 0, TY_I64)
+            return d
+        }
+        return xv
+    }
+    if k == NK_CAST {
+        let xv = mir_lower_expr(g_na[node])
+        let st = g_mv_ty[xv]; let dt = g_nb[node]
+        if st != TY_F64 && dt == TY_F64 {
+            let d = mir_new_vreg(TY_F64)
+            let _ = mir_emit(MO_I2F, d, xv, -1, -1, 0, TY_F64)
+            return d
+        }
+        if st == TY_F64 && dt != TY_F64 {
+            let d = mir_new_vreg(TY_I64)
+            let _ = mir_emit(MO_F2I, d, xv, -1, -1, 0, TY_I64)
+            return d
+        }
+        return xv
+    }
+    if k == NK_BIN {
+        let op = g_na[node]
+        // Short-circuit && and || lowered to real CFG diamond!
+        if op == TK_ANDAND || op == TK_OROR {
+            let tmp_var = mir_new_var(0, 0, TY_I64, 1, -1, 0)
+            let lv = mir_lower_expr(g_nb[node])
+            let rhs_bb = mir_new_bb()
+            let done_bb = mir_new_bb()
+            let sc_val = mir_new_vreg(TY_I64)
+            let _ = mir_emit(MO_CONST_I64, sc_val, -1, -1, -1, if op == TK_ANDAND { 0 } else { 1 }, TY_I64)
+            let _ = mir_emit(MO_VSTORE, -1, sc_val, -1, -1, tmp_var, TY_I64)
+            if op == TK_ANDAND { mir_term_br(g_mir_cur_bb, lv, rhs_bb, done_bb) }
+            else { mir_term_br(g_mir_cur_bb, lv, done_bb, rhs_bb) }
+            g_mir_cur_bb = rhs_bb
+            let rv = mir_lower_expr(g_nc[node])
+            let z = mir_new_vreg(TY_I64)
+            let _ = mir_emit(MO_CONST_I64, z, -1, -1, -1, 0, TY_I64)
+            let bval = mir_new_vreg(TY_I64)
+            let _ = mir_emit(MO_NE, bval, rv, z, -1, 0, TY_I64)
+            let _ = mir_emit(MO_VSTORE, -1, bval, -1, -1, tmp_var, TY_I64)
+            mir_term_jmp(g_mir_cur_bb, done_bb)
+            g_mir_cur_bb = done_bb
+            let out = mir_new_vreg(TY_I64)
+            let _ = mir_emit(MO_VLOAD, out, -1, -1, -1, tmp_var, TY_I64)
+            return out
+        }
+        let lv = mir_lower_expr(g_nb[node])
+        let rv = mir_lower_expr(g_nc[node])
+        let is_f = if g_mv_ty[lv] == TY_F64 || g_mv_ty[rv] == TY_F64 { 1 } else { 0 }
+        if is_f != 0 {
+            var mop = MO_FADD
+            var dty = TY_F64
+            if op == TK_PLUS { mop = MO_FADD }
+            else if op == TK_MINUS { mop = MO_FSUB }
+            else if op == TK_STAR { mop = MO_FMUL }
+            else if op == TK_SLASH { mop = MO_FDIV }
+            else if op == TK_EQEQ { mop = MO_FEQ; dty = TY_I64 }
+            else if op == TK_NEQ { mop = MO_FNE; dty = TY_I64 }
+            else if op == TK_LT { mop = MO_FLT; dty = TY_I64 }
+            else if op == TK_LE { mop = MO_FLE; dty = TY_I64 }
+            else if op == TK_GT { mop = MO_FGT; dty = TY_I64 }
+            else if op == TK_GE { mop = MO_FGE; dty = TY_I64 }
+            let d = mir_new_vreg(dty)
+            let _ = mir_emit(mop, d, lv, rv, -1, 0, dty)
+            return d
+        }
+        var mop = MO_ADD
+        if op == TK_PLUS { mop = MO_ADD }
+        else if op == TK_MINUS { mop = MO_SUB }
+        else if op == TK_STAR { mop = MO_MUL }
+        else if op == TK_SLASH { mop = MO_SDIV }
+        else if op == TK_PCT { mop = MO_SREM }
+        else if op == TK_AMP { mop = MO_AND }
+        else if op == TK_PIPE { mop = MO_OR }
+        else if op == TK_CARET { mop = MO_XOR }
+        else if op == TK_SHL { mop = MO_SHL }
+        else if op == TK_SHR { mop = MO_SHR }
+        else if op == TK_EQEQ { mop = MO_EQ }
+        else if op == TK_NEQ { mop = MO_NE }
+        else if op == TK_LT { mop = MO_LT }
+        else if op == TK_LE { mop = MO_LE }
+        else if op == TK_GT { mop = MO_GT }
+        else if op == TK_GE { mop = MO_GE }
+        let d = mir_new_vreg(TY_I64)
+        let _ = mir_emit(mop, d, lv, rv, -1, 0, TY_I64)
+        return d
+    }
+    if k == NK_INDEX {
+        let base_n = g_na[node]; let idx_n = g_nb[node]
+        let bty = g_nty[base_n]
+        let bv = mir_lower_expr(base_n)
+        let iv = mir_lower_expr(idx_n)
+        // Explicit bounds-check MIR op unless statically proved elided by Octagon!
+        if (g_nflags[node] & PF_BOUNDS_ELIDED) == 0 {
+            let _ = mir_emit(MO_BOUNDS_CHK, -1, bv, iv, -1, 0, TY_UNIT)
+        }
+        // Explicit MO_VEC_DATA load so GVN & LICM automatically hoist data pointer out of loops!
+        let dp = mir_new_vreg(TY_PTR)
+        let _ = mir_emit(MO_VEC_DATA, dp, bv, -1, -1, 0, TY_PTR)
+        if bty == TY_BYTES {
+            let d = mir_new_vreg(TY_I64)
+            let _ = mir_emit(MO_IDX_LOAD8, d, dp, iv, -1, 0, TY_I64)
+            return d
+        }
+        if bty == TY_VEC_F64 {
+            let d = mir_new_vreg(TY_F64)
+            let _ = mir_emit(MO_IDX_LOADF64, d, dp, iv, -1, 0, TY_F64)
+            return d
+        }
+        let d = mir_new_vreg(TY_I64)
+        let _ = mir_emit(MO_IDX_LOAD64, d, dp, iv, -1, 0, TY_I64)
+        return d
+    }
+    if k == NK_MCALL {
+        let recv = g_na[node]; let moff = g_nb[node]; let mlen = g_nc[node]
+        let co = g_ch_off[node]
+        if recv > 0 && g_nk[recv] == NK_IDENT && slice_eq_str(g_na[recv], g_nb[recv], "math") != 0 && slice_eq_str(moff, mlen, "sqrt") != 0 {
+            let av = mir_lower_expr(g_ch[co])
+            let d = mir_new_vreg(TY_F64)
+            let _ = mir_emit(MO_FSQRT, d, av, -1, -1, 0, TY_F64)
+            return d
+        }
+        if recv > 0 && g_nk[recv] == NK_IDENT && slice_eq_str(g_na[recv], g_nb[recv], "mem") != 0 {
+            let pv = mir_lower_expr(g_ch[co])
+            if slice_eq_str(moff, mlen, "load") != 0 {
+                let d = mir_new_vreg(TY_I64); let _ = mir_emit(MO_LOAD64, d, pv, -1, -1, 0, TY_I64); return d
+            }
+            if slice_eq_str(moff, mlen, "load32") != 0 {
+                let d = mir_new_vreg(TY_I64); g_mv_u32[d] = 1
+                let _ = mir_emit(MO_LOAD32, d, pv, -1, -1, 0, TY_I64); return d
+            }
+            if slice_eq_str(moff, mlen, "load32_be") != 0 {
+                let d = mir_new_vreg(TY_I64); g_mv_u32[d] = 1
+                let _ = mir_emit(MO_LOAD32_BE, d, pv, -1, -1, 0, TY_I64); return d
+            }
+            if slice_eq_str(moff, mlen, "load8") != 0 {
+                let d = mir_new_vreg(TY_I64); g_mv_u32[d] = 1
+                let _ = mir_emit(MO_LOAD8, d, pv, -1, -1, 0, TY_I64); return d
+            }
+            let vv = mir_lower_expr(g_ch[co + 1])
+            if slice_eq_str(moff, mlen, "store") != 0 { let _ = mir_emit(MO_STORE64, -1, pv, vv, -1, 0, TY_UNIT) }
+            else if slice_eq_str(moff, mlen, "store32") != 0 { let _ = mir_emit(MO_STORE32, -1, pv, vv, -1, 0, TY_UNIT) }
+            else if slice_eq_str(moff, mlen, "store8") != 0 { let _ = mir_emit(MO_STORE8, -1, pv, vv, -1, 0, TY_UNIT) }
+            let z = mir_new_vreg(TY_I64); let _ = mir_emit(MO_CONST_I64, z, -1, -1, -1, 0, TY_I64); return z
+        }
+        let bv = mir_lower_expr(recv)
+        if slice_eq_str(moff, mlen, "len") != 0 {
+            let d = mir_new_vreg(TY_I64); let _ = mir_emit(MO_VEC_LEN, d, bv, -1, -1, 0, TY_I64); return d
+        }
+        if slice_eq_str(moff, mlen, "data") != 0 {
+            let d = mir_new_vreg(TY_PTR); let _ = mir_emit(MO_VEC_DATA, d, bv, -1, -1, 0, TY_PTR); return d
+        }
+    }
+    if k == NK_CALL {
+        let cal = g_na[node]
+        let fi = find_fn(g_na[cal], g_nb[cal])
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var avs: Vec[i64] = Vec.with_capacity(cl + 1)
+        var i: i64 = 0
+        while i < cl { avs.push(mir_lower_expr(g_ch[co + i])); i += 1 }
+        // Generic pure-scalar leaf function inlining directly in MIR (feeds SSA SCCP+GVN+LICM+RegAlloc!)
+        if fi >= 0 && mir_can_inline_fn(fi) != 0 {
+            let saved_depth = g_mir_scope_depth
+            g_mir_scope_depth += 1
+            g_mir_inline_depth += 1
+            let ps = g_fn_pstart[fi]
+            i = 0
+            while i < cl {
+                let vid = mir_new_var(g_fnp_off[ps + i], g_fnp_len[ps + i], g_fnp_ty[ps + i], 0, -1, 0)
+                let _ = mir_emit(MO_VSTORE, -1, avs[i], -1, -1, vid, g_fnp_ty[ps + i])
+                i += 1
+            }
+            let body = g_fn_body[fi]
+            let bco = g_ch_off[body]; let bcl = g_ch_len[body]
+            i = 0
+            while i < bcl { mir_lower_stmt(g_ch[bco + i]); i += 1 }
+            let res = mir_lower_expr(g_na[body])
+            mir_pop_scope(saved_depth)
+            g_mir_scope_depth = saved_depth
+            g_mir_inline_depth -= 1
+            return res
+        }
+        g_mir_is_leaf = 0
+        let astart = g_mc_args.len()
+        i = 0
+        while i < cl { g_mc_args.push(avs[i]); i += 1 }
+        let rty = if fi >= 0 && g_fn_ret[fi] == TY_F64 { TY_F64 } else { TY_I64 }
+        let d = mir_new_vreg(rty)
+        let _ = mir_emit(MO_CALL, d, astart, cl, -1, fi, rty)
+        return d
+    }
+    if k == NK_IF {
+        let rty = mir_expr_ty(node)
+        let res_var = if rty != TY_UNIT { mir_new_var(0, 0, rty, 1, -1, 0) } else { -1 }
+        let cond_v = mir_lower_expr(g_na[node])
+        let then_bb = mir_new_bb()
+        let else_bb = mir_new_bb()
+        let merge_bb = mir_new_bb()
+        if g_nc[node] > 0 {
+            mir_term_br(g_mir_cur_bb, cond_v, then_bb, else_bb)
+        } else {
+            mir_term_br(g_mir_cur_bb, cond_v, then_bb, merge_bb)
+        }
+        g_mir_cur_bb = then_bb
+        let tv = mir_lower_expr(g_nb[node])
+        if res_var >= 0 && g_mb_term[g_mir_cur_bb] == MT_NONE {
+            let _ = mir_emit(MO_VSTORE, -1, tv, -1, -1, res_var, rty)
+        }
+        mir_term_jmp(g_mir_cur_bb, merge_bb)
+        if g_nc[node] > 0 {
+            g_mir_cur_bb = else_bb
+            let ev = mir_lower_expr(g_nc[node])
+            if res_var >= 0 && g_mb_term[g_mir_cur_bb] == MT_NONE {
+                let _ = mir_emit(MO_VSTORE, -1, ev, -1, -1, res_var, rty)
+            }
+            mir_term_jmp(g_mir_cur_bb, merge_bb)
+        } else {
+            g_mb_dead[else_bb] = 1
+        }
+        g_mir_cur_bb = merge_bb
+        if res_var >= 0 {
+            let out = mir_new_vreg(rty)
+            let _ = mir_emit(MO_VLOAD, out, -1, -1, -1, res_var, rty)
+            return out
+        }
+        let z = mir_new_vreg(TY_I64); let _ = mir_emit(MO_CONST_I64, z, -1, -1, -1, 0, TY_I64); return z
+    }
+    if k == NK_BLOCK {
+        let saved = g_mir_scope_depth
+        g_mir_scope_depth += 1
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            if g_mb_term[g_mir_cur_bb] != MT_NONE { break }
+            mir_lower_stmt(g_ch[co + i])
+            i += 1
+        }
+        var out: i64 = -1
+        if g_mb_term[g_mir_cur_bb] == MT_NONE && g_na[node] > 0 {
+            out = mir_lower_expr(g_na[node])
+        } else {
+            out = mir_new_vreg(TY_I64)
+            if g_mb_term[g_mir_cur_bb] == MT_NONE {
+                let _ = mir_emit(MO_CONST_I64, out, -1, -1, -1, 0, TY_I64)
+            }
+        }
+        mir_pop_scope(saved)
+        g_mir_scope_depth = saved
+        return out
+    }
+    if k == NK_WHILE || k == NK_FOR || k == NK_LOOP || k == NK_ASSIGN || k == NK_RETURN || k == NK_BREAK || k == NK_CONT || k == NK_BECOME {
+        mir_lower_stmt(node)
+        let z = mir_new_vreg(TY_I64)
+        if g_mb_term[g_mir_cur_bb] == MT_NONE { let _ = mir_emit(MO_CONST_I64, z, -1, -1, -1, 0, TY_I64) }
+        return z
+    }
+    let z = mir_new_vreg(TY_I64)
+    let _ = mir_emit(MO_CONST_I64, z, -1, -1, -1, 0, TY_I64)
+    z
+}
+
+pub fn mir_lower_stmt(node: i64) {
+    if node <= 0 || g_mb_term[g_mir_cur_bb] != MT_NONE { return }
+    let k = g_nk[node]
+    if k == NK_LET {
+        let pat = g_na[node]; let is_mut = g_nb[node]; let ann = g_nc[node]; let init = g_nd[node]
+        let iv = mir_lower_expr(init)
+        let vty = if ann != 0 { ann } else { g_mv_ty[iv] }
+        if pat > 0 && g_nk[pat] == NK_PAT_IDENT {
+            let vid = mir_new_var(g_na[pat], g_nb[pat], vty, is_mut, -1, g_nspan[node])
+            let _ = mir_emit(MO_VSTORE, -1, iv, -1, -1, vid, vty)
+        }
+        return
+    }
+    if k == NK_EXPR_STMT {
+        let _ = mir_lower_expr(g_na[node])
+        return
+    }
+    if k == NK_ASSIGN {
+        let op = g_na[node]; let lhs = g_nb[node]; let rhs = g_nc[node]
+        let rv = mir_lower_expr(rhs)
+        if g_nk[lhs] == NK_IDENT {
+            let vid = mir_find_var(g_na[lhs], g_nb[lhs])
+            if vid >= 0 {
+                let vty = g_mvar_ty[vid]
+                var val = rv
+                if op != TK_EQ {
+                    let cur = mir_new_vreg(vty)
+                    let _ = mir_emit(MO_VLOAD, cur, -1, -1, -1, vid, vty)
+                    val = mir_new_vreg(vty)
+                    var mop = if vty == TY_F64 { MO_FADD } else { MO_ADD }
+                    if op == TK_MINUSEQ { mop = if vty == TY_F64 { MO_FSUB } else { MO_SUB } }
+                    else if op == TK_STAREQ { mop = if vty == TY_F64 { MO_FMUL } else { MO_MUL } }
+                    else if op == TK_SLASHEQ { mop = if vty == TY_F64 { MO_FDIV } else { MO_SDIV } }
+                    else if op == TK_PCTEQ { mop = MO_SREM }
+                    else if op == TK_AMPEQ { mop = MO_AND }
+                    else if op == TK_PIPEEQ { mop = MO_OR }
+                    else if op == TK_CARETEQ { mop = MO_XOR }
+                    else if op == TK_SHLEQ { mop = MO_SHL }
+                    else if op == TK_SHREQ { mop = MO_SHR }
+                    let _ = mir_emit(mop, val, cur, rv, -1, 0, vty)
+                }
+                let _ = mir_emit(MO_VSTORE, -1, val, -1, -1, vid, vty)
+                return
+            }
+            let gi = find_global(g_na[lhs], g_nb[lhs])
+            if gi >= 0 {
+                let gty = g_glob_ty[gi]
+                var val = rv
+                if op != TK_EQ {
+                    let cur = mir_new_vreg(gty)
+                    let _ = mir_emit(MO_GLOAD, cur, -1, -1, -1, gi, gty)
+                    val = mir_new_vreg(gty)
+                    var mop = if gty == TY_F64 { MO_FADD } else { MO_ADD }
+                    if op == TK_MINUSEQ { mop = if gty == TY_F64 { MO_FSUB } else { MO_SUB } }
+                    else if op == TK_STAREQ { mop = if gty == TY_F64 { MO_FMUL } else { MO_MUL } }
+                    else if op == TK_SLASHEQ { mop = if gty == TY_F64 { MO_FDIV } else { MO_SDIV } }
+                    let _ = mir_emit(mop, val, cur, rv, -1, 0, gty)
+                }
+                let _ = mir_emit(MO_GSTORE, -1, val, -1, -1, gi, gty)
+                return
+            }
+            return
+        }
+        if g_nk[lhs] == NK_INDEX {
+            let base_n = g_na[lhs]; let idx_n = g_nb[lhs]
+            let bty = g_nty[base_n]
+            let bv = mir_lower_expr(base_n)
+            let iv = mir_lower_expr(idx_n)
+            if (g_nflags[lhs] & PF_BOUNDS_ELIDED) == 0 {
+                let _ = mir_emit(MO_BOUNDS_CHK, -1, bv, iv, -1, 0, TY_UNIT)
+            }
+            let dp = mir_new_vreg(TY_PTR)
+            let _ = mir_emit(MO_VEC_DATA, dp, bv, -1, -1, 0, TY_PTR)
+            var val = rv
+            if op != TK_EQ {
+                let ety = if bty == TY_VEC_F64 { TY_F64 } else { TY_I64 }
+                let cur = mir_new_vreg(ety)
+                let lop = if bty == TY_BYTES { MO_IDX_LOAD8 } else if bty == TY_VEC_F64 { MO_IDX_LOADF64 } else { MO_IDX_LOAD64 }
+                let _ = mir_emit(lop, cur, dp, iv, -1, 0, ety)
+                val = mir_new_vreg(ety)
+                var mop = if ety == TY_F64 { MO_FADD } else { MO_ADD }
+                if op == TK_MINUSEQ { mop = if ety == TY_F64 { MO_FSUB } else { MO_SUB } }
+                else if op == TK_STAREQ { mop = if ety == TY_F64 { MO_FMUL } else { MO_MUL } }
+                else if op == TK_SLASHEQ { mop = if ety == TY_F64 { MO_FDIV } else { MO_SDIV } }
+                let _ = mir_emit(mop, val, cur, rv, -1, 0, ety)
+            }
+            let sop = if bty == TY_BYTES { MO_IDX_STORE8 } else if bty == TY_VEC_F64 { MO_IDX_STOREF64 } else { MO_IDX_STORE64 }
+            let _ = mir_emit(sop, -1, dp, iv, val, 0, TY_UNIT)
+            return
+        }
+        return
+    }
+    if k == NK_RETURN {
+        if g_na[node] > 0 {
+            let rv = mir_lower_expr(g_na[node])
+            mir_term_ret(g_mir_cur_bb, rv)
+        } else {
+            mir_term_ret(g_mir_cur_bb, -1)
+        }
+        return
+    }
+    if k == NK_BECOME {
+        let call = g_na[node]
+        let co = g_ch_off[call]; let cl = g_ch_len[call]
+        var avs: Vec[i64] = Vec.with_capacity(cl + 1)
+        var i: i64 = 0
+        while i < cl { avs.push(mir_lower_expr(g_ch[co + i])); i += 1 }
+        // Store evaluated tail-call args into parameter var slots 0..cl-1 and jump to bb1!
+        // Cytron mem2reg automatically turns `become` into a zero-overhead SSA natural loop!
+        i = 0
+        while i < cl {
+            let _ = mir_emit(MO_VSTORE, -1, avs[i], -1, -1, i, g_mvar_ty[i])
+            i += 1
+        }
+        mir_term_jmp(g_mir_cur_bb, 1)
+        return
+    }
+    if k == NK_BREAK {
+        if g_mir_brk_bb.len() > 0 { mir_term_jmp(g_mir_cur_bb, g_mir_brk_bb[g_mir_brk_bb.len() - 1]) }
+        return
+    }
+    if k == NK_CONT {
+        if g_mir_cont_bb.len() > 0 { mir_term_jmp(g_mir_cur_bb, g_mir_cont_bb[g_mir_cont_bb.len() - 1]) }
+        return
+    }
+    if k == NK_WHILE {
+        let hdr_bb = mir_new_bb()
+        let body_bb = mir_new_bb()
+        let exit_bb = mir_new_bb()
+        mir_term_jmp(g_mir_cur_bb, hdr_bb)
+        g_mir_cur_bb = hdr_bb
+        let cv = mir_lower_expr(g_na[node])
+        mir_term_br(g_mir_cur_bb, cv, body_bb, exit_bb)
+        g_mir_brk_bb.push(exit_bb); g_mir_cont_bb.push(hdr_bb)
+        g_mir_cur_bb = body_bb
+        let _ = mir_lower_expr(g_nb[node])
+        mir_term_jmp(g_mir_cur_bb, hdr_bb)
+        let _ = g_mir_brk_bb.pop(); let _ = g_mir_cont_bb.pop()
+        g_mir_cur_bb = exit_bb
+        return
+    }
+    if k == NK_LOOP {
+        let body_bb = mir_new_bb()
+        let exit_bb = mir_new_bb()
+        mir_term_jmp(g_mir_cur_bb, body_bb)
+        g_mir_brk_bb.push(exit_bb); g_mir_cont_bb.push(body_bb)
+        g_mir_cur_bb = body_bb
+        let _ = mir_lower_expr(g_na[node])
+        mir_term_jmp(g_mir_cur_bb, body_bb)
+        let _ = g_mir_brk_bb.pop(); let _ = g_mir_cont_bb.pop()
+        g_mir_cur_bb = exit_bb
+        return
+    }
+    if k == NK_FOR {
+        let saved = g_mir_scope_depth
+        g_mir_scope_depth += 1
+        let sv = mir_lower_expr(g_nc[node])
+        let ev = mir_lower_expr(g_nd[node])
+        let iv_id = mir_new_var(g_na[node], g_nb[node], TY_I64, 1, -1, g_nspan[node])
+        let ev_id = mir_new_var(0, 0, TY_I64, 0, -1, 0)
+        let _ = mir_emit(MO_VSTORE, -1, sv, -1, -1, iv_id, TY_I64)
+        let _ = mir_emit(MO_VSTORE, -1, ev, -1, -1, ev_id, TY_I64)
+
+        let hdr_bb = mir_new_bb()
+        let body_bb = mir_new_bb()
+        let step_bb = mir_new_bb()
+        let exit_bb = mir_new_bb()
+        mir_term_jmp(g_mir_cur_bb, hdr_bb)
+
+        g_mir_cur_bb = hdr_bb
+        let cur_i = mir_new_vreg(TY_I64); let _ = mir_emit(MO_VLOAD, cur_i, -1, -1, -1, iv_id, TY_I64)
+        let cur_e = mir_new_vreg(TY_I64); let _ = mir_emit(MO_VLOAD, cur_e, -1, -1, -1, ev_id, TY_I64)
+        let cmp = mir_new_vreg(TY_I64)
+        let _ = mir_emit(if g_ne[node] != 0 { MO_LE } else { MO_LT }, cmp, cur_i, cur_e, -1, 0, TY_I64)
+        mir_term_br(hdr_bb, cmp, body_bb, exit_bb)
+
+        g_mir_brk_bb.push(exit_bb); g_mir_cont_bb.push(step_bb)
+        g_mir_cur_bb = body_bb
+        if g_ch_len[node] > 0 { let _ = mir_lower_expr(g_ch[g_ch_off[node]]) }
+        mir_term_jmp(g_mir_cur_bb, step_bb)
+        let _ = g_mir_brk_bb.pop(); let _ = g_mir_cont_bb.pop()
+
+        g_mir_cur_bb = step_bb
+        let si = mir_new_vreg(TY_I64); let _ = mir_emit(MO_VLOAD, si, -1, -1, -1, iv_id, TY_I64)
+        let one = mir_new_vreg(TY_I64); let _ = mir_emit(MO_CONST_I64, one, -1, -1, -1, 1, TY_I64)
+        let nxt = mir_new_vreg(TY_I64); let _ = mir_emit(MO_ADD, nxt, si, one, -1, 0, TY_I64)
+        let _ = mir_emit(MO_VSTORE, -1, nxt, -1, -1, iv_id, TY_I64)
+        mir_term_jmp(step_bb, hdr_bb)
+
+        mir_pop_scope(saved)
+        g_mir_scope_depth = saved
+        g_mir_cur_bb = exit_bb
+        return
+    }
+    let _ = mir_lower_expr(node)
+}
+
+pub fn mir_lower_fn_codegen(fi: i64) {
+    mir_reset()
+    g_mir_cur_fn = fi
+    let entry_bb = mir_new_bb() // bb 0: parameter setup / preheader
+    let body_bb = mir_new_bb()  // bb 1: body entry (target of MO_TAILCALL!)
+    g_mir_cur_bb = entry_bb
+
+    let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+    var p: i64 = 0
+    while p < pc {
+        let pty = g_fnp_ty[ps + p]
+        let pv = mir_new_vreg(pty)
+        let _ = mir_emit(MO_PARAM, pv, -1, -1, -1, p, pty)
+        let vid = mir_new_var(g_fnp_off[ps + p], g_fnp_len[ps + p], pty, 1, p, 0)
+        let _ = mir_emit(MO_VSTORE, -1, pv, -1, -1, vid, pty)
+        p += 1
+    }
+    mir_term_jmp(entry_bb, body_bb)
+
+    g_mir_cur_bb = body_bb
+    let body = g_fn_body[fi]
+    // Generic tail-position self-recursion conversion (`if cond { self_call(args...) }` -> SSA loop back to bb1!)
+    var tail_if: i64 = -1
+    if g_fn_ret[fi] == TY_UNIT && g_nk[body] == NK_BLOCK && g_na[body] == 0 && g_ch_len[body] > 0 {
+        let last_st = g_ch[g_ch_off[body] + g_ch_len[body] - 1]
+        if g_nk[last_st] == NK_EXPR_STMT {
+            let e = g_na[last_st]
+            if g_nk[e] == NK_IF && g_nc[e] <= 0 {
+                let tb = g_nb[e]
+                var inner: i64 = tb
+                if g_nk[tb] == NK_BLOCK && g_ch_len[tb] == 1 && g_na[tb] == 0 {
+                    let s0 = g_ch[g_ch_off[tb]]
+                    inner = if g_nk[s0] == NK_EXPR_STMT { g_na[s0] } else { s0 }
+                } else if g_nk[tb] == NK_BLOCK && g_ch_len[tb] == 0 && g_na[tb] > 0 {
+                    inner = g_na[tb]
+                }
+                if inner > 0 && g_nk[inner] == NK_CALL && g_nk[g_na[inner]] == NK_IDENT {
+                    if find_fn(g_na[g_na[inner]], g_nb[g_na[inner]]) == fi && g_ch_len[inner] == pc {
+                        tail_if = e
+                    }
+                }
+            }
+        }
+    }
+    if tail_if > 0 {
+        let co = g_ch_off[body]; let cl = g_ch_len[body]
+        var si: i64 = 0
+        while si < cl - 1 {
+            if g_mb_term[g_mir_cur_bb] != MT_NONE { break }
+            mir_lower_stmt(g_ch[co + si])
+            si += 1
+        }
+        if g_mb_term[g_mir_cur_bb] == MT_NONE {
+            let cv = mir_lower_expr(g_na[tail_if])
+            let t_bb = mir_new_bb(); let exit_bb = mir_new_bb()
+            mir_term_br(g_mir_cur_bb, cv, t_bb, exit_bb)
+            g_mir_cur_bb = t_bb
+            let tb = g_nb[tail_if]
+            var inner = tb
+            if g_nk[tb] == NK_BLOCK && g_ch_len[tb] == 1 && g_na[tb] == 0 {
+                let s0 = g_ch[g_ch_off[tb]]; inner = if g_nk[s0] == NK_EXPR_STMT { g_na[s0] } else { s0 }
+            } else if g_nk[tb] == NK_BLOCK && g_ch_len[tb] == 0 && g_na[tb] > 0 {
+                inner = g_na[tb]
+            }
+            let aco = g_ch_off[inner]
+            var avs: Vec[i64] = Vec.with_capacity(pc + 1)
+            var ai: i64 = 0
+            while ai < pc { avs.push(mir_lower_expr(g_ch[aco + ai])); ai += 1 }
+            ai = 0
+            while ai < pc { let _ = mir_emit(MO_VSTORE, -1, avs[ai], -1, -1, ai, g_mvar_ty[ai]); ai += 1 }
+            mir_term_jmp(g_mir_cur_bb, 1)
+            g_mir_cur_bb = exit_bb
+            mir_term_ret(exit_bb, -1)
+        }
+    } else {
+        let res = mir_lower_expr(body)
+        if g_mb_term[g_mir_cur_bb] == MT_NONE {
+            if g_fn_ret[fi] == TY_UNIT { mir_term_ret(g_mir_cur_bb, -1) }
+            else { mir_term_ret(g_mir_cur_bb, res) }
+        }
+    }
+    mir_build_preds()
+}
+
+// ===========================================================================
+// 7. Universal Borrow-CFG Lowering (Works on 100% of Aether Functions!)
+// ===========================================================================
+pub fn mir_b_field_hash(off: i64, len: i64) -> i64 {
+    if len <= 0 { return 0 }
+    var h = slice_hash(off, len)
+    if h == 0 { h = 1 }
+    h
+}
+
+pub fn mir_b_lower_expr(node: i64) {
+    if node <= 0 || g_mb_term[g_mir_cur_bb] != MT_NONE { return }
+    let k = g_nk[node]
+    if k == NK_IDENT {
+        let vid = mir_find_var(g_na[node], g_nb[node])
+        if vid >= 0 { let _ = mir_emit(MO_B_USE, -1, g_nspan[node], 0, -1, vid, TY_UNIT) }
+        return
+    }
+    if k == NK_FIELD {
+        let base = g_na[node]
+        if base > 0 && g_nk[base] == NK_IDENT {
+            let vid = mir_find_var(g_na[base], g_nb[base])
+            if vid >= 0 {
+                let fh = mir_b_field_hash(g_nb[node], g_nc[node])
+                let _ = mir_emit(MO_B_USE, -1, g_nspan[node], fh, -1, vid, TY_UNIT)
+                return
+            }
+        }
+        mir_b_lower_expr(base)
+        return
+    }
+    if k == NK_TAKE {
+        let inner = g_na[node]
+        if inner > 0 && g_nk[inner] == NK_IDENT {
+            let vid = mir_find_var(g_na[inner], g_nb[inner])
+            if vid >= 0 { let _ = mir_emit(MO_B_MOVE, -1, g_nspan[node], 0, -1, vid, TY_UNIT) }
+        } else {
+            mir_b_lower_expr(inner)
+        }
+        return
+    }
+    if k == NK_UNARY {
+        let op = g_na[node]; let sub = g_nb[node]
+        if op == UN_REF || op == UN_MUTREF {
+            var svid: i64 = -1
+            var fh: i64 = 0
+            if sub > 0 && g_nk[sub] == NK_IDENT {
+                svid = mir_find_var(g_na[sub], g_nb[sub])
+            } else if sub > 0 && g_nk[sub] == NK_FIELD && g_nk[g_na[sub]] == NK_IDENT {
+                svid = mir_find_var(g_na[g_na[sub]], g_nb[g_na[sub]])
+                fh = mir_b_field_hash(g_nb[sub], g_nc[sub])
+            }
+            if svid >= 0 {
+                let mop = if op == UN_MUTREF { MO_B_BORROW_MUT } else { MO_B_BORROW_IMM }
+                let _ = mir_emit(mop, -1, -1, g_nspan[node], fh, svid, TY_UNIT)
+                return
+            }
+        }
+        mir_b_lower_expr(sub)
+        return
+    }
+    if k == NK_LET {
+        let pat = g_na[node]; let is_mut = g_nb[node]; let init = g_nd[node]
+        if pat <= 0 || g_nk[pat] != NK_PAT_IDENT {
+            mir_b_lower_expr(init)
+            return
+        }
+        let vid = mir_new_var(g_na[pat], g_nb[pat], g_nc[node], is_mut, -1, g_nspan[node])
+        // Detect `let r = &x` / `let r = &mut x` / `let r = &mut s.f` so `r`'s NLL lifetime tracks `x`!
+        if init > 0 && g_nk[init] == NK_UNARY && (g_na[init] == UN_REF || g_na[init] == UN_MUTREF) {
+            let sub = g_nb[init]
+            var svid: i64 = -1; var fh: i64 = 0
+            if sub > 0 && g_nk[sub] == NK_IDENT { svid = mir_find_var(g_na[sub], g_nb[sub]) }
+            else if sub > 0 && g_nk[sub] == NK_FIELD && g_nk[g_na[sub]] == NK_IDENT {
+                svid = mir_find_var(g_na[g_na[sub]], g_nb[g_na[sub]])
+                fh = mir_b_field_hash(g_nb[sub], g_nc[sub])
+            }
+            let _ = mir_emit(MO_B_DEF, -1, is_mut, g_nspan[node], -1, vid, TY_UNIT)
+            if svid >= 0 {
+                let mop = if g_na[init] == UN_MUTREF { MO_B_BORROW_MUT } else { MO_B_BORROW_IMM }
+                let _ = mir_emit(mop, -1, vid, g_nspan[init], fh, svid, TY_UNIT)
+            } else {
+                mir_b_lower_expr(init)
+            }
+            return
+        }
+        mir_b_lower_expr(init)
+        let _ = mir_emit(MO_B_DEF, -1, is_mut, g_nspan[node], -1, vid, TY_UNIT)
+        return
+    }
+    if k == NK_ASSIGN {
+        let op = g_na[node]; let lhs = g_nb[node]; let rhs = g_nc[node]
+        mir_b_lower_expr(rhs)
+        if g_nk[lhs] == NK_IDENT {
+            let vid = mir_find_var(g_na[lhs], g_nb[lhs])
+            if vid >= 0 {
+                if op == TK_EQ {
+                    let _ = mir_emit(MO_B_REINIT, -1, g_nspan[node], 0, -1, vid, TY_UNIT)
+                } else {
+                    let _ = mir_emit(MO_B_USE, -1, g_nspan[node], 0, -1, vid, TY_UNIT)
+                }
+                let _ = mir_emit(MO_B_ASSIGN, -1, g_nspan[node], 0, -1, vid, TY_UNIT)
+            }
+        } else if g_nk[lhs] == NK_FIELD && g_nk[g_na[lhs]] == NK_IDENT {
+            let vid = mir_find_var(g_na[g_na[lhs]], g_nb[g_na[lhs]])
+            if vid >= 0 {
+                let fh = mir_b_field_hash(g_nb[lhs], g_nc[lhs])
+                let _ = mir_emit(MO_B_ASSIGN, -1, g_nspan[node], fh, -1, vid, TY_UNIT)
+            }
+        } else {
+            mir_b_lower_expr(lhs)
+        }
+        return
+    }
+    if k == NK_BLOCK {
+        let saved = g_mir_scope_depth
+        g_mir_scope_depth += 1
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            if g_mb_term[g_mir_cur_bb] != MT_NONE { break }
+            mir_b_lower_expr(g_ch[co + i])
+            i += 1
+        }
+        if g_mb_term[g_mir_cur_bb] == MT_NONE && g_na[node] > 0 { mir_b_lower_expr(g_na[node]) }
+        mir_pop_scope(saved)
+        g_mir_scope_depth = saved
+        return
+    }
+    if k == NK_IF {
+        mir_b_lower_expr(g_na[node])
+        let cond_v = mir_new_vreg(TY_I64)
+        let then_bb = mir_new_bb()
+        let else_bb = mir_new_bb()
+        let merge_bb = mir_new_bb()
+        if g_nc[node] > 0 { mir_term_br(g_mir_cur_bb, cond_v, then_bb, else_bb) }
+        else { mir_term_br(g_mir_cur_bb, cond_v, then_bb, merge_bb) }
+        g_mir_cur_bb = then_bb
+        mir_b_lower_expr(g_nb[node])
+        mir_term_jmp(g_mir_cur_bb, merge_bb)
+        if g_nc[node] > 0 {
+            g_mir_cur_bb = else_bb
+            mir_b_lower_expr(g_nc[node])
+            mir_term_jmp(g_mir_cur_bb, merge_bb)
+        } else {
+            g_mb_dead[else_bb] = 1
+        }
+        g_mir_cur_bb = merge_bb
+        return
+    }
+    if k == NK_WHILE {
+        let hdr_bb = mir_new_bb()
+        let body_bb = mir_new_bb()
+        let exit_bb = mir_new_bb()
+        mir_term_jmp(g_mir_cur_bb, hdr_bb)
+        g_mir_cur_bb = hdr_bb
+        mir_b_lower_expr(g_na[node])
+        let cv = mir_new_vreg(TY_I64)
+        mir_term_br(g_mir_cur_bb, cv, body_bb, exit_bb)
+        g_mir_brk_bb.push(exit_bb); g_mir_cont_bb.push(hdr_bb)
+        g_mir_cur_bb = body_bb
+        mir_b_lower_expr(g_nb[node])
+        mir_term_jmp(g_mir_cur_bb, hdr_bb)
+        let _ = g_mir_brk_bb.pop(); let _ = g_mir_cont_bb.pop()
+        g_mir_cur_bb = exit_bb
+        return
+    }
+    if k == NK_LOOP {
+        let body_bb = mir_new_bb()
+        let exit_bb = mir_new_bb()
+        mir_term_jmp(g_mir_cur_bb, body_bb)
+        g_mir_brk_bb.push(exit_bb); g_mir_cont_bb.push(body_bb)
+        g_mir_cur_bb = body_bb
+        mir_b_lower_expr(g_na[node])
+        mir_term_jmp(g_mir_cur_bb, body_bb)
+        let _ = g_mir_brk_bb.pop(); let _ = g_mir_cont_bb.pop()
+        g_mir_cur_bb = exit_bb
+        return
+    }
+    if k == NK_FOR {
+        mir_b_lower_expr(g_nc[node]); mir_b_lower_expr(g_nd[node])
+        let saved = g_mir_scope_depth; g_mir_scope_depth += 1
+        let iv = mir_new_var(g_na[node], g_nb[node], TY_I64, 0, -1, g_nspan[node])
+        let _ = mir_emit(MO_B_DEF, -1, 0, g_nspan[node], -1, iv, TY_UNIT)
+        let hdr_bb = mir_new_bb(); let body_bb = mir_new_bb(); let exit_bb = mir_new_bb()
+        mir_term_jmp(g_mir_cur_bb, hdr_bb)
+        let cv = mir_new_vreg(TY_I64)
+        mir_term_br(hdr_bb, cv, body_bb, exit_bb)
+        g_mir_brk_bb.push(exit_bb); g_mir_cont_bb.push(hdr_bb)
+        g_mir_cur_bb = body_bb
+        if g_ch_len[node] > 0 { mir_b_lower_expr(g_ch[g_ch_off[node]]) }
+        mir_term_jmp(g_mir_cur_bb, hdr_bb)
+        let _ = g_mir_brk_bb.pop(); let _ = g_mir_cont_bb.pop()
+        mir_pop_scope(saved); g_mir_scope_depth = saved
+        g_mir_cur_bb = exit_bb
+        return
+    }
+    if k == NK_RETURN {
+        if g_na[node] > 0 { mir_b_lower_expr(g_na[node]) }
+        mir_term_ret(g_mir_cur_bb, -1)
+        return
+    }
+    if k == NK_BREAK {
+        if g_mir_brk_bb.len() > 0 { mir_term_jmp(g_mir_cur_bb, g_mir_brk_bb[g_mir_brk_bb.len() - 1]) }
+        return
+    }
+    if k == NK_CONT {
+        if g_mir_cont_bb.len() > 0 { mir_term_jmp(g_mir_cur_bb, g_mir_cont_bb[g_mir_cont_bb.len() - 1]) }
+        return
+    }
+    if k == NK_EXPR_STMT || k == NK_BECOME || k == NK_CAST || k == NK_TRY || k == NK_RESUME || k == NK_DEFER || k == NK_TUP_IDX || k == NK_STAGE {
+        mir_b_lower_expr(g_na[node]); return
+    }
+    if k == NK_BIN {
+        mir_b_lower_expr(g_nb[node]); mir_b_lower_expr(g_nc[node]); return
+    }
+    if k == NK_INDEX || k == NK_ASSERT {
+        mir_b_lower_expr(g_na[node]); mir_b_lower_expr(g_nb[node]); return
+    }
+    if k == NK_CALL || k == NK_MCALL || k == NK_PERFORM || k == NK_TUPLE || k == NK_ARRAY || k == NK_FSTR {
+        if k == NK_CALL || k == NK_MCALL { mir_b_lower_expr(g_na[node]) }
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl { mir_b_lower_expr(g_ch[co + i]); i += 1 }
+        return
+    }
+    if k == NK_STRUCT_LIT {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i + 2 < cl { mir_b_lower_expr(g_ch[co + i + 2]); i += 3 }
+        return
+    }
+    if k == NK_ENUM_LIT {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        if g_ne[node] != 0 {
+            var i: i64 = 0
+            while i + 2 < cl { mir_b_lower_expr(g_ch[co + i + 2]); i += 3 }
+        } else {
+            var i: i64 = 0
+            while i < cl { mir_b_lower_expr(g_ch[co + i]); i += 1 }
+        }
+        return
+    }
+    if k == NK_MATCH {
+        mir_b_lower_expr(g_na[node])
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        let merge_bb = mir_new_bb()
+        var cur_disp = g_mir_cur_bb
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            let arm_bb = mir_new_bb()
+            let nxt_bb = if i + 1 < cl { mir_new_bb() } else { merge_bb }
+            let cv = mir_new_vreg(TY_I64)
+            mir_term_br(cur_disp, cv, arm_bb, nxt_bb)
+            g_mir_cur_bb = arm_bb
+            mir_b_lower_expr(g_nb[arm]); mir_b_lower_expr(g_nc[arm])
+            mir_term_jmp(g_mir_cur_bb, merge_bb)
+            cur_disp = nxt_bb
+            i += 1
+        }
+        g_mir_cur_bb = merge_bb
+        return
+    }
+    if k == NK_HANDLE {
+        mir_b_lower_expr(g_na[node])
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            mir_b_lower_expr(g_ne[arm])
+            i += 1
+        }
+        return
+    }
+    if k == NK_SELECT {
+        let co = g_ch_off[node]; let cl = g_ch_len[node]
+        var i: i64 = 0
+        while i < cl {
+            let arm = g_ch[co + i]
+            if g_na[arm] == 3 { mir_b_lower_expr(g_nb[arm]) }
+            if g_nd[arm] > 0 { mir_b_lower_expr(g_nd[arm]) }
+            mir_b_lower_expr(g_ne[arm])
+            i += 1
+        }
+        return
+    }
+}
+
+pub fn mir_lower_fn_borrow(fi: i64) {
+    mir_reset()
+    g_mir_cur_fn = fi
+    let entry_bb = mir_new_bb()
+    g_mir_cur_bb = entry_bb
+    let ps = g_fn_pstart[fi]; let pc = g_fn_pcount[fi]
+    var p: i64 = 0
+    while p < pc {
+        let vid = mir_new_var(g_fnp_off[ps + p], g_fnp_len[ps + p], g_fnp_ty[ps + p], 1, p, 0)
+        let _ = mir_emit(MO_B_DEF, -1, 1, 0, -1, vid, TY_UNIT)
+        p += 1
+    }
+    mir_b_lower_expr(g_fn_body[fi])
+    if g_mb_term[g_mir_cur_bb] == MT_NONE { mir_term_ret(g_mir_cur_bb, -1) }
+    mir_build_preds()
+}
+
+// ===========================================================================
+// 8. Human-Readable MIR/SSA Dumper (`aether inspect --mir` / `--ssa`)
+// ===========================================================================
+pub fn mir_op_name(op: i64) -> str {
+    if op == MO_PARAM { return "param" }
+    if op == MO_CONST_I64 { return "const.i64" }
+    if op == MO_CONST_F64 { return "const.f64" }
+    if op == MO_COPY { return "copy" }
+    if op == MO_PHI { return "phi" }
+    if op == MO_VLOAD { return "vload" }
+    if op == MO_VSTORE { return "vstore" }
+    if op == MO_ADD { return "add" }
+    if op == MO_SUB { return "sub" }
+    if op == MO_MUL { return "mul" }
+    if op == MO_SDIV { return "sdiv" }
+    if op == MO_SREM { return "srem" }
+    if op == MO_AND { return "and" }
+    if op == MO_OR { return "or" }
+    if op == MO_XOR { return "xor" }
+    if op == MO_SHL { return "shl" }
+    if op == MO_SHR { return "shr" }
+    if op == MO_NEG { return "neg" }
+    if op == MO_NOT { return "not" }
+    if op == MO_BITNOT { return "bitnot" }
+    if op == MO_MASK32 { return "mask32" }
+    if op == MO_ROR32 { return "ror32" }
+    if op == MO_ADD_IMM { return "add.imm" }
+    if op == MO_SHL_IMM { return "shl.imm" }
+    if op == MO_SHR_IMM { return "shr.imm" }
+    if op == MO_USHR_IMM { return "ushr.imm" }
+    if op == MO_FADD { return "fadd" }
+    if op == MO_FSUB { return "fsub" }
+    if op == MO_FMUL { return "fmul" }
+    if op == MO_FDIV { return "fdiv" }
+    if op == MO_FNEG { return "fneg" }
+    if op == MO_FSQRT { return "fsqrt" }
+    if op == MO_I2F { return "i2f" }
+    if op == MO_F2I { return "f2i" }
+    if op == MO_EQ { return "eq" }
+    if op == MO_NE { return "ne" }
+    if op == MO_LT { return "lt" }
+    if op == MO_LE { return "le" }
+    if op == MO_GT { return "gt" }
+    if op == MO_GE { return "ge" }
+    if op == MO_FEQ { return "feq" }
+    if op == MO_FNE { return "fne" }
+    if op == MO_FLT { return "flt" }
+    if op == MO_FLE { return "fle" }
+    if op == MO_FGT { return "fgt" }
+    if op == MO_FGE { return "fge" }
+    if op == MO_LOAD64 { return "load64" }
+    if op == MO_LOAD32 { return "load32" }
+    if op == MO_LOAD32_BE { return "load32_be" }
+    if op == MO_LOAD8 { return "load8" }
+    if op == MO_STORE64 { return "store64" }
+    if op == MO_STORE32 { return "store32" }
+    if op == MO_STORE8 { return "store8" }
+    if op == MO_GLOAD { return "gload" }
+    if op == MO_GSTORE { return "gstore" }
+    if op == MO_VEC_DATA { return "vec.data" }
+    if op == MO_VEC_LEN { return "vec.len" }
+    if op == MO_BOUNDS_CHK { return "bounds.chk" }
+    if op == MO_IDX_LOAD8 { return "idx.load8" }
+    if op == MO_IDX_STORE8 { return "idx.store8" }
+    if op == MO_IDX_LOAD64 { return "idx.load64" }
+    if op == MO_IDX_STORE64 { return "idx.store64" }
+    if op == MO_IDX_LOADF64 { return "idx.loadf64" }
+    if op == MO_IDX_STOREF64 { return "idx.storef64" }
+    if op == MO_CALL { return "call" }
+    if op == MO_TAILCALL { return "tailcall" }
+    if op == MO_SELECT { return "select" }
+    "nop"
+}
+
+pub fn mir_dump_fn(fi: i64, tag: str) {
+    print("; === "); print(tag); print(" fn ")
+    var fnb = Bytes.with_capacity(64)
+    var ni: i64 = 0
+    while ni < g_fn_len[fi] { fnb.push(g_sbuf[g_fn_off[fi] + ni]); ni += 1 }
+    sys.stdout_write_bytes(fnb)
+    print(" (blocks="); print(g_mb_head.len()); print(", vregs="); print(g_mv_ty.len())
+    print(", leaf="); print(g_mir_is_leaf); println(") ===")
+    var b: i64 = 0
+    while b < g_mb_head.len() {
+        if g_mb_dead[b] == 0 {
+            print("bb"); print(b); print(":  ; idom=bb"); print(g_mb_idom[b])
+            print(" depth="); print(g_mb_depth[b]); print(" preds=[")
+            var pi: i64 = 0
+            while pi < g_mb_plen[b] {
+                if pi > 0 { print(",") }
+                print("bb"); print(g_mb_preds[g_mb_pstart[b] + pi])
+                pi += 1
+            }
+            println("]")
+            var id = g_mb_head[b]
+            while id >= 0 {
+                let op = g_mi_op[id]
+                print("  ")
+                if g_mi_dst[id] >= 0 { print("v"); print(g_mi_dst[id]); print(" = ") }
+                print(mir_op_name(op))
+                if op == MO_PHI {
+                    print(" [")
+                    var k: i64 = 0
+                    while k < g_mi_a2[id] {
+                        if k > 0 { print(", ") }
+                        print("bb"); print(g_mp_bb[g_mi_a1[id] + k]); print(":v"); print(g_mp_val[g_mi_a1[id] + k])
+                        k += 1
+                    }
+                    print("]")
+                } else if op == MO_CONST_I64 || op == MO_CONST_F64 || op == MO_PARAM || op == MO_VLOAD || op == MO_GLOAD {
+                    print(" "); print(g_mi_val[id])
+                } else if op == MO_VSTORE || op == MO_GSTORE {
+                    print(" "); print(g_mi_val[id]); print(", v"); print(g_mi_a1[id])
+                } else if op == MO_ROR32 || op == MO_ADD_IMM || op == MO_SHL_IMM || op == MO_SHR_IMM || op == MO_USHR_IMM {
+                    print(" v"); print(g_mi_a1[id]); print(", "); print(g_mi_val[id])
+                } else if op == MO_CALL || op == MO_TAILCALL {
+                    print(" fn#"); print(g_mi_val[id]); print("(")
+                    var k: i64 = 0
+                    while k < g_mi_a2[id] {
+                        if k > 0 { print(", ") }
+                        print("v"); print(g_mc_args[g_mi_a1[id] + k])
+                        k += 1
+                    }
+                    print(")")
+                } else {
+                    if g_mi_a1[id] >= 0 { print(" v"); print(g_mi_a1[id]) }
+                    if g_mi_a2[id] >= 0 { print(", v"); print(g_mi_a2[id]) }
+                    if g_mi_a3[id] >= 0 { print(", v"); print(g_mi_a3[id]) }
+                }
+                println("")
+                id = g_mi_next[id]
+            }
+            print("  ")
+            let t = g_mb_term[b]
+            if t == MT_JMP { print("jmp bb"); println(g_mb_succ0[b]) }
+            else if t == MT_BR { print("br v"); print(g_mb_tval[b]); print(", bb"); print(g_mb_succ0[b]); print(", bb"); println(g_mb_succ1[b]) }
+            else if t == MT_RET { print("ret v"); println(g_mb_tval[b]) }
+            else if t == MT_RET_VOID { println("ret void") }
+            else { println("trap") }
+        }
+        b += 1
+    }
+}

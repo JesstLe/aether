@@ -503,7 +503,7 @@ pub fn sc_push_file_obj(mut out: Bytes, idx: i64) {
 pub fn scope_build_overview_json(reqs_served: i64) -> Bytes {
     let n = g_f_rel_off.len()
     var out = Bytes.with_capacity(4096)
-    http_push_str(out, "{\"engine\":\"Aether 1.4.1 (Pure Native x86_64+Win32-MT)\",\"root\":")
+    http_push_str(out, "{\"engine\":\"Aether 2.0.0 (Pure Native SSA+RegAlloc+Win32-MT)\",\"root\":")
     json_push_escaped(out, g_sc_root, 0, g_sc_root.len())
     http_push_str(out, ",\"cpus\":"); http_push_i64(out, sys.cpu_count())
     http_push_str(out, ",\"scan_us\":"); http_push_i64(out, g_sc_scan_us)

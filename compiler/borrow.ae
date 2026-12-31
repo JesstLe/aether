@@ -1,0 +1,343 @@
+// compiler/borrow.ae — True CFG Dataflow Ownership & Non-Lexical Lifetimes (NLL) Borrow Checker
+// 100% Pure Aether — ZERO Rust, ZERO C, ZERO LLVM!
+// Operates directly on the explicit MIR Control-Flow Graph (compiler/mir.ae + dominators from compiler/ssa.ae):
+//   1. Exact Backward Liveness Dataflow (live_in[BB] / live_out[BB] + per-inst backward sweep)
+//      -> Computes true Non-Lexical Lifetime (NLL) kill points for every borrow binding `let r = &x` / `&mut x`!
+//      -> ACCEPTS `let r = &x; let v = *r; x = 20; v` (dead borrow released before mutation!)
+//      -> REJECTS `let r = &x; x = 20; *r` (E0304: live borrow across mutation!)
+//   2. Exact Forward Fixed-Point Move / Maybe-Moved Analysis across CFG diamonds & loop back-edges:
+//      -> Lattice: 0=UNREACHED, 1=LIVE, 2=MOVED, 3=MAYBE_MOVED
+//      -> REJECTS `if cond { take x }; use(x)` (E0301: possibly-moved across branch!)
+//      -> ACCEPTS `if cond { take x; return }; use(x)` (diverging branch pruned!)
+//      -> REJECTS `while cond { take x }` (E0301: moved on previous loop iteration!)
+//      -> ACCEPTS `while cond { take x; x = new_val }` (re-initialized before back-edge!)
+//   3. Field-Level Split Borrow Disjointness (`&mut s.a` + `&mut s.b` allowed; overlapping `&mut` -> E0303)!
+
+use common
+use mir
+use ssa
+
+// Lattice states for CFG Move Analysis
+const MV_UNINIT: i64 = 0
+const MV_LIVE: i64   = 1
+const MV_MOVED: i64  = 2
+const MV_MAYBE: i64  = 3
+
+pub fn borrow_mv_join(a: i64, b: i64) -> i64 {
+    if a == MV_UNINIT { return b }
+    if b == MV_UNINIT { return a }
+    if a == b { return a }
+    MV_MAYBE
+}
+
+pub fn borrow_fields_overlap(fh1: i64, fh2: i64) -> i64 {
+    if fh1 == 0 || fh2 == 0 { return 1 }
+    if fh1 == fh2 { return 1 }
+    0
+}
+
+pub fn borrow_check_fn(fi: i64) {
+    mir_lower_fn_borrow(fi)
+    ssa_compute_doms()
+    let nb = g_mb_head.len()
+    let nv = g_mvar_off.len()
+    if nb == 0 || nv == 0 { return }
+
+    // -----------------------------------------------------------------------
+    // Step 1: Collect borrow bindings (`ref_var -> (target_var, is_mut, field_hash)`)
+    // -----------------------------------------------------------------------
+    var b_ref: Vec[i64] = Vec.new()
+    var b_tgt: Vec[i64] = Vec.new()
+    var b_mut: Vec[i64] = Vec.new()
+    var b_fh: Vec[i64]  = Vec.new()
+    var b_def_inst: Vec[i64] = Vec.new()
+
+    var ri: i64 = 0
+    while ri < g_mb_rpo_ord.len() {
+        let bb = g_mb_rpo_ord[ri]
+        var id = g_mb_head[bb]
+        while id >= 0 {
+            let op = g_mi_op[id]
+            if (op == MO_B_BORROW_IMM || op == MO_B_BORROW_MUT) && g_mi_a1[id] >= 0 {
+                b_ref.push(g_mi_a1[id])
+                b_tgt.push(g_mi_val[id])
+                b_mut.push(if op == MO_B_BORROW_MUT { 1 } else { 0 })
+                b_fh.push(g_mi_a3[id])
+                b_def_inst.push(id)
+            }
+            id = g_mi_next[id]
+        }
+        ri += 1
+    }
+    let nbor = b_ref.len()
+
+    // -----------------------------------------------------------------------
+    // Step 2: Exact Backward CFG Liveness for all borrow-holding variables `b_ref`!
+    // (Matrix size: nb * nbor — tiny & exact!)
+    // -----------------------------------------------------------------------
+    var live_in: Vec[i64]  = Vec.with_capacity(nb * nbor + 1)
+    var live_out: Vec[i64] = Vec.with_capacity(nb * nbor + 1)
+    var blk_use: Vec[i64]  = Vec.with_capacity(nb * nbor + 1)
+    var blk_def: Vec[i64]  = Vec.with_capacity(nb * nbor + 1)
+    var k: i64 = 0
+    while k < nb * nbor {
+        live_in.push(0); live_out.push(0); blk_use.push(0); blk_def.push(0); k += 1
+    }
+
+    if nbor > 0 {
+        // Map var_id -> borrow index (fast lookup!)
+        var var_to_bi: Vec[i64] = Vec.with_capacity(nv + 1)
+        var v: i64 = 0; while v < nv { var_to_bi.push(-1); v += 1 }
+        var bi: i64 = 0; while bi < nbor { var_to_bi[b_ref[bi]] = bi; bi += 1 }
+
+        // Compute per-block GEN (upward-exposed use) and KILL (def) sets
+        ri = 0
+        while ri < g_mb_rpo_ord.len() {
+            let bb = g_mb_rpo_ord[ri]
+            let base = bb * nbor
+            var id = g_mb_head[bb]
+            while id >= 0 {
+                let op = g_mi_op[id]
+                if op == MO_B_USE || op == MO_B_MOVE {
+                    let vid = g_mi_val[id]
+                    if vid >= 0 && vid < nv {
+                        let idx = var_to_bi[vid]
+                        if idx >= 0 && blk_def[base + idx] == 0 { blk_use[base + idx] = 1 }
+                    }
+                } else if op == MO_B_DEF || op == MO_B_REINIT {
+                    let vid = g_mi_val[id]
+                    if vid >= 0 && vid < nv {
+                        let idx = var_to_bi[vid]
+                        if idx >= 0 { blk_def[base + idx] = 1 }
+                    }
+                }
+                id = g_mi_next[id]
+            }
+            ri += 1
+        }
+
+        // Backward fixed-point iteration until convergence
+        var lchg: i64 = 1
+        var lrounds: i64 = 0
+        while lchg != 0 && lrounds < 128 {
+            lchg = 0; lrounds += 1
+            var rj = g_mb_rpo_ord.len() - 1
+            while rj >= 0 {
+                let bb = g_mb_rpo_ord[rj]
+                let base = bb * nbor
+                let s0 = g_mb_succ0[bb]; let s1 = g_mb_succ1[bb]
+                bi = 0
+                while bi < nbor {
+                    var lo: i64 = 0
+                    if s0 >= 0 && g_mb_dead[s0] == 0 && live_in[s0 * nbor + bi] != 0 { lo = 1 }
+                    if s1 >= 0 && g_mb_dead[s1] == 0 && live_in[s1 * nbor + bi] != 0 { lo = 1 }
+                    let li = if blk_use[base + bi] != 0 || (lo != 0 && blk_def[base + bi] == 0) { 1 } else { 0 }
+                    if live_out[base + bi] != lo { live_out[base + bi] = lo; lchg = 1 }
+                    if live_in[base + bi] != li { live_in[base + bi] = li; lchg = 1 }
+                    bi += 1
+                }
+                rj -= 1
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 3: Exact Forward Fixed-Point Move / Maybe-Moved Analysis across CFG & Loops!
+    // -----------------------------------------------------------------------
+    var mv_in: Vec[i64]  = Vec.with_capacity(nb * nv + 1)
+    var mv_out: Vec[i64] = Vec.with_capacity(nb * nv + 1)
+    k = 0; while k < nb * nv { mv_in.push(MV_UNINIT); mv_out.push(MV_UNINIT); k += 1 }
+
+    var mchg: i64 = 1
+    var mrounds: i64 = 0
+    var cur_mv: Vec[i64] = Vec.with_capacity(nv + 1)
+    var v: i64 = 0; while v < nv { cur_mv.push(MV_UNINIT); v += 1 }
+
+    while mchg != 0 && mrounds < 128 {
+        mchg = 0; mrounds += 1
+        ri = 0
+        while ri < g_mb_rpo_ord.len() {
+            let bb = g_mb_rpo_ord[ri]
+            let base = bb * nv
+            // Meet (join) incoming move states from all reachable predecessors
+            v = 0
+            while v < nv {
+                var st = MV_UNINIT
+                let ps = g_mb_pstart[bb]; let pl = g_mb_plen[bb]
+                var pi: i64 = 0
+                while pi < pl {
+                    let p = g_mb_preds[ps + pi]
+                    st = borrow_mv_join(st, mv_out[p * nv + v])
+                    pi += 1
+                }
+                mv_in[base + v] = st
+                cur_mv[v] = st
+                v += 1
+            }
+            // Transfer function across instructions in bb
+            var id = g_mb_head[bb]
+            while id >= 0 {
+                let op = g_mi_op[id]; let vid = g_mi_val[id]
+                if vid >= 0 && vid < nv {
+                    if op == MO_B_DEF || op == MO_B_REINIT { cur_mv[vid] = MV_LIVE }
+                    else if op == MO_B_MOVE { cur_mv[vid] = MV_MOVED }
+                }
+                id = g_mi_next[id]
+            }
+            v = 0
+            while v < nv {
+                if mv_out[base + v] != cur_mv[v] { mv_out[base + v] = cur_mv[v]; mchg = 1 }
+                v += 1
+            }
+            ri += 1
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 4: Emit Precise Diagnostics (E0301 Move + E0303/E0304 True NLL Borrow!)
+    // -----------------------------------------------------------------------
+    var var_to_bi2: Vec[i64] = Vec.with_capacity(nv + 1)
+    v = 0; while v < nv { var_to_bi2.push(-1); v += 1 }
+    var bi: i64 = 0; while bi < nbor { var_to_bi2[b_ref[bi]] = bi; bi += 1 }
+
+    var reported_mv: Vec[i64] = Vec.with_capacity(nv + 1)
+    v = 0; while v < nv { reported_mv.push(0); v += 1 }
+
+    ri = 0
+    while ri < g_mb_rpo_ord.len() {
+        let bb = g_mb_rpo_ord[ri]
+        let mv_base = bb * nv
+        v = 0; while v < nv { cur_mv[v] = mv_in[mv_base + v]; v += 1 }
+
+        // Collect instructions of bb into local vector to compute exact per-inst NLL borrow liveness!
+        var insts: Vec[i64] = Vec.new()
+        var id = g_mb_head[bb]
+        while id >= 0 { insts.push(id); id = g_mi_next[id] }
+        let ni = insts.len()
+
+        // Backward sweep within `bb`: live_after[idx * nbor + bi] = 1 iff borrow `bi` is STILL USED after inst `idx`!
+        var live_after: Vec[i64] = Vec.with_capacity(ni * nbor + 1)
+        if nbor > 0 && ni > 0 {
+            k = 0; while k < ni * nbor { live_after.push(0); k += 1 }
+            var cur_l: Vec[i64] = Vec.with_capacity(nbor + 1)
+            bi = 0; while bi < nbor { cur_l.push(live_out[bb * nbor + bi]); bi += 1 }
+            var idx = ni - 1
+            while idx >= 0 {
+                bi = 0; while bi < nbor { live_after[idx * nbor + bi] = cur_l[bi]; bi += 1 }
+                let iid = insts[idx]; let op = g_mi_op[iid]
+                if op == MO_B_USE || op == MO_B_MOVE {
+                    let vid = g_mi_val[iid]
+                    if vid >= 0 && vid < nv && var_to_bi2[vid] >= 0 { cur_l[var_to_bi2[vid]] = 1 }
+                } else if op == MO_B_DEF || op == MO_B_REINIT {
+                    let vid = g_mi_val[iid]
+                    if vid >= 0 && vid < nv && var_to_bi2[vid] >= 0 { cur_l[var_to_bi2[vid]] = 0 }
+                }
+                idx -= 1
+            }
+        }
+
+        // Forward verification pass through `bb` using exact NLL liveness + exact CFG move state!
+        var active_bor: Vec[i64] = Vec.with_capacity(nbor + 1)
+        bi = 0
+        while bi < nbor {
+            // A borrow created in a dominating predecessor is active at bb entry iff live_in[bb, bi] == 1!
+            active_bor.push(if live_in[bb * nbor + bi] != 0 { 1 } else { 0 })
+            bi += 1
+        }
+
+        var idx: i64 = 0
+        while idx < ni {
+            let iid = insts[idx]
+            let op = g_mi_op[iid]
+            let vid = g_mi_val[iid]
+
+            // Expire any borrow whose binding `b_ref[bi]` is DEAD after previous instruction (TRUE NLL!)
+            if nbor > 0 {
+                bi = 0
+                while bi < nbor {
+                    if active_bor[bi] != 0 {
+                        // Still alive only if used at THIS instruction OR live_after this instruction!
+                        let used_here = if (op == MO_B_USE || op == MO_B_MOVE) && vid == b_ref[bi] { 1 } else { 0 }
+                        if used_here == 0 && live_after[idx * nbor + bi] == 0 {
+                            active_bor[bi] = 0
+                        }
+                    }
+                    bi += 1
+                }
+            }
+
+            // 1. Check use-after-move (exact CFG path-sensitive + loop back-edge!)
+            if (op == MO_B_USE || op == MO_B_MOVE || op == MO_B_BORROW_IMM || op == MO_B_BORROW_MUT) && vid >= 0 && vid < nv {
+                let st = cur_mv[vid]
+                if st == MV_MOVED && reported_mv[vid] == 0 {
+                    reported_mv[vid] = 1
+                    let sp = if op == MO_B_BORROW_IMM || op == MO_B_BORROW_MUT { g_mi_a2[iid] } else { g_mi_a1[iid] }
+                    emit_diag("E0301", "use of moved value (CFG dataflow: value already moved via `take`)", sp, g_mvar_off[vid], g_mvar_len[vid], 0, 0)
+                } else if st == MV_MAYBE && reported_mv[vid] == 0 {
+                    reported_mv[vid] = 1
+                    let sp = if op == MO_B_BORROW_IMM || op == MO_B_BORROW_MUT { g_mi_a2[iid] } else { g_mi_a1[iid] }
+                    emit_diag("E0301", "use of possibly-moved value (moved in branch or previous loop iteration)", sp, g_mvar_off[vid], g_mvar_len[vid], 0, 0)
+                }
+            }
+
+            // 2. Check mutation or move while actively borrowed (TRUE NLL + field-split!)
+            if (op == MO_B_ASSIGN || op == MO_B_MOVE) && vid >= 0 && vid < nv && nbor > 0 {
+                let afh = if op == MO_B_ASSIGN { g_mi_a2[iid] } else { 0 }
+                bi = 0
+                while bi < nbor {
+                    if active_bor[bi] != 0 && b_tgt[bi] == vid && borrow_fields_overlap(afh, b_fh[bi]) != 0 {
+                        let msg = if op == MO_B_MOVE { "cannot move value via `take` while an active NLL borrow exists" }
+                                  else { "cannot mutate variable while an active NLL borrow exists" }
+                        emit_diag("E0304", msg, g_mi_a1[iid], g_mvar_off[vid], g_mvar_len[vid], 0, 0)
+                        break
+                    }
+                    bi += 1
+                }
+            }
+
+            // 3. Check XOR aliasing conflict on new borrow (`&x` vs `&mut x`, field-split aware!)
+            if (op == MO_B_BORROW_IMM || op == MO_B_BORROW_MUT) && vid >= 0 && vid < nv {
+                let want_mut = if op == MO_B_BORROW_MUT { 1 } else { 0 }
+                let bfh = g_mi_a3[iid]
+                if nbor > 0 {
+                    bi = 0
+                    while bi < nbor {
+                        if active_bor[bi] != 0 && b_tgt[bi] == vid && borrow_fields_overlap(bfh, b_fh[bi]) != 0 {
+                            if want_mut != 0 || b_mut[bi] != 0 {
+                                let msg = if want_mut != 0 { "cannot borrow mutably because variable is already borrowed (NLL conflict)" }
+                                          else { "cannot borrow immutably because variable is already mutably borrowed (NLL conflict)" }
+                                emit_diag("E0303", msg, g_mi_a2[iid], g_mvar_off[vid], g_mvar_len[vid], 0, 0)
+                                break
+                            }
+                        }
+                        bi += 1
+                    }
+                    // Activate this borrow if bound to a ref var that has future uses!
+                    let rvar = g_mi_a1[iid]
+                    if rvar >= 0 && var_to_bi2[rvar] >= 0 {
+                        let my_bi = var_to_bi2[rvar]
+                        if live_after[idx * nbor + my_bi] != 0 { active_bor[my_bi] = 1 }
+                    }
+                }
+            }
+
+            // 4. Advance move state
+            if vid >= 0 && vid < nv {
+                if op == MO_B_DEF || op == MO_B_REINIT { cur_mv[vid] = MV_LIVE }
+                else if op == MO_B_MOVE { cur_mv[vid] = MV_MOVED }
+            }
+            idx += 1
+        }
+        ri += 1
+    }
+}
+
+pub fn run_cfg_borrow_checker() {
+    var fi: i64 = 0
+    while fi < g_fn_nodes.len() {
+        if g_fn_tp_count[fi] == 0 && g_fn_is_lemma[fi] == 0 {
+            borrow_check_fn(fi)
+        }
+        fi += 1
+    }
+}

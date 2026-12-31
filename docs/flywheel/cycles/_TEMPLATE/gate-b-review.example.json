@@ -1,0 +1,47 @@
+{
+  "schema_version": "2.0.0",
+  "gate": "B",
+  "cycle_id": "gen-{{GEN}}-{{VERSION}}",
+  "round": 1,
+  "reviewer_provider": "codex",
+  "reviewer_model": "gpt-6.3-astra",
+  "reasoning_effort": "xhigh",
+  "checkout_root": "{{CHECKOUT_ROOT}}",
+  "base_sha": "{{BASE_SHA}}",
+  "candidate_sha": "<40-hex clean committed HEAD>",
+  "design_sha256": "<64-hex SHA-256 of 01-design-neon.md>",
+  "evidence_sha256": "<64-hex SHA-256 of evidence/evidence-pack.json>",
+  "stage3_sha256": "<64-hex SHA-256 of candidate Stage-3 binary>",
+  "gate_a_round": 1,
+  "gate_a_record_sha256": "<64-hex SHA-256 of reviews/gate-a-round-1.json>",
+  "verdict": "CHANGES_REQUESTED",
+  "promotion_cleared": false,
+  "legality_verified": false,
+  "holdouts_verified": false,
+  "executive_summary": "<Concise adversarial audit summary>",
+  "scorecard": {
+    "compiler_rigor": 6.0,
+    "soundness_safety": 6.0,
+    "generalization_performance": 6.0,
+    "architecture_maintainability": 5.5,
+    "verification_bootstrap": 6.5,
+    "claim_honesty_spec": 6.5
+  },
+  "blockers": [
+    {
+      "id": "GB-R1-B1",
+      "severity": "Blocker",
+      "summary": "<Concrete soundness/miscompile/anti-gaming bug>",
+      "location": "compiler/ssa.ae:880",
+      "status": "OPEN"
+    }
+  ],
+  "majors": [],
+  "minors": [],
+  "suggestions": [],
+  "prior_finding_closures": [],
+  "independent_probes": [
+    "<Concrete counterexample or read-only check Astra inspected/ran>"
+  ],
+  "next_cycle_recommendation": "<Top priority target for Gen-{{NEXT_GEN}}>"
+}

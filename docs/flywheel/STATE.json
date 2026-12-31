@@ -1,0 +1,102 @@
+{
+  "schema_version": "2.0.0",
+  "project": "Aether",
+  "workflow": "neon-astra-flywheel",
+  "agents": {
+    "architect_implementer": {
+      "name": "Neon",
+      "providerInstanceId": "antigravity",
+      "model": "gemini-4-neon",
+      "options": {
+        "thought_level": "xhigh"
+      }
+    },
+    "reviewer_gatekeeper": {
+      "name": "Astra",
+      "providerInstanceId": "codex",
+      "model": "gpt-6.3-astra",
+      "options": {
+        "reasoningEffort": "xhigh"
+      }
+    }
+  },
+  "baseline": {
+    "promoted_version": "v2.0.0",
+    "promoted_commit": "81a6dcea31cbb380eba10ff12c936c6a72363b1c",
+    "pushed_to_origin": true,
+    "stage3_sha256": "5CFCD92050C5DB35C9B9FFB9E7D565EF0B411CDA2B621B526BD21C9584DCD724",
+    "audit_passed": "55/55",
+    "canonical_six_axis_baseline": {
+      "compiler_rigor": 5.5,
+      "soundness_safety": 5.5,
+      "generalization_performance": 6.0,
+      "architecture_maintainability": 5.0,
+      "verification_bootstrap": 6.0,
+      "claim_honesty_spec": 5.5,
+      "composite_average": 5.58,
+      "anchored_to": "v1.4.1 external critique + forensic audit (session 9fd123f0)"
+    }
+  },
+  "external_active_work": null,
+  "active_cycle": null,
+  "completed_cycles": [
+    {
+      "gen": 0,
+      "version": "v1.0.0",
+      "commit": "e8ff054",
+      "stage3_sha256": "0E15A2AA14DD67EE9EC21F61E4050B0673893B7EC12A114B7033201F1849DB75",
+      "sha256_complete": true,
+      "astra_reviewed": false
+    },
+    {
+      "gen": 1,
+      "version": "v1.1.0",
+      "commit": "06bc822",
+      "stage3_sha256": null,
+      "stage3_sha256_display": "A4C6D7D7...EBD670C0",
+      "sha256_complete": false,
+      "historical_note": "Full 64-hex digest was truncated in HISTORY.md prior to workflow schema v2.",
+      "astra_reviewed": false
+    },
+    {
+      "gen": 2,
+      "version": "v1.2.0",
+      "commit": "dfded66",
+      "stage3_sha256": "BF640D30F1DCFAA430D61CA73D23166BDBDA7CDF0D6BF86FAEB73AE90E7C4F55",
+      "sha256_complete": true,
+      "astra_reviewed": false
+    },
+    {
+      "gen": 3,
+      "version": "v1.3.0",
+      "commit": "444f98c",
+      "stage3_sha256": "B564675B38EA82EB8404E48BC7E19CF528758D1CDBDBCAC4FEA468DFEA183D93",
+      "sha256_complete": true,
+      "astra_reviewed": false
+    },
+    {
+      "gen": 4,
+      "version": "v1.4.0",
+      "commit": "d426d22",
+      "stage3_sha256": "07796212ED15492D1DD82E386E1716C6D599A58F6394B2267EAF38C8F14CF4F8",
+      "sha256_complete": true,
+      "astra_reviewed": false
+    },
+    {
+      "gen": 5,
+      "version": "v1.4.1",
+      "commit": "d8b27de",
+      "stage3_sha256": "B19E35F7CFA0D6104331CC5331D3947003EB1A0D0E3AEEC113B60D0175AEDA05",
+      "sha256_complete": true,
+      "astra_reviewed": false
+    },
+    {
+      "gen": 6,
+      "version": "v2.0.0",
+      "commit": "81a6dcea31cbb380eba10ff12c936c6a72363b1c",
+      "stage3_sha256": "5CFCD92050C5DB35C9B9FFB9E7D565EF0B411CDA2B621B526BD21C9584DCD724",
+      "sha256_complete": true,
+      "astra_reviewed": false
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+# Enforce canonical LF line endings for committed audit & workflow scripts across Windows linked worktrees
+tests/audit_25.ps1 text eol=lf
+.agents/skills/aether-flywheel/scripts/*.ps1 text eol=lf
+*.ps1 text eol=lf
+*.sh text eol=lf

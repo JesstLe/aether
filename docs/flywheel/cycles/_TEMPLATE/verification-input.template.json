@@ -1,0 +1,66 @@
+{
+  "schema_version": "2.0.0",
+  "stage2_binary": "build/fw_s2.exe",
+  "stage3_binary": "build/fw_s3.exe",
+  "runs": {
+    "bootstrap_dry_run": {
+      "command": ".\\build\\flywheel.exe",
+      "exit_code": 0,
+      "timestamp_utc": "2026-12-30T00:00:00Z",
+      "log_path": "evidence/logs/bootstrap.log"
+    },
+    "soundness_audit": {
+      "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File tests\\audit_25.ps1",
+      "exit_code": 0,
+      "timestamp_utc": "2026-12-30T00:00:00Z",
+      "log_path": "evidence/logs/audit.log"
+    },
+    "adversarial_tests": {
+      "command": "<Exact command running Gate A mandated adversarial tests>",
+      "exit_code": 0,
+      "timestamp_utc": "2026-12-30T00:00:00Z",
+      "log_path": "evidence/logs/adversarial.log",
+      "covered_tests": [
+        "<Exact Gate A adversarial_tests item #1>",
+        "<Exact Gate A adversarial_tests item #2>"
+      ]
+    },
+    "differential_opt_check": {
+      "command": "<Exact command comparing optimized vs optimization-disabled outputs>",
+      "exit_code": 0,
+      "timestamp_utc": "2026-12-30T00:00:00Z",
+      "log_path": "evidence/logs/diff_opt.log"
+    },
+    "leak_jit": {
+      "command": ".\\build\\fw_s3.exe run --jit --check-leaks examples\\v14_omni.ae",
+      "exit_code": 0,
+      "timestamp_utc": "2026-12-30T00:00:00Z",
+      "log_path": "evidence/logs/leak_jit.log"
+    },
+    "leak_pe64": {
+      "command": ".\\build\\fw_s3.exe run --check-leaks examples\\v14_omni.ae",
+      "exit_code": 0,
+      "timestamp_utc": "2026-12-30T00:00:00Z",
+      "log_path": "evidence/logs/leak_pe64.log"
+    },
+    "leak_aetherscope": {
+      "command": ".\\build\\aetherscope_cand.exe --dir . --scan-only --check-leaks",
+      "exit_code": 0,
+      "timestamp_utc": "2026-12-30T00:00:00Z",
+      "log_path": "evidence/logs/leak_aetherscope.log"
+    }
+  },
+  "holdout_results": [
+    {
+      "name": "<Exact Gate A holdout_workloads item #1>",
+      "command": "<Exact command>",
+      "exit_code": 0,
+      "timestamp_utc": "2026-12-30T00:00:00Z",
+      "log_path": "evidence/logs/holdout_1.log"
+    }
+  ],
+  "benchmarks": {
+    "micro_bench_json": "bench/results.json",
+    "app_bench_json": "bench/app_bench/results.json"
+  }
+}
